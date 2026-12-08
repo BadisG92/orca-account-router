@@ -43,7 +43,7 @@ export interface Session {
   task: string;
   model: string;
   size: Size;
-  mode: "terminal" | "headless";
+  mode: "terminal" | "headless" | "orca"; // orca = started from Orca's UI, routed by the plugin
   reason: string;
   terminal?: string; // Orca terminal handle, for terminal sessions
 }

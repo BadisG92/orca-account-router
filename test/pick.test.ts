@@ -19,7 +19,7 @@ function state(a: Account, five?: number, seven?: number, extra: Partial<Account
 }
 
 function cfg(accounts: Account[], pins: Record<string, string> = {}): Config {
-  return { version: 1, accounts, pins, thresholds: { fiveHourMax: 90, sevenDayMax: 95 } };
+  return { version: 1, accounts, pins, thresholds: { fiveHourMax: 90, sevenDayMax: 95 }, trustedRoots: [] };
 }
 
 const req = { project: `${HOME}/Projects/app`, model: "sonnet", size: "m" as const };

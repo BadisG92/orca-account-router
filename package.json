@@ -3,5 +3,12 @@
   "private": true,
   "type": "module",
   "description": "Pick which Claude Code subscription account a new agent runs on. Local data only, no dependencies.",
-  "engines": { "node": ">=26" }
+  "engines": {
+    "node": ">=26"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "undici-types": "^8.14.1"
+  }
 }

@@ -60,7 +60,8 @@ export function headroom(s: AccountState, cfg: Config, size: Size, now: number):
 }
 
 function allowsModel(a: Account, model: string): boolean {
-  return a.models.includes("*") || a.models.includes(model);
+  // "any": the launcher did not say which model (e.g. an agent started from Orca's UI).
+  return model === "any" || a.models.includes("*") || a.models.includes(model);
 }
 
 function eligible(a: Account, req: PickRequest, home: string): boolean {

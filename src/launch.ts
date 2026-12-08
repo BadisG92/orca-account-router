@@ -68,7 +68,8 @@ export function isTrusted(project: string, roots: string[]): boolean {
 }
 
 function screenText(handle: string): string {
-  const t = orca(["terminal", "read", "--terminal", handle]).terminal;
+  // --screen returns the visible screen; the default "tail" can miss the last menu lines.
+  const t = orca(["terminal", "read", "--terminal", handle, "--screen"]).terminal;
   return (t?.tail ?? []).join("\n");
 }
 
@@ -76,9 +77,9 @@ function screenText(handle: string): string {
  * On the first launch of an account in a project, Claude Code asks whether the folder is trusted
  * (default answer: "No, exit"). For trusted roots we answer "Yes" through the terminal, as a person
  * would; Claude Code then records it itself. We never edit Claude Code's files for this.
- * Returns "trusted", "ready" (no question asked) or "needs-owner".
+ * Returns "trusted", "ready" (no question asked), "needs-owner" or "timeout" (screen not recognised).
  */
-export function answerTrustPrompt(handle: string, trusted: boolean, timeoutMs = 30_000): "trusted" | "ready" | "needs-owner" {
+export function answerTrustPrompt(handle: string, trusted: boolean, timeoutMs = 30_000): "trusted" | "ready" | "needs-owner" | "timeout" {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -87,16 +88,16 @@ export function answerTrustPrompt(handle: string, trusted: boolean, timeoutMs = 
       // still busy: read anyway
     }
     const text = screenText(handle);
-    if (text.includes("Yes, I trust this folder")) {
+    if (/Yes, I trust this folder/.test(text)) {
       if (!trusted) return "needs-owner";
       orca(["terminal", "send", "--terminal", handle, "--text", "\u001b[B"]); // arrow down to "Yes"
       orca(["terminal", "send", "--terminal", handle, "--text", "", "--enter"]);
       return "trusted";
     }
-    // Claude Code's prompt box or a running turn means no trust question is coming.
-    if (/esc to interrupt|\? for shortcuts|⏺/.test(text)) return "ready";
+    // Claude Code's footer (model · folder · /effort) or a running turn: no trust question is coming.
+    if (/\/effort|esc to interrupt|for shortcuts/.test(text)) return "ready";
   }
-  return "ready";
+  return "timeout";
 }
 
 /** Run Claude Code headless (`claude -p`) on `a` in `project`; returns its text answer. */

@@ -4,6 +4,7 @@
 //   acr pick   --project P [--model M] [--size s|m|l] [--account A] [--json]
 //   acr launch --project P --task T (--prompt X | --prompt-file F) [--model M] [--size s|m|l] [--account A] [--worktree SEL] [--json]
 //   acr run    --project P --task T (--prompt X | --prompt-file F) [--model M] [--size s|m|l] [--account A] [--budget USD]
+//   acr route  --project P [--model M]    (used by the Orca plugin) pick, record, print {configDir} as JSON
 //   acr dashboard                     rewrite ~/.acr/DASHBOARD.md and dashboard.json
 
 import { existsSync, readFileSync, realpathSync } from "node:fs";
@@ -89,7 +90,7 @@ function cmdStatus(): void {
 
 function cmdPick(): void {
   const r = choose(request());
-  if (v.json) console.log(JSON.stringify(r.ok ? { ok: true, account: r.account.id, reason: r.reason } : r));
+  if (v.json) console.log(JSON.stringify(r.ok ? { ok: true, account: r.account.id, configDir: r.account.configDir, reason: r.reason } : r));
   else console.log(r.ok ? `${r.account.id}: ${r.reason}` : `refused: ${r.reason}`);
   if (!r.ok) process.exit(2);
 }
@@ -134,11 +135,40 @@ function cmdLaunch(headless: boolean): void {
   refresh();
   const trust = session.terminal ? answerTrustPrompt(session.terminal, isTrusted(req.project, loadConfig().trustedRoots)) : "ready";
   if (trust === "needs-owner") console.error(`acr: ${req.project} is outside trustedRoots; answer Claude Code's trust question in Orca`);
+  if (trust === "timeout") console.error(`acr: could not confirm the agent started; check terminal ${session.terminal}`);
   if (v.json) console.log(JSON.stringify({ ...session, trust }));
   else console.log(`${id} on ${r.account.id} (${r.reason}); terminal ${session.terminal || "?"}`);
 }
 
+/** For agents started from Orca's UI: choose, record the launch, answer in JSON. Never throws. */
+function cmdRoute(): void {
+  try {
+    const req = request();
+    const r = choose(req);
+    if (!r.ok) {
+      console.log(JSON.stringify({ ok: false, reason: r.reason }));
+      return;
+    }
+    logSession({
+      id: newSessionId(),
+      ts: now(),
+      account: r.account.id,
+      project: req.project,
+      task: "lancé depuis Orca",
+      model: req.model,
+      size: req.size,
+      mode: "orca",
+      reason: r.reason,
+    });
+    console.log(JSON.stringify({ ok: true, account: r.account.id, configDir: r.account.configDir, reason: r.reason }));
+    refresh();
+  } catch (e) {
+    console.log(JSON.stringify({ ok: false, error: (e as Error).message }));
+  }
+}
+
 const commands: Record<string, () => void> = {
+  route: cmdRoute,
   init: cmdInit,
   status: cmdStatus,
   pick: cmdPick,

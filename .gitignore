@@ -23,3 +23,5 @@ __pycache__/
 target/
 DerivedData/
 *.xcuserstate
+.orca/
+node_modules/
