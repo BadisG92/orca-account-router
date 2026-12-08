@@ -21,12 +21,17 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 ## Commands
 - `just setup` (dev tooling + link `acr`), `just test`, `just typecheck`, `just lint`, `just check` (all + `orca plugin validate`).
 - After editing `plugin/`: `just plugin-install` and re-run the printed `--approve` command (the installed copy is pinned to its content hash).
-- Runtime: `acr init|status|pick|launch|run|route|dashboard|orchestrator|notify|tick` (usage at the top of `src/cli.ts`).
+- Runtime: `acr init|status|pick|launch|run|route|dashboard|orchestrator|notify|tick|ask|answer|approvals|roles|apply-inbox|publish` (usage at the top of `src/cli.ts`).
 
 ## Layout
 - `src/` — CLI, Node 26 running TypeScript directly (type stripping, no build, erasable syntax only, no runtime dependencies). `pick.ts` is pure (all rules, tested in `test/pick.test.ts`); `store.ts` local state; `launch.ts` Orca/claude processes; `dashboard.ts`.
 - `src/roles.ts` — who may launch (`ACR_ROLE`/`ACR_SCOPE`); `src/orchestrator.ts` — project orchestrators (Remote Control, fixed session id, failover rule `desiredAccount`).
 - `src/snapshot.ts` + `src/publish.ts` — phone dashboard: snapshot (no credentials) pushed into the database of the Claude artifact "Comptes Claude" (orchestrator account, slug in `~/.acr/publisher.json`) plus Mac health from `src/system.ts` (memory per app via `top` footprint, CPU, disk; app names only, never command lines), by a small interactive Haiku session ("publisher"), when it changed (≥10 min apart) or hourly. Page source: `dashboard/index.html` (republish with the artifacts tools).
+- `src/approvals.ts` — approvals queue (`acr ask|answer|approvals|roles`, interface in `~/Brain/Jarvis/Ecosysteme.md`): `~/.acr/approvals.json` (file lock), `~/.acr/roles.json` `{jarvis, friday}`. Normal questions are typed into Jarvis's terminal, critical ones into Friday's; Jarvis may never answer a critical one (`--by badis` required). A question whose role terminal is down stays pending with `delivered: false` and `acr tick` retries. Answers are typed into the asker's terminal as `[acr] Réponse à <id> : …`.
+- `src/hud.ts` — HUD write path. The page writes `inbox/<id>` docs (answer or mission) to its artifact db. On each push the publisher session also lists `inbox/*`, writes them with the Write tool to a new `~/.acr/hud-inbox/<push ts>.json`, then deletes those docs; acr waits for the file (≤150 s), validates every item and applies it (answer → same rules as `acr answer --by badis`; mission → `[HUD] Mission de Badis : …` typed into that orchestrator's terminal, or Jarvis's). Results go to `~/.acr/hud-log.jsonl` (dedupe + shown on the page).
+- Publisher permissions: `--permission-mode default` + a PermissionRequest hook in its `--settings` (`bin/acr publisher-permission`, rule `publisherDecision` in publish.ts): allows only the three Artifacts db tools and Write of `<digits>.json` directly in `~/.acr/hud-inbox`; refuses everything else; Bash/Edit/Read/web/Agent also denied by `--disallowedTools`. No shell in that session, so page text can never become a command. `PUBLISHER_VERSION` or a different checkout path → the running publisher is replaced when idle.
+- Orchestrators accept `--extra-args "…"` (stored as `extraArgs`, split shell-like without expansion, each word quoted) so `acr tick` restarts them the same way (Friday: `--channels plugin:telegram@claude-plugins-official`).
+- Pushes: as before (change ≥10 min apart, hourly heartbeat), plus at once for a new pending question and every tick (5 min) while questions are pending, and one follow-up push after HUD actions were applied.
 - `plugin/` — Orca plugin `local.acr-router`: launch hook → `acr route`, `agent.status.changed` → `acr notify`, status bar; never put logic there.
 - `bin/acr` — wrapper linked into `~/.local/bin`.
 - Runtime data: `~/.acr/` (accounts.json, sessions.jsonl, prompts/, DASHBOARD.md, dashboard.json). Usage snapshots: `<account configDir>/.acr-usage.json`, written by `~/dotfiles/claude/statusline.sh`. launchd `com.user.acr-dashboard` refreshes the dashboard every 5 min.
@@ -39,4 +44,8 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - Session history (`projects/`) is shared between account folders (Orca symlinks it), so `claude --resume <id>` works from any account: this is what makes orchestrator failover possible.
 - An `acr notify` message lands in the orchestrator's input; Claude Code queues it if a turn is running.
 - The Artifacts tools load only in interactive sessions (not `claude -p`) and disappear with `--tools`; the publisher denies risky tools with `--disallowedTools` instead.
+- `--permission-mode dontAsk` + `--allowedTools mcp__claude-artifacts__db_write` still refuses db_write (that tool always asks); only bypass mode or a PermissionRequest hook answers it. `--permission-mode` on the command line beats the owner's `defaultMode: bypassPermissions`.
+- Allow rules for the Write tool are spelled `Edit(//abs/path/**)`, not `Write(...)`.
+- Node's `parseArgs` rejects `--extra-args --channels …` (value starting with a dash): cli.ts rewrites it as `--extra-args=…`.
+- Jarvis's home terminal is registered as orchestrator "jarvis" (project = home folder): `projectOf` picks the deepest orchestrator folder so it does not swallow every project.
 - Keychain service per account: `Claude Code-credentials-<sha256(configDir)[0:8]>`; only check existence, never `-w`.
