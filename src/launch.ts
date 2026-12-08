@@ -1,0 +1,155 @@
+// Starting agents on a chosen account, and discovering Orca's managed accounts.
+// The only process we start are `orca` (Orca's CLI) and the official `claude` binary.
+
+import { execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DATA, ensureData, HOME } from "./store.ts";
+import type { Account, Config } from "./types.ts";
+
+/** Quote a string for a POSIX shell: wrap in single quotes, escape inner single quotes. */
+export function shq(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+export function newSessionId(): string {
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  return `${stamp}-${randomBytes(3).toString("hex")}`;
+}
+
+/** Run Orca's CLI and return the parsed `result` of its JSON output. */
+export function orca(args: string[]): any {
+  const out = execFileSync("orca", [...args, "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const parsed = JSON.parse(out);
+  if (parsed.ok === false) throw new Error(`orca ${args[0]} ${args[1] ?? ""}: ${JSON.stringify(parsed.error ?? parsed)}`);
+  return parsed.result;
+}
+
+// Environment for delegated agents. Our Jarvis hooks (prediction, brain journal) are for the
+// owner's own conversations, so they are switched off in agents driven by the orchestrator.
+const CHILD_ENV = "JARVIS_CHILD=1";
+
+/**
+ * The shell command an Orca terminal runs. The prompt is kept in a file so that no quoting of
+ * user text is needed, and an explicit CLAUDE_CONFIG_DIR wins over Orca's selected account.
+ */
+export function terminalCommand(a: Account, model: string, promptFile: string): string {
+  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)} "$(cat ${shq(promptFile)})"`;
+}
+
+export function savePrompt(id: string, prompt: string): string {
+  ensureData();
+  const file = join(DATA, "prompts", `${id}.md`);
+  writeFileSync(file, prompt, { mode: 0o600 });
+  return file;
+}
+
+/** Open a visible Orca terminal running Claude Code on `a`. Returns the terminal handle. */
+export function launchTerminal(opts: { account: Account; model: string; prompt: string; id: string; title: string; worktree: string }): string {
+  const file = savePrompt(opts.id, opts.prompt);
+  const result = orca([
+    "terminal", "create",
+    "--worktree", opts.worktree,
+    "--title", opts.title,
+    "--command", terminalCommand(opts.account, opts.model, file),
+    "--keep-open",
+  ]);
+  return result?.terminal?.handle ?? result?.handle ?? "";
+}
+
+/** Is `project` inside one of the configured trusted roots? */
+export function isTrusted(project: string, roots: string[]): boolean {
+  return roots.some((r) => {
+    const root = r.startsWith("~/") ? HOME + r.slice(1) : r;
+    return project === root || project.startsWith(`${root}/`);
+  });
+}
+
+function screenText(handle: string): string {
+  const t = orca(["terminal", "read", "--terminal", handle]).terminal;
+  return (t?.tail ?? []).join("\n");
+}
+
+/**
+ * On the first launch of an account in a project, Claude Code asks whether the folder is trusted
+ * (default answer: "No, exit"). For trusted roots we answer "Yes" through the terminal, as a person
+ * would; Claude Code then records it itself. We never edit Claude Code's files for this.
+ * Returns "trusted", "ready" (no question asked) or "needs-owner".
+ */
+export function answerTrustPrompt(handle: string, trusted: boolean, timeoutMs = 30_000): "trusted" | "ready" | "needs-owner" {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      orca(["terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", "4000"]);
+    } catch {
+      // still busy: read anyway
+    }
+    const text = screenText(handle);
+    if (text.includes("Yes, I trust this folder")) {
+      if (!trusted) return "needs-owner";
+      orca(["terminal", "send", "--terminal", handle, "--text", "\u001b[B"]); // arrow down to "Yes"
+      orca(["terminal", "send", "--terminal", handle, "--text", "", "--enter"]);
+      return "trusted";
+    }
+    // Claude Code's prompt box or a running turn means no trust question is coming.
+    if (/esc to interrupt|\? for shortcuts|⏺/.test(text)) return "ready";
+  }
+  return "ready";
+}
+
+/** Run Claude Code headless (`claude -p`) on `a` in `project`; returns its text answer. */
+export function runHeadless(opts: { account: Account; model: string; prompt: string; project: string; budgetUsd?: number }): { ok: boolean; output: string } {
+  // Drop Orca's per-terminal variables so the child is not mistaken for the parent's session.
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("ORCA_")) env[k] = v;
+  Object.assign(env, { CLAUDE_CONFIG_DIR: opts.account.configDir, JARVIS_CHILD: "1", BRAIN_SYNC: "1" });
+  const args = ["-p", "--model", opts.model, "--output-format", "text"];
+  if (opts.budgetUsd) args.push("--max-budget-usd", String(opts.budgetUsd));
+  const r = spawnSync("claude", args, { cwd: opts.project, env, input: opts.prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  return { ok: r.status === 0, output: (r.stdout || r.stderr || "").trim() };
+}
+
+/** Handles of the Orca terminals that still exist (to tell running sessions from finished ones). */
+export function liveTerminals(): Set<string> {
+  try {
+    const r = orca(["terminal", "list"]);
+    return new Set((r.terminals ?? []).map((t: { handle: string }) => t.handle));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Build accounts.json from Orca's managed Claude accounts, keeping existing entries as they are. */
+export function discoverAccounts(existing: Config | undefined): Config {
+  const claude = orca(["account", "list"]).claude;
+  const selected = join(HOME, "Library/Application Support/orca/claude-profiles/selected-host");
+  const orchestratorHome = existsSync(selected) ? readFileSync(selected, "utf8").trim() : "";
+  const cfg: Config = existing ?? {
+    version: 1,
+    accounts: [],
+    pins: {},
+    thresholds: { fiveHourMax: 90, sevenDayMax: 95 },
+    trustedRoots: ["~/Projects", "~/dotfiles", "~/Brain"],
+  };
+  const known = new Set(cfg.accounts.map((a) => a.configDir));
+  const ids = new Set(cfg.accounts.map((a) => a.id));
+  for (const o of claude.accounts ?? []) {
+    if (known.has(o.home)) continue;
+    const isOrchestrator = o.home === orchestratorHome && !cfg.accounts.some((a) => a.role === "orchestrator");
+    let id = isOrchestrator ? "perso" : String(o.email ?? "acct").split("@")[0].toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 24);
+    for (let n = 2; ids.has(id); n++) id = `${id.replace(/-\d+$/, "")}-${n}`;
+    ids.add(id);
+    cfg.accounts.push({
+      id,
+      label: o.email ?? id,
+      email: o.email,
+      configDir: o.home,
+      role: isOrchestrator ? "orchestrator" : "worker",
+      models: ["*"],
+      projects: ["*"],
+    });
+  }
+  return cfg;
+}

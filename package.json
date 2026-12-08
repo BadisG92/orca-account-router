@@ -1,0 +1,7 @@
+{
+  "name": "orca-account-router",
+  "private": true,
+  "type": "module",
+  "description": "Pick which Claude Code subscription account a new agent runs on. Local data only, no dependencies.",
+  "engines": { "node": ">=26" }
+}

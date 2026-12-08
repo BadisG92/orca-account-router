@@ -1,0 +1,67 @@
+// Shared types. Nothing here ever holds a credential: accounts are identified by their
+// Claude Code config folder, and Claude Code keeps the tokens in the macOS Keychain itself.
+
+export type Role = "orchestrator" | "worker";
+export type Size = "s" | "m" | "l";
+
+export interface Account {
+  id: string; // short name, [a-z0-9-], used in titles and logs
+  label: string;
+  email?: string;
+  configDir: string; // CLAUDE_CONFIG_DIR of this account (an Orca managed profile folder)
+  role: Role; // orchestrator = reserved, used only as a last-resort backup for delegated work
+  models: string[]; // model aliases this account may run: "opus", "sonnet", "haiku", "fable", or "*"
+  projects: string[]; // project path globs this account may serve, or ["*"]
+}
+
+export interface Config {
+  version: 1;
+  accounts: Account[];
+  pins: Record<string, string>; // project path prefix -> account id (e.g. one account per client mission)
+  thresholds: { fiveHourMax: number; sevenDayMax: number }; // % above which an account takes no new work
+  // Folders whose projects an agent may trust on its own when Claude Code asks "do you trust this
+  // folder?" (the owner's own code). Anything else waits for the owner.
+  trustedRoots: string[];
+}
+
+export interface Window {
+  usedPct: number;
+  resetsAt: number; // epoch seconds
+}
+
+export interface Usage {
+  fiveHour?: Window;
+  sevenDay?: Window;
+  ts: number; // when the snapshot was written (epoch seconds)
+}
+
+export interface Session {
+  id: string;
+  ts: number; // launch time (epoch seconds)
+  account: string;
+  project: string;
+  task: string;
+  model: string;
+  size: Size;
+  mode: "terminal" | "headless";
+  reason: string;
+  terminal?: string; // Orca terminal handle, for terminal sessions
+}
+
+export interface PickRequest {
+  project: string; // absolute path
+  model: string; // alias
+  size: Size;
+  account?: string; // forced by the caller (orchestrator or user)
+}
+
+export interface AccountState {
+  account: Account;
+  loggedIn: boolean;
+  usage?: Usage;
+  inFlight: Size[]; // sessions launched since the last usage snapshot of this account
+}
+
+export type PickResult =
+  | { ok: true; account: Account; reason: string }
+  | { ok: false; reason: string };

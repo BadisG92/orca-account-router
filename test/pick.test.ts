@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { effectivePct, matchesProject, pick, pinFor } from "../src/pick.ts";
+import type { Account, AccountState, Config, Role } from "../src/types.ts";
+
+const HOME = "/Users/me";
+const NOW = 1_000_000;
+
+function acct(id: string, role: Role = "worker", extra: Partial<Account> = {}): Account {
+  return { id, label: id, configDir: `/p/${id}`, role, models: ["*"], projects: ["*"], ...extra };
+}
+
+function state(a: Account, five?: number, seven?: number, extra: Partial<AccountState> = {}): AccountState {
+  const usage =
+    five === undefined
+      ? undefined
+      : { fiveHour: { usedPct: five, resetsAt: NOW + 3600 }, sevenDay: { usedPct: seven ?? 0, resetsAt: NOW + 86400 }, ts: NOW - 60 };
+  return { account: a, loggedIn: true, usage, inFlight: [], ...extra };
+}
+
+function cfg(accounts: Account[], pins: Record<string, string> = {}): Config {
+  return { version: 1, accounts, pins, thresholds: { fiveHourMax: 90, sevenDayMax: 95 } };
+}
+
+const req = { project: `${HOME}/Projects/app`, model: "sonnet", size: "m" as const };
+
+test("picks the worker with the most 5h room, never the orchestrator", () => {
+  const [o, a, b] = [acct("perso", "orchestrator"), acct("a"), acct("b")];
+  const r = pick(cfg([o, a, b]), [state(o, 0), state(a, 60), state(b, 20)], req, NOW, HOME);
+  assert.ok(r.ok);
+  assert.equal(r.account.id, "b");
+});
+
+test("ties on 5h are broken by 7d room", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const r = pick(cfg([a, b]), [state(a, 10, 80), state(b, 10, 30)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "b");
+});
+
+test("orchestrator is a backup only when every worker is full", () => {
+  const [o, a] = [acct("perso", "orchestrator"), acct("a")];
+  const r = pick(cfg([o, a]), [state(o, 10), state(a, 89)], req, NOW, HOME);
+  assert.ok(r.ok);
+  assert.equal(r.account.id, "perso");
+  assert.match(r.reason, /^backup/);
+});
+
+test("a signed-out worker is skipped", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const r = pick(cfg([a, b]), [state(a, 0, 0, { loggedIn: false }), state(b, 50)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "b");
+});
+
+test("weekly limit excludes an account even with 5h room", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const r = pick(cfg([a, b]), [state(a, 0, 94), state(b, 40, 10)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "b");
+});
+
+test("a window past its reset counts as empty", () => {
+  assert.equal(effectivePct({ usedPct: 99, resetsAt: NOW - 1 }, NOW), 0);
+  assert.equal(effectivePct({ usedPct: 42, resetsAt: NOW + 1 }, NOW), 42);
+});
+
+test("in-flight launches count against an account", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const r = pick(cfg([a, b]), [state(a, 10, 0, { inFlight: ["l", "l"] }), state(b, 30)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "b");
+});
+
+test("pinned project uses its account, or refuses rather than moving the work", () => {
+  const [a, b] = [acct("a"), acct("client")];
+  const c = cfg([a, b], { "~/Projects/app": "client" });
+  const ok = pick(c, [state(a, 0), state(b, 50)], req, NOW, HOME);
+  assert.ok(ok.ok && ok.account.id === "client");
+  const full = pick(c, [state(a, 0), state(b, 88)], req, NOW, HOME);
+  assert.equal(full.ok, false);
+  assert.match(full.reason, /pinned account "client" has no room/);
+});
+
+test("project and model eligibility are enforced", () => {
+  const a = acct("a", "worker", { projects: ["~/Projects/other"] });
+  const b = acct("b", "worker", { models: ["haiku"] });
+  const c = acct("c");
+  const r = pick(cfg([a, b, c]), [state(a, 0), state(b, 0), state(c, 70)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "c");
+  const none = pick(cfg([a, b]), [state(a, 0), state(b, 0)], req, NOW, HOME);
+  assert.equal(none.ok, false);
+});
+
+test("forced account must exist, be logged in and allowed on the project", () => {
+  const [a, b] = [acct("a"), acct("b", "worker", { projects: ["~/Projects/other"] })];
+  const c = cfg([a, b]);
+  const states = [state(a, 99), state(b, 0)];
+  assert.ok(pick(c, states, { ...req, account: "a" }, NOW, HOME).ok, "forced even when busy");
+  assert.equal(pick(c, states, { ...req, account: "b" }, NOW, HOME).ok, false);
+  assert.equal(pick(c, states, { ...req, account: "zz" }, NOW, HOME).ok, false);
+});
+
+test("everything full gives a refusal with a reason", () => {
+  const [o, a] = [acct("perso", "orchestrator"), acct("a")];
+  const r = pick(cfg([o, a]), [state(o, 95), state(a, 95)], req, NOW, HOME);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /full or signed out/);
+});
+
+test("globs and pins match path boundaries", () => {
+  assert.ok(matchesProject("~/Projects/acme-*", `${HOME}/Projects/acme-web/src`, HOME));
+  assert.ok(!matchesProject("~/Projects/app", `${HOME}/Projects/app2`, HOME));
+  const c = cfg([acct("x"), acct("y")], { "~/Projects": "x", "~/Projects/app": "y" });
+  assert.equal(pinFor(c, `${HOME}/Projects/app/sub`, HOME), "y");
+  assert.equal(pinFor(c, `${HOME}/Projects/app2`, HOME), "x");
+  assert.equal(pinFor(c, "/elsewhere", HOME), undefined);
+});

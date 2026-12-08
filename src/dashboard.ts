@@ -1,0 +1,87 @@
+// A small status page, rewritten after each command and every few minutes by launchd.
+// DASHBOARD.md is meant for the phone (Orca mobile → workspace "Comptes Claude" → Files);
+// dashboard.json feeds the Orca status bar plugin. Both stay on this Mac.
+
+import { join } from "node:path";
+import { effectivePct } from "./pick.ts";
+import { DATA, writeAtomic } from "./store.ts";
+import type { AccountState, Session } from "./types.ts";
+
+const hhmm = (epoch: number) => new Date(epoch * 1000).toTimeString().slice(0, 5);
+
+function ago(epoch: number, now: number): string {
+  const m = Math.round((now - epoch) / 60);
+  return m < 60 ? `${m} min` : m < 1440 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} j`;
+}
+
+export interface AccountView {
+  id: string;
+  label: string;
+  role: string;
+  loggedIn: boolean;
+  fiveHour: number | null; // % used now, null when never seen
+  fiveHourResetsAt: number | null;
+  sevenDay: number | null;
+  sevenDayResetsAt: number | null;
+  snapshotAge: number | null; // seconds
+  running: number;
+}
+
+export function accountViews(states: AccountState[], sessions: Session[], live: Set<string>, now: number): AccountView[] {
+  return states.map((s) => {
+    const u = s.usage;
+    const five = u?.fiveHour;
+    const seven = u?.sevenDay;
+    return {
+      id: s.account.id,
+      label: s.account.label,
+      role: s.account.role,
+      loggedIn: s.loggedIn,
+      fiveHour: five ? effectivePct(five, now) : null,
+      fiveHourResetsAt: five && five.resetsAt > now ? five.resetsAt : null,
+      sevenDay: seven ? effectivePct(seven, now) : null,
+      sevenDayResetsAt: seven && seven.resetsAt > now ? seven.resetsAt : null,
+      snapshotAge: u ? now - u.ts : null,
+      running: sessions.filter((x) => x.account === s.account.id && x.terminal && live.has(x.terminal)).length,
+    };
+  });
+}
+
+export function renderMarkdown(views: AccountView[], sessions: Session[], live: Set<string>, now: number): string {
+  const pct = (v: number | null) => (v === null ? "?" : `${Math.round(v)} %`);
+  const lines = [
+    "# Comptes Claude",
+    "",
+    `Mis à jour à ${hhmm(now)}. Usage lu en local (barre de statut de Claude Code).`,
+    "",
+    "| Compte | Rôle | Connecté | 5 h | Reset | 7 j | Reset | Agents actifs | Donnée |",
+    "|---|---|---|---|---|---|---|---|---|",
+  ];
+  for (const v of views) {
+    lines.push(
+      `| ${v.id} | ${v.role === "orchestrator" ? "orchestrateur" : "agent"} | ${v.loggedIn ? "oui" : "**non**"} | ${pct(v.fiveHour)} | ${
+        v.fiveHourResetsAt ? hhmm(v.fiveHourResetsAt) : "–"
+      } | ${pct(v.sevenDay)} | ${v.sevenDayResetsAt ? new Date(v.sevenDayResetsAt * 1000).toLocaleDateString("fr-FR", { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "–"} | ${v.running} | ${
+        v.snapshotAge === null ? "aucune" : `il y a ${ago(now - v.snapshotAge, now)}`
+      } |`,
+    );
+  }
+  const recent = sessions.filter((s) => s.ts > now - 48 * 3600).reverse();
+  lines.push("", "## Tâches (48 h)", "");
+  if (!recent.length) lines.push("Aucune tâche déléguée.");
+  else {
+    lines.push("| Lancée | Compte | Projet | Tâche | Modèle | État | Pourquoi ce compte |", "|---|---|---|---|---|---|---|");
+    for (const s of recent) {
+      const state = s.mode === "headless" ? "sous-tâche" : s.terminal && live.has(s.terminal) ? "**en cours**" : "terminée";
+      const project = s.project.split("/").pop();
+      lines.push(`| ${hhmm(s.ts)} | ${s.account} | ${project} | ${s.task.replace(/\|/g, "/")} | ${s.model} | ${state} | ${s.reason.replace(/\|/g, "/")} |`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function writeDashboard(states: AccountState[], sessions: Session[], live: Set<string>, now = Math.floor(Date.now() / 1000)): void {
+  const views = accountViews(states, sessions, live, now);
+  writeAtomic(join(DATA, "DASHBOARD.md"), renderMarkdown(views, sessions, live, now));
+  writeAtomic(join(DATA, "dashboard.json"), `${JSON.stringify({ ts: now, accounts: views }, null, 2)}\n`);
+}

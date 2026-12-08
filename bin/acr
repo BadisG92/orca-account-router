@@ -1,0 +1,4 @@
+#!/bin/sh
+# acr wrapper: run the TypeScript sources directly with Node (native type stripping, no build step).
+here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+exec node --disable-warning=ExperimentalWarning "$here/src/cli.ts" "$@"
