@@ -6,8 +6,10 @@
 //   acr run    --project P --task T (--prompt X | --prompt-file F) [--model M] [--size s|m|l] [--account A] [--budget USD]
 //   acr route  --project P [--model M]    (used by the Orca plugin) pick, record, print {configDir} as JSON
 //   acr dashboard                     rewrite ~/.acr/DASHBOARD.md and dashboard.json
-//   acr orchestrator start|stop <project> [--model M] [--extra-args "..."]   long-lived project orchestrator
-//                                     (Remote Control); extra Claude CLI args are kept for restarts
+//   acr orchestrator start|stop <project> [--model M] [--extra-args "..."] [--env NAME=VALUE]...
+//                                     long-lived project orchestrator (Remote Control); extra Claude CLI
+//                                     args and env (VALUE "keychain:<service>" = read from the keychain
+//                                     at each start) are kept for restarts
 //   acr orchestrator list
 //   acr notify --terminal ID --pane KEY --state S       (Orca plugin) tell an agent's orchestrator
 //   acr snapshot                      JSON of what the phone dashboard shows
@@ -58,10 +60,12 @@ import {
 } from "./launch.ts";
 import {
   desiredAccount,
+  followRoles,
   loadOrchestrators,
   newOrchestrator,
   notificationText,
   orchestratorAccount,
+  parseEnv,
   saveOrchestrators,
   splitArgs,
   startTerminal,
@@ -114,6 +118,7 @@ const { positionals, values: v } = parseArgs({
     by: { type: "string" },
     pending: { type: "boolean", default: false },
     "extra-args": { type: "string" },
+    env: { type: "string", multiple: true },
   },
 });
 
@@ -279,12 +284,20 @@ function cmdOrchestrator(): void {
   }
   const extra = v["extra-args"];
   if (extra !== undefined) splitArgs(extra); // refuse a malformed value before saving it
+  let env: Record<string, string> | undefined;
+  try {
+    env = v.env?.length ? parseEnv(v.env, existing?.env) : undefined;
+  } catch (e) {
+    fail((e as Error).message);
+  }
   const live = liveTerminals();
   if (existing?.terminal && live.has(existing.terminal)) {
-    if (extra !== undefined && extra !== (existing.extraArgs ?? "")) {
-      existing.extraArgs = extra || undefined;
+    const extraChanged = extra !== undefined && extra !== (existing.extraArgs ?? "");
+    if (extraChanged || env) {
+      if (extraChanged) existing.extraArgs = extra || undefined;
+      if (env) existing.env = Object.keys(env).length ? env : undefined;
       saveOrchestrators(list);
-      console.log(`${existing.name} already running; extra args saved, applied at its next restart (acr orchestrator stop + start)`);
+      console.log(`${existing.name} already running; options saved, applied at its next restart (acr orchestrator stop + start)`);
       return;
     }
     console.log(`${existing.name} already running (terminal ${existing.terminal})`);
@@ -292,14 +305,23 @@ function cmdOrchestrator(): void {
   }
   const o = existing ?? newOrchestrator(project, v.model as string);
   if (extra !== undefined) o.extraArgs = extra || undefined;
+  if (env) o.env = Object.keys(env).length ? env : undefined;
   const account = orchestratorAccount(loadConfig());
+  const previous = o.terminal;
   o.terminal = startTerminal(o, account);
+  updateRoles(previous, o.terminal);
   o.account = account.id;
   if (o.terminal) answerStartupScreens(o.terminal, isTrusted(project, loadConfig().trustedRoots));
   saveOrchestrators([...list.filter((x) => x !== existing), o]);
   console.log(
     `${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}${o.extraArgs ? `, extra args: ${o.extraArgs}` : ""}`,
   );
+}
+
+/** Keep ~/.acr/roles.json (jarvis, friday) on an orchestrator whose terminal was just replaced. */
+function updateRoles(previous: string | undefined, current: string): void {
+  const next = followRoles(loadRoles(), previous, current);
+  if (next) saveRoles(next);
 }
 
 /** Restart registered orchestrators whose terminal is gone (after a reboot or an Orca restart). */
@@ -333,7 +355,9 @@ function ensureOrchestrators(): void {
       orca(["terminal", "close", "--terminal", o.terminal]);
     }
     const account = cfg.accounts.find((a) => a.id === want) ?? orch;
+    const previous = o.terminal;
     o.terminal = startTerminal(o, account);
+    updateRoles(previous, o.terminal);
     o.account = account.id;
     if (o.terminal) answerStartupScreens(o.terminal, isTrusted(o.project, cfg.trustedRoots));
     changed = true;

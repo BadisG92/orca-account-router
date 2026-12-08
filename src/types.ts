@@ -61,6 +61,9 @@ export interface Orchestrator {
   // Extra Claude Code CLI arguments, as typed (e.g. "--channels plugin:telegram@claude-plugins-official"
   // for Friday). Kept so that `acr tick` restarts the orchestrator the same way.
   extraArgs?: string;
+  // Extra environment (NAME -> value, or "keychain:<service>" read from the macOS keychain at
+  // each start, e.g. Friday's Telegram bot token). Kept for restarts like extraArgs.
+  env?: Record<string, string>;
 }
 
 export interface PickRequest {

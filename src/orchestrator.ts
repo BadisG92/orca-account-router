@@ -74,7 +74,7 @@ export function startTerminal(o: Orchestrator, account: Account): string {
 export function orchestratorCommand(o: Orchestrator, account: Account, resume: boolean): string {
   const session = resume ? `--resume ${o.sessionId}` : `--session-id ${o.sessionId}`;
   const prompt = resume ? "" : ` "$(cat ${shq(savePrompt(`orch-${o.name}`, orchestratorPrompt(o)))})"`;
-  const env = `ACR_ROLE=orchestrator ACR_SCOPE=${shq(o.project)} CLAUDE_CONFIG_DIR=${shq(account.configDir)}`;
+  const env = `ACR_ROLE=orchestrator ACR_SCOPE=${shq(o.project)} CLAUDE_CONFIG_DIR=${shq(account.configDir)}${envPrefix(o.env ?? {})}`;
   const extra = splitArgs(o.extraArgs ?? "")
     .map((a) => ` ${shq(a)}`)
     .join("");
@@ -106,6 +106,54 @@ export function splitArgs(s: string): string[] {
   if (quote) throw new Error("extra args: unclosed quote");
   if (has || cur) out.push(cur);
   return out;
+}
+
+/**
+ * Extra environment for an orchestrator, as shell assignments placed before `claude`.
+ * A value `keychain:<service>` is read from the macOS keychain when the terminal starts
+ * (`security find-generic-password -s <service> -w`), so the secret is never stored by acr,
+ * typed into Orca's command line or written to a file: only the lookup is.
+ */
+export function envPrefix(env: Record<string, string>): string {
+  return Object.entries(env)
+    .map(([k, v]) => {
+      if (!ENV_NAME.test(k)) throw new Error(`env: invalid variable name ${k}`);
+      const svc = v.startsWith("keychain:") ? v.slice("keychain:".length) : undefined;
+      if (svc === "") throw new Error(`env: ${k}=keychain: needs a service name`);
+      return svc ? ` ${k}="$(security find-generic-password -s ${shq(svc)} -w)"` : ` ${k}=${shq(v)}`;
+    })
+    .join("");
+}
+
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Parse repeated `--env NAME=VALUE` options; an empty VALUE removes the variable. */
+export function parseEnv(items: string[], current: Record<string, string> = {}): Record<string, string> {
+  const out = { ...current };
+  for (const item of items) {
+    const i = item.indexOf("=");
+    const k = i > 0 ? item.slice(0, i) : "";
+    if (!ENV_NAME.test(k)) throw new Error(`env: expected NAME=VALUE, got ${item}`);
+    const v = item.slice(i + 1);
+    if (v) out[k] = v;
+    else delete out[k];
+  }
+  envPrefix(out); // validate
+  return out;
+}
+
+/** After an orchestrator's terminal changes, point roles (jarvis, friday) that named the old one at the new one. */
+export function followRoles<R extends Record<string, string | undefined>>(
+  roles: R,
+  oldTerminal: string | undefined,
+  newTerminal: string,
+): R | undefined {
+  if (!oldTerminal || !newTerminal || oldTerminal === newTerminal) return undefined;
+  const hit = Object.keys(roles).filter((k) => roles[k] === oldTerminal);
+  if (!hit.length) return undefined;
+  const out: Record<string, string | undefined> = { ...roles };
+  for (const k of hit) out[k] = newTerminal;
+  return out as R;
 }
 
 export function newOrchestrator(project: string, model: string): Orchestrator {
