@@ -85,13 +85,20 @@ function screenText(handle: string): string {
 }
 
 /**
- * On the first launch of an account in a project, Claude Code asks whether the folder is trusted
- * (default answer: "No, exit"). For trusted roots we answer "Yes" through the terminal, as a person
- * would; Claude Code then records it itself. We never edit Claude Code's files for this.
- * Returns "trusted", "ready" (no question asked), "needs-owner" or "timeout" (screen not recognised).
+ * Claude Code can show screens before the agent starts, which would block an unattended launch:
+ * - first use of an account: theme picker, then security notes ("Press Enter to continue");
+ * - first launch of an account in a project: "do you trust this folder?" (default: "No, exit").
+ * We answer them through the terminal, as a person would, and Claude Code records the answers
+ * itself; we never edit its files. The folder question is answered "Yes" only for trusted roots.
+ * Returns "trusted", "ready" (no folder question), "needs-owner" or "timeout" (screen not recognised).
  */
-export function answerTrustPrompt(handle: string, trusted: boolean, timeoutMs = 30_000): "trusted" | "ready" | "needs-owner" | "timeout" {
+export function answerStartupScreens(
+  handle: string,
+  trusted: boolean,
+  timeoutMs = 60_000,
+): "trusted" | "ready" | "needs-owner" | "timeout" {
   const deadline = Date.now() + timeoutMs;
+  const enter = () => orca(["terminal", "send", "--terminal", handle, "--text", "", "--enter"]);
   while (Date.now() < deadline) {
     try {
       orca(["terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", "4000"]);
@@ -102,10 +109,15 @@ export function answerTrustPrompt(handle: string, trusted: boolean, timeoutMs = 
     if (/Yes, I trust this folder/.test(text)) {
       if (!trusted) return "needs-owner";
       orca(["terminal", "send", "--terminal", handle, "--text", "\u001b[B"]); // arrow down to "Yes"
-      orca(["terminal", "send", "--terminal", handle, "--text", "", "--enter"]);
+      enter();
       return "trusted";
     }
-    // Claude Code's footer (model · folder · /effort) or a running turn: no trust question is coming.
+    // First use of an account: keep the default theme, acknowledge the security notes.
+    if (/Choose the text style|Syntax theme:|Press Enter to continue/.test(text)) {
+      enter();
+      continue;
+    }
+    // Claude Code's footer (model · folder · /effort) or a running turn: the agent is up.
     if (/\/effort|esc to interrupt|for shortcuts/.test(text)) return "ready";
   }
   return "timeout";

@@ -11,7 +11,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { writeDashboard } from "./dashboard.ts";
-import { answerTrustPrompt, discoverAccounts, isTrusted, launchTerminal, liveTerminals, newSessionId, runHeadless } from "./launch.ts";
+import { answerStartupScreens, discoverAccounts, isTrusted, launchTerminal, liveTerminals, newSessionId, runHeadless } from "./launch.ts";
 import { pick } from "./pick.ts";
 import { accountStates, CONFIG_FILE, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import type { PickRequest, Session, Size } from "./types.ts";
@@ -133,7 +133,7 @@ function cmdLaunch(headless: boolean): void {
   });
   logSession(session);
   refresh();
-  const trust = session.terminal ? answerTrustPrompt(session.terminal, isTrusted(req.project, loadConfig().trustedRoots)) : "ready";
+  const trust = session.terminal ? answerStartupScreens(session.terminal, isTrusted(req.project, loadConfig().trustedRoots)) : "ready";
   if (trust === "needs-owner") console.error(`acr: ${req.project} is outside trustedRoots; answer Claude Code's trust question in Orca`);
   if (trust === "timeout") console.error(`acr: could not confirm the agent started; check terminal ${session.terminal}`);
   if (v.json) console.log(JSON.stringify({ ...session, trust }));
