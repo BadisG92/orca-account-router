@@ -67,7 +67,17 @@ import {
   startTerminal,
 } from "./orchestrator.ts";
 import { effectivePct, pick } from "./pick.ts";
-import { loadPublisher, PUBLISHER_VERSION, savePublisher, sendPush, shouldPush, significantHash, startPublisher } from "./publish.ts";
+import {
+  hookAnswer,
+  loadPublisher,
+  PUBLISHER_VERSION,
+  publisherDecision,
+  savePublisher,
+  sendPush,
+  shouldPush,
+  significantHash,
+  startPublisher,
+} from "./publish.ts";
 import { launchAllowed } from "./roles.ts";
 import { buildSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
@@ -389,7 +399,14 @@ function cmdPublish(): void {
   if (!st) fail("no dashboard artifact yet: acr publish --slug <artifact slug>");
   if (!st) return;
   // One publish at a time (tick, a question just asked, a manual run): skip if one is running.
-  const ran = withLock(join(DATA, "publisher.json"), () => publishOnce(st), { wait: false });
+  const ran = withLock(
+    join(DATA, "publisher.json"),
+    () => {
+      publishOnce(st);
+      return true;
+    },
+    { wait: false },
+  );
   if (ran === undefined) console.error("acr: a publish is already running");
 }
 
@@ -402,15 +419,19 @@ function publishOnce(st: NonNullable<ReturnType<typeof loadPublisher>>): void {
   const t = now();
   const snap = buildSnapshot(accountStates(cfg, sessions), sessions, loadOrchestrators(), live, t);
   const hash = significantHash(snap);
-  if (!shouldPush(hash, st, t, v.force as boolean, snap.approvals.length)) return;
-  // A publisher started by an older acr has other permissions: replace it once it is idle.
-  if (st.terminal && live.has(st.terminal) && st.version !== PUBLISHER_VERSION && isIdle(st.terminal)) {
+  if (!shouldPush(hash, st, t, (v.force as boolean) || !!st.followUp, snap.approvals.length)) return;
+  // A publisher started by an older acr, or from another checkout, has other permissions or a
+  // hook path that may vanish: replace it once it is idle.
+  const acrBin = join(realpathSync(join(import.meta.dirname, "..")), "bin", "acr");
+  const stale = st.version !== PUBLISHER_VERSION || st.cli !== acrBin;
+  if (st.terminal && live.has(st.terminal) && stale && isIdle(st.terminal)) {
     orca(["terminal", "close", "--terminal", st.terminal]);
     live.delete(st.terminal);
   }
   if (!st.terminal || !live.has(st.terminal)) {
-    st.terminal = startPublisher(orchestratorAccount(cfg), join(HOME, "Projects/orca-account-router"));
+    st.terminal = startPublisher(orchestratorAccount(cfg), join(HOME, "Projects/orca-account-router"), acrBin);
     st.version = PUBLISHER_VERSION;
+    st.cli = acrBin;
     savePublisher(st);
     if (st.terminal) answerStartupScreens(st.terminal, true);
   }
@@ -418,12 +439,17 @@ function publishOnce(st: NonNullable<ReturnType<typeof loadPublisher>>): void {
   if (st.terminal && sendPush(st.terminal, st.slug, snap, drop)) {
     st.lastHash = hash;
     st.lastPush = t;
+    st.followUp = false;
     savePublisher(st);
     // The publisher writes the inbox file as its 4th step (~30 s): wait for it, then apply.
     const deadline = Date.now() + 150_000;
     while (!existsSync(drop) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
     if (existsSync(drop)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); // let the write finish
-    applyInbox();
+    // The page shows the results (and answered questions leave the list) only after a push.
+    if (applyInbox() > 0) {
+      st.followUp = true;
+      savePublisher(st);
+    }
     return;
   }
   savePublisher(st);
@@ -542,8 +568,8 @@ function redeliver(): void {
   for (const a of pendingApprovals(loadApprovals())) if (!a.delivered) deliver(a, live);
 }
 
-/** Apply the HUD inbox files the publisher wrote (see hud.ts), or the given files. */
-function applyInbox(files?: string[]): void {
+/** Apply the HUD inbox files the publisher wrote (see hud.ts), or the given files. Returns how many items were handled. */
+function applyInbox(files?: string[]): number {
   const list = files?.length
     ? files
     : existsSync(INBOX_DIR)
@@ -552,7 +578,8 @@ function applyInbox(files?: string[]): void {
           .sort()
           .map((f) => join(INBOX_DIR, f))
       : [];
-  if (!list.length) return;
+  if (!list.length) return 0;
+  let handled = 0;
   const seen = new Set(readHudLog().map((r) => r.id));
   const live = liveTerminals();
   const effects = {
@@ -569,6 +596,7 @@ function applyInbox(files?: string[]): void {
     const { items, rejected } = parseInbox(readFileSync(file, "utf8"));
     const t = now();
     for (const r of applyItems(items, seen, effects, t)) {
+      handled++;
       logHud(r);
       console.log(`${r.ok ? "applied" : "refused"} ${r.kind} ${r.id} -> ${r.target}: ${r.note}`);
     }
@@ -580,6 +608,7 @@ function applyInbox(files?: string[]): void {
     // A transfer file of the publisher's: its content is now in hud-log.jsonl.
     if (!files?.length) unlinkSync(file);
   }
+  return handled;
 }
 
 const commands: Record<string, () => void> = {
@@ -588,7 +617,17 @@ const commands: Record<string, () => void> = {
   answer: cmdAnswer,
   approvals: cmdApprovals,
   roles: cmdRoles,
-  "apply-inbox": () => applyInbox(positionals.slice(1)),
+  "apply-inbox": () => void applyInbox(positionals.slice(1)),
+  // PermissionRequest hook of the publisher session: reads Claude Code's request on stdin.
+  "publisher-permission": () => {
+    let req: { tool_name?: string; tool_input?: Record<string, unknown> } = {};
+    try {
+      req = JSON.parse(readFileSync(0, "utf8"));
+    } catch {
+      // unreadable request: refused below
+    }
+    console.log(hookAnswer(publisherDecision(req.tool_name ?? "?", req.tool_input ?? {})));
+  },
   orchestrator: cmdOrchestrator,
   notify: () => {
     if (v.state === "working") cmdNotifyWorking();
@@ -604,13 +643,23 @@ const commands: Record<string, () => void> = {
       ensureOrchestrators();
     } finally {
       refresh();
-      try {
-        recordSample(accountStates(loadConfig()), now());
-        redeliver();
-        applyInbox(); // left over from a push whose file came late
-        if (loadPublisher()) cmdPublish();
-      } catch {
-        // history and the phone dashboard are conveniences; never break the tick
+      // Each step on its own: one failing (no config, Orca busy) must not skip the others.
+      const steps = [
+        () => recordSample(accountStates(loadConfig()), now()),
+        redeliver, // questions Jarvis or Friday could not receive yet
+        () => {
+          // left over from a push whose file came late
+          const st = loadPublisher();
+          if (applyInbox() > 0 && st) savePublisher({ ...st, followUp: true });
+        },
+        () => loadPublisher() && cmdPublish(),
+      ];
+      for (const step of steps) {
+        try {
+          step();
+        } catch (e) {
+          console.error(`acr tick: ${(e as Error).message}`);
+        }
       }
     }
   },

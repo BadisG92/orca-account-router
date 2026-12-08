@@ -8,14 +8,18 @@
 // it when the snapshot changed, clearing its context first. The snapshot holds no credentials:
 // account ids, usage, projects, task titles, pending questions.
 //
-// The publisher runs in "dontAsk" permission mode: every tool call is refused unless allowed below.
-// Allowed: the three Artifacts database tools, and Write inside ~/.acr/hud-inbox only (how the
-// inbox reaches acr: no shell, so text from the page can never become a command). Bash, web and
-// agent tools are also denied outright. Applying the inbox is done by acr itself, with checks.
+// Permissions: the publisher runs in "default" mode (not the owner's bypass mode), with a
+// PermissionRequest hook (`acr publisher-permission`, publisherDecision below) that answers every
+// permission request without a human: it allows the three Artifacts database tools, and Write of
+// one new file directly inside ~/.acr/hud-inbox (how the inbox reaches acr: no shell, so text from
+// the page can never become a command); it refuses everything else. Bash, file, web and agent
+// tools are also denied outright. Applying the inbox is done by acr itself, with checks.
+// (Tried first: "dontAsk" mode with an allow list. Claude Code still refuses db_write there: that
+// tool always asks for confirmation, which only bypass mode or a PermissionRequest hook answers.)
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { INBOX_DIR } from "./hud.ts";
 import { isIdle, orca, shq } from "./launch.ts";
 import type { Snapshot } from "./snapshot.ts";
@@ -33,11 +37,13 @@ export const HEARTBEAT = 3600;
 export const PENDING_INTERVAL = 240;
 
 // Bump when startPublisher's command changes: acr then replaces a running publisher (when idle).
-export const PUBLISHER_VERSION = 2;
+export const PUBLISHER_VERSION = 3;
 
 interface PublisherState {
   slug: string;
   version?: number; // PUBLISHER_VERSION of the running publisher session
+  cli?: string; // the acr checkout whose hook it runs (a session from another checkout is replaced)
+  followUp?: boolean; // HUD actions were applied after the last push: push again at the next tick
   terminal?: string;
   lastHash?: string;
   lastPush?: number;
@@ -92,22 +98,34 @@ export function pushMessage(slug: string, s: Snapshot, dropFile: string): string
   );
 }
 
-export function startPublisher(account: Account, project: string): string {
+const DB_TOOLS = ["mcp__claude-artifacts__db_get", "mcp__claude-artifacts__db_list", "mcp__claude-artifacts__db_write"];
+
+/** The publisher's permission rule (pure). Write: only a new "<digits>.json" right inside the inbox folder. */
+export function publisherDecision(tool: string, input: Record<string, unknown>, inboxDir = INBOX_DIR): { allow: boolean; why: string } {
+  if (DB_TOOLS.includes(tool)) return { allow: true, why: "artifact database" };
+  if (tool === "Write") {
+    const p = typeof input?.file_path === "string" ? input.file_path : "";
+    const n = normalize(p);
+    if (isAbsolute(p) && dirname(n) === inboxDir && /^\d{1,20}\.json$/.test(basename(n))) return { allow: true, why: "inbox file" };
+  }
+  return { allow: false, why: `${tool} is not allowed in the dashboard publisher session` };
+}
+
+/** What the PermissionRequest hook prints for a decision. */
+export function hookAnswer(d: { allow: boolean; why: string }): string {
+  const decision = d.allow ? { behavior: "allow" } : { behavior: "deny", message: d.why };
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision } });
+}
+
+/** Start the publisher session. `acrBin` is this checkout's bin/acr, run by the permission hook. */
+export function startPublisher(account: Account, project: string, acrBin: string): string {
   mkdirSync(INBOX_DIR, { recursive: true, mode: 0o700 });
   const env = `JARVIS_CHILD=1 BRAIN_SYNC=1 CLAUDE_CONFIG_DIR=${shq(account.configDir)}`;
-  const settings = shq(JSON.stringify({ remoteControlAtStartup: false }));
-  // --tools would also drop the Artifacts tools. Instead: dontAsk mode (anything not allowed is
-  // refused, overriding the owner's default bypass mode), a short allow list, and a deny list.
-  const allow = [
-    `Write(/${INBOX_DIR}/**)`, // "//" prefix = absolute path in permission rules
-    "mcp__claude-artifacts__db_get",
-    "mcp__claude-artifacts__db_list",
-    "mcp__claude-artifacts__db_write",
-  ]
-    .map(shq)
-    .join(" ");
+  const hook = { type: "command", command: `${shq(acrBin)} publisher-permission` };
+  const settings = shq(JSON.stringify({ remoteControlAtStartup: false, hooks: { PermissionRequest: [{ matcher: "*", hooks: [hook] }] } }));
+  // --tools would also drop the Artifacts tools: deny the risky built-ins instead.
   const deny = shq("Bash Edit NotebookEdit Read Glob Grep WebFetch WebSearch Agent");
-  const command = `${env} claude --model haiku --permission-mode dontAsk --allowedTools ${allow} --disallowedTools ${deny} --settings ${settings}`;
+  const command = `${env} claude --model haiku --permission-mode default --disallowedTools ${deny} --settings ${settings}`;
   const r = orca([
     "terminal",
     "create",

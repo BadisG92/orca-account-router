@@ -55,14 +55,7 @@ function sessionExists(configDir: string, sessionId: string): boolean {
 
 /** Open the orchestrator's terminal. First start: new session with a fixed id; later: resume it. */
 export function startTerminal(o: Orchestrator, account: Account): string {
-  const resume = sessionExists(account.configDir, o.sessionId);
-  const session = resume ? `--resume ${o.sessionId}` : `--session-id ${o.sessionId}`;
-  const prompt = resume ? "" : ` "$(cat ${shq(savePrompt(`orch-${o.name}`, orchestratorPrompt(o)))})"`;
-  const env = `ACR_ROLE=orchestrator ACR_SCOPE=${shq(o.project)} CLAUDE_CONFIG_DIR=${shq(account.configDir)}`;
-  const extra = splitArgs(o.extraArgs ?? "")
-    .map((a) => ` ${shq(a)}`)
-    .join("");
-  const command = `${env} claude --model ${shq(o.model)} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
+  const command = orchestratorCommand(o, account, sessionExists(account.configDir, o.sessionId));
   const r = orca([
     "terminal",
     "create",
@@ -75,6 +68,17 @@ export function startTerminal(o: Orchestrator, account: Account): string {
     "--keep-open",
   ]);
   return r?.terminal?.handle ?? "";
+}
+
+/** The shell command of an orchestrator's terminal (resume an existing session, or start it). */
+export function orchestratorCommand(o: Orchestrator, account: Account, resume: boolean): string {
+  const session = resume ? `--resume ${o.sessionId}` : `--session-id ${o.sessionId}`;
+  const prompt = resume ? "" : ` "$(cat ${shq(savePrompt(`orch-${o.name}`, orchestratorPrompt(o)))})"`;
+  const env = `ACR_ROLE=orchestrator ACR_SCOPE=${shq(o.project)} CLAUDE_CONFIG_DIR=${shq(account.configDir)}`;
+  const extra = splitArgs(o.extraArgs ?? "")
+    .map((a) => ` ${shq(a)}`)
+    .join("");
+  return `${env} claude --model ${shq(o.model)} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
 }
 
 /**

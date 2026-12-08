@@ -73,3 +73,34 @@ test("pending approvals: pushed at once when new, then every tick", () => {
   assert.ok(shouldPush("h", last, 1000 + PENDING_INTERVAL, false, 1));
   assert.equal(shouldPush("new", last, 1001, false, 0), false, "no question: usual minimum interval");
 });
+
+test("publisher permissions: database tools and one inbox file only", async () => {
+  const { publisherDecision, hookAnswer } = await import("../src/publish.ts");
+  const dir = "/home/u/.acr/hud-inbox";
+  assert.ok(publisherDecision("mcp__claude-artifacts__db_write", {}, dir).allow);
+  assert.ok(publisherDecision("Write", { file_path: `${dir}/1796765558.json` }, dir).allow);
+  for (const p of [`${dir}/../evil.json`, `${dir}/x.json`, `${dir}/sub/1.json`, "relative/1.json", "/etc/1.json", `${dir}/1.json.sh`]) {
+    assert.equal(publisherDecision("Write", { file_path: p }, dir).allow, false, p);
+  }
+  for (const t of ["Bash", "Edit", "mcp__claude-artifacts__publish_version", "mcp__claude-artifacts__delete_artifact"]) {
+    assert.equal(publisherDecision(t, {}, dir).allow, false, t);
+  }
+  assert.deepEqual(JSON.parse(hookAnswer({ allow: true, why: "" })).hookSpecificOutput.decision, { behavior: "allow" });
+  assert.equal(JSON.parse(hookAnswer({ allow: false, why: "no" })).hookSpecificOutput.decision.behavior, "deny");
+});
+
+test("orchestrator command carries the extra args, quoted, on resume too", async () => {
+  const { orchestratorCommand } = await import("../src/orchestrator.ts");
+  const o = {
+    project: "/p/friday",
+    name: "friday",
+    model: "sonnet",
+    sessionId: "s1",
+    startedAt: 0,
+    extraArgs: "--channels plugin:telegram@claude-plugins-official",
+  };
+  const a = { id: "perso", label: "p", configDir: "/c", role: "orchestrator" as const, models: ["*"], projects: ["*"] };
+  const cmd = orchestratorCommand(o, a, true);
+  assert.match(cmd, /--resume s1 --remote-control 'Jarvis · friday' '--channels' 'plugin:telegram@claude-plugins-official'$/);
+  assert.doesNotMatch(orchestratorCommand({ ...o, extraArgs: undefined }, a, true), /channels/);
+});
