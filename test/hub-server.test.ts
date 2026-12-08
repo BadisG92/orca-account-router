@@ -1,0 +1,199 @@
+// The Le Hub HTTP server with fake effects on 127.0.0.1: no terminal, keychain or ~/.acr is touched.
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { after, before, test } from "node:test";
+import { HubError, type HubSnapshot, orchestratorGuard, type PairState, type Peer } from "../src/hub.ts";
+import { createHubServer } from "../src/hub-server.ts";
+import type { HudResult } from "../src/hud.ts";
+
+const TOKEN = "test-token-123";
+const auth = { authorization: `Bearer ${TOKEN}` };
+let base = "";
+let peer: Peer | undefined;
+let pairing: PairState = { claimed: false, allowed: ["iphone-13-pro"] };
+const hud: HudResult[] = [];
+const typed: string[] = [];
+const devices: unknown[] = [];
+const orchState: Record<string, { running: boolean; idle: boolean }> = {
+  busy: { running: true, idle: false },
+  calm: { running: true, idle: true },
+  off: { running: false, idle: false },
+};
+
+const snap = {
+  ts: 1,
+  accounts: [],
+  orchestrators: [],
+  approvals: [],
+  hud: [],
+  jarvis: true,
+  agents: [],
+  history: [],
+} as unknown as HubSnapshot;
+
+const server = createHubServer({
+  token: TOKEN,
+  selfUser: () => 7,
+  whois: async () => peer,
+  loadPairing: () => pairing,
+  savePairing: (p) => {
+    pairing = p;
+  },
+  snapshot: async () => snap,
+  agent: async (id) =>
+    id === "orch:ryze"
+      ? { id, title: "Orchestrateur ryze", project: "ryze", account: "perso", model: "opus", state: "waiting", messages: [] }
+      : undefined,
+  journal: async () => ({ actions: [], entries: [], proposals: [] }),
+  answer: (id) => {
+    if (id === "q-000000") throw new HubError(409, "déjà répondu");
+    if (id !== "q-abc123") throw new HubError(404, "inconnue");
+    return "réponse transmise à ryze";
+  },
+  mission: (target, text) => {
+    if (target === "nobody") throw new HubError(404, "orchestrateur nobody inconnu");
+    typed.push(`${target}: ${text}`);
+    return `mission transmise à ${target}`;
+  },
+  orchestrator: (name, action) => {
+    const s = orchState[name];
+    if (!s) throw new HubError(404, "inconnu");
+    const refused = orchestratorGuard(action, s);
+    if (refused) throw refused;
+    return `${name} ${action}`;
+  },
+  addDevice: (d) => void devices.push(d),
+  hudLog: () => hud,
+  logHud: (r) => void hud.push(r),
+  log: () => {},
+  now: () => 1000,
+  pollMs: 50,
+  pingMs: 50,
+});
+
+before(async () => {
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+after(() => {
+  server.closeAllConnections();
+  server.close();
+});
+
+const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = auth) => {
+  const r = await fetch(base + path, {
+    method,
+    headers: { ...headers, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+    body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+  });
+  return { status: r.status, json: (await r.json()) as Record<string, unknown> };
+};
+
+test("auth: every route but pair needs the bearer token", async () => {
+  for (const [m, p] of [
+    ["GET", "/v1/health"],
+    ["GET", "/v1/snapshot"],
+    ["GET", "/v1/events"],
+    ["GET", "/v1/journal"],
+    ["GET", "/v1/agents/orch%3Aryze"],
+    ["POST", "/v1/missions"],
+    ["POST", "/v1/devices"],
+    ["GET", "/nope"],
+  ]) {
+    assert.equal((await call(m, p, undefined, {})).status, 401, p);
+    assert.equal((await call(m, p, undefined, { authorization: "Bearer wrong" })).status, 401, p);
+  }
+  assert.deepEqual((await call("GET", "/v1/health")).json, { ok: true, version: 1 });
+  assert.equal((await call("GET", "/nope")).status, 404);
+});
+
+test("pairing: token only to the allowed node while open", async () => {
+  peer = { name: "tablet", user: 7, tagged: false, shared: false };
+  assert.equal((await call("POST", "/v1/pair", undefined, {})).status, 403);
+  peer = { name: "iphone-13-pro", user: 7, tagged: false, shared: false };
+  const ok = await call("POST", "/v1/pair", undefined, {});
+  assert.deepEqual(ok, { status: 200, json: { token: TOKEN } });
+  assert.equal(pairing.claimed, true);
+  const again = await call("POST", "/v1/pair", undefined, {});
+  assert.equal(again.status, 403);
+  assert.match(String(again.json.error), /acr hub pair/);
+  pairing = { ...pairing, openUntil: 2000 }; // acr hub pair
+  assert.equal((await call("POST", "/v1/pair", undefined, {})).status, 200);
+  assert.equal(pairing.openUntil, undefined); // closes again once used
+});
+
+test("reads: snapshot, agent, journal", async () => {
+  assert.equal((await call("GET", "/v1/snapshot")).json.jarvis, true);
+  assert.equal((await call("GET", "/v1/agents/orch%3Aryze")).json.title, "Orchestrateur ryze");
+  assert.equal((await call("GET", "/v1/agents/20261208-abcdef")).status, 404);
+  assert.equal((await call("GET", "/v1/agents/..%2F..%2Fetc")).status, 400);
+  assert.equal((await call("GET", "/v1/agents/%E0%A4%A")).status, 400);
+  assert.deepEqual((await call("GET", "/v1/journal")).json, { actions: [], entries: [], proposals: [] });
+});
+
+test("validation: malformed, oversized and invalid bodies", async () => {
+  assert.equal((await call("POST", "/v1/approvals/q-abc123/answer", "{not json")).status, 400);
+  assert.equal((await call("POST", "/v1/approvals/q-abc123/answer", { answer: "" })).status, 400);
+  assert.equal((await call("POST", "/v1/approvals/bad;id/answer", { answer: "oui" })).status, 400);
+  assert.equal((await call("POST", "/v1/missions", { requestId: "x", target: "ryze", text: "a" })).status, 400);
+  assert.equal((await call("POST", "/v1/missions", { text: "x".repeat(20_000) })).status, 413);
+  assert.equal((await call("POST", "/v1/orchestrators/a%20b/stop")).status, 400);
+  assert.equal((await call("POST", "/v1/devices", { token: "nothex", environment: "sandbox" })).status, 400);
+  const d = await call("POST", "/v1/devices", { token: "ab".repeat(32), environment: "production" });
+  assert.equal(d.status, 200);
+  assert.equal(devices.length, 1);
+});
+
+test("answers: ok, 404, 409, logged in the HUD log", async () => {
+  assert.deepEqual((await call("POST", "/v1/approvals/q-abc123/answer", { answer: "oui" })).json, {
+    ok: true,
+    note: "réponse transmise à ryze",
+  });
+  assert.equal((await call("POST", "/v1/approvals/q-ffffff/answer", { answer: "oui" })).status, 404);
+  assert.equal((await call("POST", "/v1/approvals/q-000000/answer", { answer: "oui" })).status, 409);
+  const answers = hud.filter((r) => r.kind === "answer");
+  assert.deepEqual(
+    answers.map((r) => [r.target, r.ok]),
+    [
+      ["q-abc123", true],
+      ["q-ffffff", false],
+      ["q-000000", false],
+    ],
+  );
+});
+
+test("missions: a repeated requestId is applied once", async () => {
+  const body = { requestId: "0e0f2b3c-1111-4222-8333-944455556666", target: "ryze", text: "Lance les tests" };
+  const first = await call("POST", "/v1/missions", body);
+  assert.deepEqual(first.json, { ok: true, note: "mission transmise à ryze" });
+  const second = await call("POST", "/v1/missions", body);
+  assert.equal(second.status, 200);
+  assert.match(String(second.json.note), /déjà appliquée/);
+  assert.deepEqual(typed, ["ryze: Lance les tests"]);
+  assert.equal(hud.filter((r) => r.id === body.requestId).length, 1);
+  assert.equal(
+    (await call("POST", "/v1/missions", { ...body, requestId: "0e0f2b3c-1111-4222-8333-000000000000", target: "nobody" })).status,
+    404,
+  );
+});
+
+test("orchestrators: stop/restart only when idle (restart also when stopped)", async () => {
+  assert.equal((await call("POST", "/v1/orchestrators/busy/stop")).status, 409);
+  assert.equal((await call("POST", "/v1/orchestrators/busy/restart")).status, 409);
+  assert.equal((await call("POST", "/v1/orchestrators/calm/stop")).status, 200);
+  assert.equal((await call("POST", "/v1/orchestrators/off/stop")).status, 409);
+  assert.equal((await call("POST", "/v1/orchestrators/off/restart")).status, 200);
+  assert.equal((await call("POST", "/v1/orchestrators/ghost/restart")).status, 404);
+});
+
+test("events: SSE sends the snapshot at once", async () => {
+  const ctl = new AbortController();
+  const r = await fetch(`${base}/v1/events`, { headers: auth, signal: ctl.signal });
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get("content-type") ?? "", /text\/event-stream/);
+  const reader = r.body?.getReader();
+  let text = "";
+  while (reader && !text.includes(": ping")) text += new TextDecoder().decode((await reader.read()).value);
+  assert.match(text, /^event: snapshot\ndata: \{.*"jarvis":true/);
+  ctl.abort();
+});

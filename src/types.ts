@@ -64,6 +64,8 @@ export interface Orchestrator {
   // Extra environment (NAME -> value, or "keychain:<service>" read from the macOS keychain at
   // each start, e.g. Friday's Telegram bot token). Kept for restarts like extraArgs.
   env?: Record<string, string>;
+  // Stopped on purpose (Le Hub "stop"): `acr tick` does not restart it until a restart/start.
+  paused?: boolean;
 }
 
 export interface PickRequest {

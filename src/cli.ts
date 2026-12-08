@@ -20,6 +20,8 @@
 //   acr approvals [--pending] [--json]
 //   acr roles [set jarvis|friday [terminal]]   where questions go (default: this terminal)
 //   acr apply-inbox [file...]         apply what the phone HUD sent (default: ~/.acr/hud-inbox/*.json)
+//   acr hub serve|pair|status|install|uninstall|push-test   Le Hub iPhone server (see src/hub-cli.ts)
+//   acr hub apns install <file.p8> --key-id X --team T
 //   acr tick                          (launchd, every 5 min) restart orchestrators, refresh dashboard,
 //                                     deliver questions, apply the HUD inbox, push the snapshot
 
@@ -27,11 +29,10 @@ import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { applyAnswer, sendMission, typeInto } from "./actions.ts";
 import {
   type Answerer,
   type Approval,
-  answerApproval,
-  answerText,
   loadApprovals,
   loadRoles,
   newApproval,
@@ -45,7 +46,8 @@ import {
   withLock,
 } from "./approvals.ts";
 import { writeDashboard } from "./dashboard.ts";
-import { applyItems, INBOX_DIR, logHud, missionText, parseInbox, readHudLog } from "./hud.ts";
+import { hubCommand } from "./hub-cli.ts";
+import { applyItems, INBOX_DIR, logHud, parseInbox, readHudLog } from "./hud.ts";
 import {
   answerStartupScreens,
   discoverAccounts,
@@ -119,6 +121,10 @@ const { positionals, values: v } = parseArgs({
     pending: { type: "boolean", default: false },
     "extra-args": { type: "string" },
     env: { type: "string", multiple: true },
+    host: { type: "string" },
+    port: { type: "string" },
+    "key-id": { type: "string" },
+    team: { type: "string" },
   },
 });
 
@@ -304,6 +310,7 @@ function cmdOrchestrator(): void {
     return;
   }
   const o = existing ?? newOrchestrator(project, v.model as string);
+  o.paused = undefined;
   if (extra !== undefined) o.extraArgs = extra || undefined;
   if (env) o.env = Object.keys(env).length ? env : undefined;
   const account = orchestratorAccount(loadConfig());
@@ -345,6 +352,7 @@ function ensureOrchestrators(): void {
   const usage = { five: effectivePct(orchState?.usage?.fiveHour, t), seven: effectivePct(orchState?.usage?.sevenDay, t) };
   let changed = false;
   for (const o of list) {
+    if (o.paused) continue; // stopped from Le Hub: wait for a restart
     const best = pick(cfg, states, { project: o.project, model: "any", size: "s" }, t, HOME);
     const fallback = best.ok && best.account.id !== orch.id ? best.account.id : undefined;
     const want = desiredAccount(orch.id, o.account, usage, fallback);
@@ -481,13 +489,6 @@ function publishOnce(st: NonNullable<ReturnType<typeof loadPublisher>>): void {
 
 // --- approvals ---------------------------------------------------------------------------
 
-/** Type text into a terminal if it is still open. */
-function typeInto(terminal: string | undefined, text: string, live = liveTerminals()): boolean {
-  if (!terminal || !live.has(terminal)) return false;
-  orca(["terminal", "send", "--terminal", terminal, "--text", text, "--enter"]);
-  return true;
-}
-
 /** Deliver a question to Jarvis (or Friday when critical). Returns false if that terminal is not up. */
 function deliver(a: Approval, live = liveTerminals()): boolean {
   const role = roleFor(a);
@@ -539,12 +540,6 @@ function cmdAsk(): void {
   }
   publishSoon();
   console.log(a.id);
-}
-
-/** Record an answer and type it into the asker's terminal. Returns a French note for the HUD. */
-function applyAnswer(id: string, answer: string, by: Answerer): string {
-  const a = updateApprovals((list) => answerApproval(list, id, answer, by, now()));
-  return typeInto(a.terminal, answerText(a)) ? `réponse transmise à ${a.project}` : `réponse enregistrée ; terminal de ${a.project} fermé`;
 }
 
 function cmdAnswer(): void {
@@ -608,13 +603,7 @@ function applyInbox(files?: string[]): number {
   const live = liveTerminals();
   const effects = {
     answer: (id: string, text: string) => applyAnswer(id, text, "badis"),
-    mission: (target: string, text: string) => {
-      const roles = loadRoles();
-      const terminal = target === "jarvis" ? roles.jarvis : loadOrchestrators().find((o) => o.name === target)?.terminal;
-      if (target !== "jarvis" && !loadOrchestrators().some((o) => o.name === target)) throw new Error(`orchestrateur ${target} inconnu`);
-      if (!typeInto(terminal, missionText(text), live)) throw new Error(`${target} n'est pas lancé : mission non transmise`);
-      return `mission transmise à ${target}`;
-    },
+    mission: (target: string, text: string) => sendMission(target, text, live),
   };
   for (const file of list) {
     const { items, rejected } = parseInbox(readFileSync(file, "utf8"));
@@ -653,6 +642,10 @@ const commands: Record<string, () => void> = {
     console.log(hookAnswer(publisherDecision(req.tool_name ?? "?", req.tool_input ?? {})));
   },
   orchestrator: cmdOrchestrator,
+  hub: () =>
+    void hubCommand(positionals.slice(1), { host: v.host, port: v.port, keyId: v["key-id"], team: v.team }).catch((e) =>
+      fail((e as Error).message),
+    ),
   notify: () => {
     if (v.state === "working") cmdNotifyWorking();
     cmdNotify();

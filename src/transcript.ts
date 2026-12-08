@@ -1,0 +1,161 @@
+// Read-only access to Claude Code session transcripts (<configDir>/projects/<folder>/<uuid>.jsonl),
+// for Le Hub: the last text messages of an agent and a one-line summary of what it is doing.
+// Only text is kept: tool inputs and results (which can hold file contents, commands, secrets
+// printed by a command) are never returned; a tool call shows only as its tool name.
+
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+export interface TextMessage {
+  role: "user" | "assistant";
+  text: string;
+  at: number | null; // epoch seconds
+}
+
+const MAX_TEXT = 4000;
+const TAIL_BYTES = 2 * 1024 * 1024;
+const HEAD_BYTES = 256 * 1024;
+
+function readRange(file: string, start: number, length: number): string {
+  const fd = openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(length);
+    const n = readSync(fd, buf, 0, length, start);
+    return buf.subarray(0, n).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Parsed JSON lines of the end of a transcript (the first, possibly cut, line is dropped). */
+function tailLines(file: string, bytes = TAIL_BYTES): Record<string, unknown>[] {
+  const size = statSync(file).size;
+  const start = Math.max(0, size - bytes);
+  const lines = readRange(file, start, size - start).split("\n");
+  if (start > 0) lines.shift();
+  return parseLines(lines);
+}
+
+function parseLines(lines: string[]): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const l of lines) {
+    if (!l.trim()) continue;
+    try {
+      out.push(JSON.parse(l));
+    } catch {
+      // a line being written, or cut by the tail read
+    }
+  }
+  return out;
+}
+
+/** Claude Code's own wrappers (slash commands, reminders, command output) are not conversation. */
+const isNoise = (t: string) => t.startsWith("<") || t.startsWith("Caveat:") || t === "[Request interrupted by user]";
+
+/** The text of one transcript entry, or undefined when it holds none (tool call, tool result, meta). */
+export function entryText(e: Record<string, unknown>): { role: "user" | "assistant"; text: string; tools: string[] } | undefined {
+  if ((e.type !== "user" && e.type !== "assistant") || e.isMeta || e.isSidechain) return undefined;
+  const msg = e.message as { content?: unknown } | undefined;
+  const content = msg?.content;
+  const texts: string[] = [];
+  const tools: string[] = [];
+  if (typeof content === "string") texts.push(content);
+  else if (Array.isArray(content)) {
+    for (const p of content as { type?: string; text?: unknown; name?: unknown }[]) {
+      if (p?.type === "text" && typeof p.text === "string") texts.push(p.text);
+      if (p?.type === "tool_use" && typeof p.name === "string") tools.push(p.name);
+    }
+  }
+  const text = texts
+    .map((t) => t.trim())
+    .filter((t) => t && !isNoise(t))
+    .join("\n\n");
+  if (!text && !tools.length) return undefined;
+  return { role: e.type as "user" | "assistant", text, tools };
+}
+
+function epoch(ts: unknown): number | null {
+  const ms = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+/** Last `limit` text messages, oldest first, each at most 4000 characters. */
+export function lastMessages(file: string, limit = 30): TextMessage[] {
+  const out: TextMessage[] = [];
+  for (const e of tailLines(file)) {
+    const t = entryText(e);
+    if (!t?.text) continue;
+    out.push({ role: t.role, text: t.text.length > MAX_TEXT ? `${t.text.slice(0, MAX_TEXT - 1)}…` : t.text, at: epoch(e.timestamp) });
+  }
+  return out.slice(-limit);
+}
+
+/** One line on what the session is doing: its last assistant text, or the tool it is running. */
+export function activityLine(file: string): string | null {
+  const entries = tailLines(file, 256 * 1024);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const t = entryText(entries[i]);
+    if (!t) continue;
+    if (t.role === "user") return t.text ? `Message : ${firstLine(t.text)}` : null;
+    if (t.text) return firstLine(t.text);
+    if (t.tools.length) return `Outil : ${t.tools[t.tools.length - 1]}`;
+  }
+  return null;
+}
+
+function firstLine(s: string): string {
+  const line =
+    s
+      .split("\n")
+      .map((l) => l.trim())
+      .find(Boolean) ?? "";
+  return line.length > 160 ? `${line.slice(0, 159)}…` : line;
+}
+
+/** First user text of a transcript (to match it with the prompt acr launched it with). */
+export function firstUserText(file: string): string | undefined {
+  const lines = readRange(file, 0, HEAD_BYTES).split("\n");
+  for (const e of parseLines(lines)) {
+    const t = entryText(e);
+    if (t?.role === "user" && t.text) return t.text;
+  }
+  return undefined;
+}
+
+/** Transcript of a known Claude Code session id (orchestrators have a fixed one). */
+export function findBySessionId(projectsDir: string, sessionId: string): string | undefined {
+  if (!/^[0-9a-f-]{36}$/.test(sessionId) || !existsSync(projectsDir)) return undefined;
+  for (const d of readdirSync(projectsDir)) {
+    const f = join(projectsDir, d, `${sessionId}.jsonl`);
+    if (existsSync(f)) return f;
+  }
+  return undefined;
+}
+
+/**
+ * Transcript of an agent acr launched (its Claude session id is not known): a transcript created
+ * after the launch (within 10 min) whose first user message starts like the agent's prompt.
+ */
+export function findByPrompt(projectsDir: string, launchedAt: number, prompt: string): string | undefined {
+  if (!existsSync(projectsDir)) return undefined;
+  const head = prompt.trim().slice(0, 200);
+  if (!head) return undefined;
+  const candidates: { file: string; born: number }[] = [];
+  for (const d of readdirSync(projectsDir)) {
+    const dir = join(projectsDir, d);
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const n of names) {
+      if (!n.endsWith(".jsonl")) continue;
+      const st = statSync(join(dir, n));
+      const born = st.birthtimeMs / 1000;
+      if (born >= launchedAt - 10 && born <= launchedAt + 600) candidates.push({ file: join(dir, n), born });
+    }
+  }
+  candidates.sort((a, b) => a.born - b.born);
+  return candidates.find((c) => firstUserText(c.file)?.startsWith(head))?.file;
+}

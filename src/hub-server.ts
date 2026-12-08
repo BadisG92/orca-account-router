@@ -1,0 +1,271 @@
+// Le Hub HTTP server (node:http only). Every effect comes from `HubDeps`: hub-cli.ts passes the
+// real ones (Orca, files, keychain), tests pass fakes. Contract: ~/Projects/le-hub/docs/api.md.
+// Never logged: headers, the bearer token, request bodies.
+
+import { randomBytes } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import {
+  AGENT_RE,
+  API_VERSION,
+  APPROVAL_RE,
+  changeKey,
+  type Device,
+  HubError,
+  type HubSnapshot,
+  type JournalEntry,
+  MAX_BODY,
+  NAME_RE,
+  type PairState,
+  type Peer,
+  pairingDecision,
+  parseAnswerBody,
+  parseDeviceBody,
+  parseMissionBody,
+  tokenMatches,
+} from "./hub.ts";
+import type { HudResult } from "./hud.ts";
+import type { TextMessage } from "./transcript.ts";
+
+export interface AgentDetail {
+  id: string;
+  title: string;
+  project: string;
+  account: string;
+  model: string;
+  state: string;
+  messages: TextMessage[];
+}
+
+export interface Journal {
+  actions: HudResult[];
+  entries: JournalEntry[];
+  proposals: { date: string; markdown: string }[];
+}
+
+export interface HubDeps {
+  token: string;
+  selfUser: () => number | undefined; // Tailscale user id of the Mac
+  whois: (ip: string) => Promise<Peer | undefined>;
+  loadPairing: () => PairState;
+  savePairing: (s: PairState) => void;
+  snapshot: () => Promise<HubSnapshot>;
+  agent: (id: string) => Promise<AgentDetail | undefined>;
+  journal: () => Promise<Journal>;
+  // Actions: return a French note, throw HubError (404, 409…) to refuse.
+  answer: (approvalId: string, text: string) => string;
+  mission: (target: string, text: string) => string;
+  orchestrator: (name: string, action: "stop" | "restart") => string;
+  addDevice: (d: Device) => void;
+  hudLog: () => HudResult[];
+  logHud: (r: HudResult) => void;
+  log: (line: string) => void;
+  now: () => number;
+  pollMs?: number; // how often SSE checks for a new snapshot (default 5 s)
+  pingMs?: number; // SSE keep-alive comment (default 15 s)
+}
+
+const MAX_SSE_CLIENTS = 8;
+
+function send(res: ServerResponse, status: number, body: unknown): void {
+  const data = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(data),
+    "cache-control": "no-store",
+  });
+  res.end(data);
+}
+
+/** Read a JSON body of at most MAX_BODY bytes. Empty body -> undefined. */
+function readBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const declared = Number(req.headers["content-length"] ?? 0);
+    if (declared > MAX_BODY) return reject(new HubError(413, "requête trop grande"));
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let failed = false;
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size > MAX_BODY && !failed) {
+        failed = true;
+        reject(new HubError(413, "requête trop grande"));
+        req.resume();
+        return;
+      }
+      if (!failed) chunks.push(c);
+    });
+    req.on("end", () => {
+      if (failed) return;
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (!raw.trim()) return resolve(undefined);
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new HubError(400, "JSON invalide"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+export function createHubServer(deps: HubDeps): Server {
+  const pollMs = deps.pollMs ?? 5000;
+  const pingMs = deps.pingMs ?? 15_000;
+  const clients = new Set<ServerResponse>();
+  const inFlight = new Set<string>(); // mission requestIds being applied
+  let lastKey = "";
+  let timers: NodeJS.Timeout[] = [];
+
+  const actionId = () => `hub-${randomBytes(4).toString("hex")}`;
+
+  /** Run an action, log it in the HUD log (applied or refused), answer {ok, note}. */
+  function action(res: ServerResponse, id: string, kind: string, target: string, fn: () => string): void {
+    const at = deps.now();
+    try {
+      const note = fn();
+      deps.logHud({ id, at, kind, target, ok: true, note });
+      send(res, 200, { ok: true, note });
+    } catch (e) {
+      const err = e instanceof HubError ? e : new HubError(500, "erreur interne");
+      if (!(e instanceof HubError)) deps.log(`action ${kind} failed: ${(e as Error).message}`);
+      deps.logHud({ id, at, kind, target, ok: false, note: err.message });
+      send(res, err.status, { error: err.message });
+    }
+  }
+
+  // --- SSE ---
+  async function broadcast(force = false): Promise<void> {
+    if (!clients.size) return;
+    const snap = await deps.snapshot();
+    const key = changeKey(snap);
+    if (!force && key === lastKey) return;
+    lastKey = key;
+    const frame = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`;
+    for (const c of clients) c.write(frame);
+  }
+
+  function startTimers(): void {
+    if (timers.length) return;
+    timers = [
+      setInterval(() => broadcast().catch((e) => deps.log(`sse: ${(e as Error).message}`)), pollMs),
+      setInterval(() => {
+        for (const c of clients) c.write(": ping\n\n");
+      }, pingMs),
+    ];
+  }
+
+  function stopTimers(): void {
+    for (const t of timers) clearInterval(t);
+    timers = [];
+  }
+
+  async function events(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (clients.size >= MAX_SSE_CLIENTS) throw new HubError(409, "trop de connexions ouvertes");
+    const snap = await deps.snapshot();
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive" });
+    res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+    lastKey = changeKey(snap);
+    clients.add(res);
+    startTimers();
+    req.on("close", () => {
+      clients.delete(res);
+      if (!clients.size) stopTimers();
+    });
+  }
+
+  // --- routes ---
+  async function route(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    const method = req.method ?? "GET";
+
+    if (method === "POST" && path === "/v1/pair") {
+      const ip = (req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
+      const peer = await deps.whois(ip);
+      const state = deps.loadPairing();
+      const d = pairingDecision(peer, state, deps.selfUser(), deps.now());
+      if (!d.ok) {
+        deps.log(`pair refused (${peer?.name ?? ip}): ${d.why}`);
+        throw new HubError(403, d.why);
+      }
+      deps.savePairing({ ...state, claimed: true, openUntil: undefined });
+      deps.log(`pair granted to ${peer?.name}`);
+      return send(res, 200, { token: deps.token });
+    }
+
+    if (!tokenMatches(req.headers.authorization, deps.token)) throw new HubError(401, "non autorisé");
+
+    if (method === "GET") {
+      if (path === "/v1/health") return send(res, 200, { ok: true, version: API_VERSION });
+      if (path === "/v1/snapshot") return send(res, 200, await deps.snapshot());
+      if (path === "/v1/events") return events(req, res);
+      if (path === "/v1/journal") return send(res, 200, await deps.journal());
+      const m = /^\/v1\/agents\/([^/]+)$/.exec(path);
+      if (m) {
+        let id: string;
+        try {
+          id = decodeURIComponent(m[1]);
+        } catch {
+          throw new HubError(400, "identifiant invalide");
+        }
+        if (!AGENT_RE.test(id)) throw new HubError(400, "identifiant invalide");
+        const a = await deps.agent(id);
+        if (!a) throw new HubError(404, `agent ${id} inconnu`);
+        return send(res, 200, a);
+      }
+      throw new HubError(404, "route inconnue");
+    }
+
+    if (method === "POST") {
+      const ans = /^\/v1\/approvals\/([^/]+)\/answer$/.exec(path);
+      if (ans) {
+        const id = ans[1];
+        if (!APPROVAL_RE.test(id)) throw new HubError(400, "identifiant de question invalide");
+        const { answer } = parseAnswerBody(await readBody(req));
+        return action(res, actionId(), "answer", id, () => deps.answer(id, answer));
+      }
+      if (path === "/v1/missions") {
+        const m = parseMissionBody(await readBody(req));
+        const done = deps.hudLog().find((r) => r.id === m.requestId && r.ok);
+        if (done) return send(res, 200, { ok: true, note: `déjà appliquée : ${done.note}` });
+        if (inFlight.has(m.requestId)) throw new HubError(409, "mission déjà en cours d'envoi");
+        inFlight.add(m.requestId);
+        try {
+          return action(res, m.requestId, "mission", m.target, () => deps.mission(m.target, m.text));
+        } finally {
+          inFlight.delete(m.requestId);
+        }
+      }
+      const orch = /^\/v1\/orchestrators\/([^/]+)\/(stop|restart)$/.exec(path);
+      if (orch) {
+        const name = orch[1];
+        if (!NAME_RE.test(name)) throw new HubError(400, "nom d'orchestrateur invalide");
+        const act = orch[2] as "stop" | "restart";
+        return action(res, actionId(), act, name, () => deps.orchestrator(name, act));
+      }
+      if (path === "/v1/devices") {
+        const d = parseDeviceBody(await readBody(req), deps.now());
+        return action(res, actionId(), "device", d.environment, () => {
+          deps.addDevice(d);
+          return "appareil enregistré pour les notifications";
+        });
+      }
+    }
+    throw new HubError(404, "route inconnue");
+  }
+
+  const server = createServer((req, res) => {
+    const started = Date.now();
+    const path = (req.url ?? "/").split("?")[0];
+    res.on("finish", () => deps.log(`${req.method} ${path} ${res.statusCode} ${Date.now() - started}ms`));
+    route(req, res, path).catch((e) => {
+      if (res.headersSent) return void res.end();
+      if (e instanceof HubError) return send(res, e.status, { error: e.message });
+      deps.log(`error on ${path}: ${(e as Error).message}`);
+      send(res, 500, { error: "erreur interne" });
+    });
+  });
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 15_000; // time to receive a request; SSE responses are not cut by it
+  server.maxHeadersCount = 50;
+  server.on("close", stopTimers);
+  return server;
+}

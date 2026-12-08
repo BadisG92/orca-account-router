@@ -1,0 +1,88 @@
+// Transcripts (temporary files) and the APNs JWT (a throwaway key): no keychain, no network.
+import assert from "node:assert/strict";
+import { generateKeyPairSync, verify } from "node:crypto";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { apnsJwt, lineToPem, pemToLine } from "../src/apns.ts";
+import { activityLine, findByPrompt, findBySessionId, lastMessages } from "../src/transcript.ts";
+
+const line = (o: unknown) => `${JSON.stringify(o)}\n`;
+const user = (content: unknown, ts = "2026-12-08T10:00:00.000Z", extra = {}) => ({
+  type: "user",
+  timestamp: ts,
+  message: { role: "user", content },
+  ...extra,
+});
+const asst = (content: unknown[], ts = "2026-12-08T10:00:01.000Z") => ({
+  type: "assistant",
+  timestamp: ts,
+  message: { role: "assistant", content },
+});
+
+function transcript(): { dir: string; file: string } {
+  const dir = mkdtempSync(join(tmpdir(), "acr-hub-"));
+  mkdirSync(join(dir, "-Users-x-proj"));
+  const file = join(dir, "-Users-x-proj", "0d34b5ba-f5f1-4503-a4f6-688aa7f4b2a1.jsonl");
+  writeFileSync(
+    file,
+    [
+      line({ type: "mode", mode: "normal" }),
+      line(user("Mission : fais le serveur")),
+      line(asst([{ type: "thinking", thinking: "secret thoughts" }])),
+      line(asst([{ type: "tool_use", name: "Bash", input: { command: "cat ~/.env" } }])),
+      line(user([{ type: "tool_result", content: "API_KEY=abc" }])),
+      line(user("<system-reminder>noise</system-reminder>")),
+      line(user("meta", undefined, { isMeta: true })),
+      line(
+        asst([
+          { type: "text", text: "Je lance les tests.\nDétail" },
+          { type: "tool_use", name: "Read", input: { file_path: "/etc/x" } },
+        ]),
+      ),
+      line(asst([{ type: "tool_use", name: "Edit", input: {} }])),
+    ].join(""),
+  );
+  return { dir, file };
+}
+
+test("transcript: text messages only, no tool payloads", () => {
+  const { file } = transcript();
+  const msgs = lastMessages(file);
+  assert.deepEqual(msgs, [
+    { role: "user", text: "Mission : fais le serveur", at: 1796724000 },
+    { role: "assistant", text: "Je lance les tests.\nDétail", at: 1796724001 },
+  ]);
+  const all = JSON.stringify(msgs);
+  for (const leak of ["API_KEY", ".env", "/etc/x", "secret thoughts", "noise"]) assert.equal(all.includes(leak), false, leak);
+  assert.equal(activityLine(file), "Outil : Edit");
+  writeFileSync(file, line(asst([{ type: "text", text: `  \n${"a".repeat(300)}\nsuite` }])), { flag: "a" });
+  assert.equal(activityLine(file)?.length, 160);
+  assert.equal(lastMessages(file, 1).length, 1);
+});
+
+test("transcript: found by session id or by the launch prompt", () => {
+  const { dir, file } = transcript();
+  assert.equal(findBySessionId(dir, "0d34b5ba-f5f1-4503-a4f6-688aa7f4b2a1"), file);
+  assert.equal(findBySessionId(dir, "../../etc/passwd"), undefined);
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal(findByPrompt(dir, now, "Mission : fais le serveur\n\nplus de détails"), undefined); // prompt longer than the first message
+  assert.equal(findByPrompt(dir, now, "Mission : fais le serveur"), file);
+  assert.equal(findByPrompt(dir, now - 3600, "Mission : fais le serveur"), undefined); // created too long after
+  assert.equal(findByPrompt(dir, now, "autre chose"), undefined);
+});
+
+test("apns: ES256 provider token verifies with the key", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const stored = pemToLine(pem);
+  assert.match(stored, /^[A-Za-z0-9+/=]+$/);
+  const jwt = apnsJwt({ keyId: "ABCDEFGHIJ", teamId: "7M288BM6Q3", topic: "com.BadisG.LeHub" }, lineToPem(stored), 1000);
+  const [h, c, s] = jwt.split(".");
+  assert.deepEqual(JSON.parse(Buffer.from(h, "base64url").toString()), { alg: "ES256", kid: "ABCDEFGHIJ" });
+  assert.deepEqual(JSON.parse(Buffer.from(c, "base64url").toString()), { iss: "7M288BM6Q3", iat: 1000 });
+  const ok = verify("sha256", Buffer.from(`${h}.${c}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(s, "base64url"));
+  assert.equal(ok, true);
+  assert.throws(() => pemToLine("not a key"));
+});

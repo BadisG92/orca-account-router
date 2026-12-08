@@ -1,0 +1,555 @@
+// `acr hub …`: the Le Hub server with its real effects, pairing, APNs key, LaunchAgent.
+//   acr hub serve [--host 127.0.0.1 --port N]   run the server (LaunchAgent: com.user.acr-hub)
+//   acr hub pair                                 reopen pairing for 15 min
+//   acr hub status                               LaunchAgent, pairing, devices, push on/off
+//   acr hub install | uninstall                  LaunchAgent (starts at login, KeepAlive)
+//   acr hub apns install <file.p8> --key-id X --team T
+//   acr hub push-test                            send a test notification to every device
+//
+// State: ~/.acr/hub.json (pairing, APNs key id/team, approvals already pushed),
+// ~/.acr/hub-devices.json (APNs device tokens), ~/.acr/hub.log (no secrets).
+// Secrets (bearer token, APNs key): macOS keychain only (keychain.ts).
+// Loopback test mode (--host 127.0.0.1 only): ACR_HUB_TEST_TOKEN replaces the keychain token and
+// ACR_HUB_TEST_PEER names the Tailscale node a local caller pretends to be, so the server can be
+// exercised with temporary data without touching the keychain or Tailscale.
+
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
+import { promisify } from "node:util";
+import { applyAnswer, sendMission } from "./actions.ts";
+import { type ApnsConfig, apnsJwt, lineToPem, pemToLine, sendApns } from "./apns.ts";
+import { loadApprovals, pendingApprovals } from "./approvals.ts";
+import {
+  APNS_TOPIC,
+  apnsDisposition,
+  checkAnswerable,
+  DEFAULT_ALLOWED,
+  type Device,
+  HUB_PORT,
+  HubError,
+  type HubSnapshot,
+  orchestratorGuard,
+  PAIR_WINDOW,
+  type PairState,
+  type Peer,
+  parseJournal,
+  parseWhois,
+  pushPayload,
+  resolveBind,
+  toPush,
+  upsertDevice,
+} from "./hub.ts";
+import { type AgentDetail, createHubServer, type Journal } from "./hub-server.ts";
+import { logHud, readHudLog } from "./hud.ts";
+import { APNS_SERVICE, keychainGet, keychainHas, keychainSet, TOKEN_SERVICE } from "./keychain.ts";
+import { isIdle, liveTerminals, orca } from "./launch.ts";
+import { loadOrchestrators, saveOrchestrators } from "./orchestrator.ts";
+import type { Snapshot } from "./snapshot.ts";
+import { DATA, ensureData, HOME, loadConfig, readSessions, writeAtomic } from "./store.ts";
+import { activityLine, findByPrompt, findBySessionId, lastMessages } from "./transcript.ts";
+
+const run = promisify(execFile);
+const HUB_FILE = join(DATA, "hub.json");
+const DEVICES_FILE = join(DATA, "hub-devices.json");
+const LOG_FILE = join(DATA, "hub.log");
+const LABEL = "com.user.acr-hub";
+const PLIST = join(HOME, "Library/LaunchAgents", `${LABEL}.plist`);
+const BRAIN = process.env.ACR_BRAIN ?? join(HOME, "Brain");
+const CLI = join(import.meta.dirname, "cli.ts");
+const now = () => Math.floor(Date.now() / 1000);
+const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
+
+interface HubState extends PairState {
+  apns?: { keyId: string; teamId: string };
+  pushed: string[]; // critical approvals already notified
+}
+
+function loadState(): HubState {
+  const s = existsSync(HUB_FILE) ? (JSON.parse(readFileSync(HUB_FILE, "utf8")) as Partial<HubState>) : {};
+  return { claimed: !!s.claimed, openUntil: s.openUntil, allowed: s.allowed ?? DEFAULT_ALLOWED, apns: s.apns, pushed: s.pushed ?? [] };
+}
+
+function saveState(s: HubState): void {
+  ensureData();
+  writeAtomic(HUB_FILE, `${JSON.stringify(s, null, 2)}\n`);
+}
+
+function loadDevices(): Device[] {
+  return existsSync(DEVICES_FILE) ? (JSON.parse(readFileSync(DEVICES_FILE, "utf8")) as Device[]) : [];
+}
+
+function saveDevices(d: Device[]): void {
+  writeAtomic(DEVICES_FILE, `${JSON.stringify(d, null, 2)}\n`);
+}
+
+// --- Tailscale -------------------------------------------------------------------------------
+
+function tailscaleBin(): string {
+  for (const p of ["/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]) {
+    if (existsSync(p)) return p;
+  }
+  return "tailscale";
+}
+
+function tailscaleIp(): string | undefined {
+  try {
+    return execFileSync(tailscaleBin(), ["ip", "-4"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 });
+  } catch {
+    return undefined;
+  }
+}
+
+function tailscaleSelfUser(): number | undefined {
+  try {
+    const s = JSON.parse(execFileSync(tailscaleBin(), ["status", "--json"], { encoding: "utf8", timeout: 5000, maxBuffer: 8 << 20 }));
+    return typeof s.Self?.UserID === "number" ? s.Self.UserID : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function whois(ip: string): Promise<Peer | undefined> {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return undefined;
+  try {
+    const { stdout } = await run(tailscaleBin(), ["whois", "--json", ip], { timeout: 5000 });
+    return parseWhois(stdout);
+  } catch {
+    return undefined;
+  }
+}
+
+// --- reads -----------------------------------------------------------------------------------
+
+function projectsDir(): string {
+  const cfg = loadConfig();
+  return join(cfg.accounts[0]?.configDir ?? join(HOME, ".claude"), "projects");
+}
+
+// Transcript of each acr agent, found once (a miss is retried after a minute).
+const transcriptOf = new Map<string, string>();
+const missAt = new Map<string, number>();
+
+function agentTranscript(s: { id: string; ts: number }): string | undefined {
+  const hit = transcriptOf.get(s.id);
+  if (hit) return hit;
+  if ((missAt.get(s.id) ?? 0) > now() - 60) return undefined;
+  const promptFile = join(DATA, "prompts", `${s.id}.md`);
+  const prompt = existsSync(promptFile) ? readFileSync(promptFile, "utf8") : "";
+  const f = prompt ? findByPrompt(projectsDir(), s.ts, prompt) : undefined;
+  if (f) transcriptOf.set(s.id, f);
+  else missAt.set(s.id, now());
+  return f;
+}
+
+function orchTranscript(name: string): string | undefined {
+  const o = loadOrchestrators().find((x) => x.name === name);
+  return o ? findBySessionId(projectsDir(), o.sessionId) : undefined;
+}
+
+const safe = <T>(fn: () => T, fallback: T): T => {
+  try {
+    return fn();
+  } catch {
+    return fallback;
+  }
+};
+
+const LIVE_STATES = ["working", "waiting", "blocked", "done", "running"];
+
+// `acr snapshot` runs in a child process (it calls top and Orca, ~2 s): the server stays responsive.
+let snapCache: { at: number; value: Promise<HubSnapshot> } | undefined;
+
+function snapshot(): Promise<HubSnapshot> {
+  if (snapCache && Date.now() - snapCache.at < 3000) return snapCache.value;
+  const value = (async () => {
+    const { stdout } = await run(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "snapshot"], {
+      maxBuffer: 32 << 20,
+      timeout: 30_000,
+    });
+    const s = JSON.parse(stdout) as Snapshot;
+    const sessions = new Map(readSessions().map((x) => [x.id, x]));
+    return {
+      ...s,
+      orchestrators: s.orchestrators.map((o) => ({
+        ...o,
+        id: `orch:${o.project}`,
+        activity: o.running ? safe(() => ((f) => (f ? activityLine(f) : null))(orchTranscript(o.project)), null) : null,
+      })),
+      agents: s.agents.map((a) => {
+        const sess = sessions.get(a.id);
+        const f = sess && LIVE_STATES.includes(a.state) ? safe(() => agentTranscript(sess), undefined) : undefined;
+        return { ...a, activity: f ? safe(() => activityLine(f), null) : null };
+      }),
+    };
+  })();
+  snapCache = { at: Date.now(), value };
+  value.catch(() => {
+    snapCache = undefined;
+  });
+  return value;
+}
+
+async function agent(id: string): Promise<AgentDetail | undefined> {
+  const snap = await snapshot();
+  if (id.startsWith("orch:")) {
+    const name = id.slice(5);
+    const o = loadOrchestrators().find((x) => x.name === name);
+    if (!o) return undefined;
+    const s = snap.orchestrators.find((x) => x.project === name);
+    const f = orchTranscript(name);
+    return {
+      id,
+      title: `Orchestrateur ${name}`,
+      project: name,
+      account: o.account ?? "?",
+      model: o.model,
+      state: s?.state ?? "stopped",
+      messages: f ? lastMessages(f) : [],
+    };
+  }
+  const sess = readSessions().find((x) => x.id === id);
+  if (!sess) return undefined;
+  const f = agentTranscript(sess);
+  return {
+    id,
+    title: sess.task,
+    project: basename(sess.project),
+    account: sess.account,
+    model: sess.model,
+    state: snap.agents.find((x) => x.id === id)?.state ?? "ended",
+    messages: f ? lastMessages(f) : [],
+  };
+}
+
+async function journal(): Promise<Journal> {
+  const t = now();
+  const actions = readHudLog()
+    .filter((r) => r.at > t - 48 * 3600)
+    .slice(-50)
+    .reverse();
+  const d = new Date(Date.now() - 6 * 86400_000);
+  const since = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const projects = join(BRAIN, "Projects");
+  const entries = (existsSync(projects) ? readdirSync(projects) : [])
+    .flatMap((p) => {
+      const f = join(projects, p, "Journal.md");
+      return existsSync(f) ? parseJournal(p, readFileSync(f, "utf8"), since) : [];
+    })
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .slice(0, 100);
+  const propDir = join(BRAIN, "Jarvis/Propositions");
+  const proposals = (existsSync(propDir) ? readdirSync(propDir) : [])
+    .filter((f) => f.endsWith(".md"))
+    .sort()
+    .reverse()
+    .slice(0, 7)
+    .map((f) => ({ date: f.replace(/\.md$/, ""), markdown: readFileSync(join(propDir, f), "utf8").slice(0, 20_000) }));
+  return { actions, entries, proposals };
+}
+
+// --- actions ---------------------------------------------------------------------------------
+
+function answer(id: string, text: string): string {
+  checkAnswerable(loadApprovals(), id);
+  try {
+    return applyAnswer(id, text, "badis");
+  } catch (e) {
+    throw new HubError(409, (e as Error).message); // answered in the meantime, or invalid text
+  }
+}
+
+function mission(target: string, text: string): string {
+  try {
+    return sendMission(target, text);
+  } catch (e) {
+    const msg = (e as Error).message;
+    throw new HubError(msg.includes("inconnu") ? 404 : 409, msg);
+  }
+}
+
+/** Stop or restart an orchestrator, only when its session is idle (or stopped, for restart). */
+function orchestrator(name: string, action: "stop" | "restart"): string {
+  const list = loadOrchestrators();
+  const o = list.find((x) => x.name === name);
+  if (!o) throw new HubError(404, `orchestrateur ${name} inconnu`);
+  const running = !!o.terminal && liveTerminals().has(o.terminal);
+  const refused = orchestratorGuard(action, { running, idle: running && !!o.terminal && isIdle(o.terminal) });
+  if (refused) throw refused;
+  if (running && o.terminal) orca(["terminal", "close", "--terminal", o.terminal]);
+  if (action === "stop") {
+    o.paused = true;
+    saveOrchestrators(list);
+    return `${name} arrêté (acr tick ne le relance pas avant un redémarrage)`;
+  }
+  // Same path as `acr orchestrator start`: resumes the conversation, answers startup screens
+  // (up to a minute), keeps roles in step. Detached so the server answers at once. Unpaused
+  // first, so that `acr tick` starts it anyway if this start fails.
+  o.paused = undefined;
+  saveOrchestrators(list);
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "orchestrator", "start", o.project], {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+  return `redémarrage de ${name} lancé`;
+}
+
+// --- push ------------------------------------------------------------------------------------
+
+let jwtCache: { jwt: string; at: number; keyId: string } | undefined;
+
+function apnsReady(s = loadState()): { cfg: ApnsConfig; pem: string } | undefined {
+  if (!s.apns) return undefined;
+  const line = keychainGet(APNS_SERVICE);
+  if (!line) return undefined;
+  return { cfg: { keyId: s.apns.keyId, teamId: s.apns.teamId, topic: APNS_TOPIC }, pem: lineToPem(line) };
+}
+
+function jwtFor(cfg: ApnsConfig, pem: string): string {
+  // Apple accepts a provider token for an hour and rejects refreshing it more than every 20 min.
+  if (!jwtCache || jwtCache.keyId !== cfg.keyId || now() - jwtCache.at > 40 * 60) {
+    jwtCache = { jwt: apnsJwt(cfg, pem, now()), at: now(), keyId: cfg.keyId };
+  }
+  return jwtCache.jwt;
+}
+
+/** Send `payload` to every device; drop the tokens APNs no longer knows. Returns how many got it. */
+async function pushAll(payload: unknown): Promise<{ sent: number; results: string[] }> {
+  const ready = apnsReady();
+  if (!ready) return { sent: 0, results: ["push désactivé (pas de clé APNs)"] };
+  const jwt = jwtFor(ready.cfg, ready.pem);
+  let devices = loadDevices();
+  const results: string[] = [];
+  let sent = 0;
+  for (const d of [...devices]) {
+    const r = await sendApns(jwt, ready.cfg, d, payload);
+    const disp = apnsDisposition(r.status, r.reason);
+    results.push(`${d.token.slice(0, 8)}… (${d.environment}): ${r.status} ${r.reason ?? ""} -> ${disp}`);
+    if (disp === "ok") sent++;
+    if (disp === "drop") devices = devices.filter((x) => x.token !== d.token);
+  }
+  if (devices.length !== loadDevices().length) saveDevices(devices);
+  return { sent, results };
+}
+
+let pushing = false;
+
+/** One notification per new pending critical approval. */
+async function pushNewApprovals(): Promise<void> {
+  if (pushing) return;
+  pushing = true;
+  try {
+    const s = loadState();
+    if (!apnsReady(s) || !loadDevices().length) return;
+    for (const a of toPush(pendingApprovals(loadApprovals()), s.pushed)) {
+      const r = await pushAll(pushPayload(a));
+      for (const line of r.results) log(`push ${a.id}: ${line}`);
+      // Mark it unless every attempt failed for a transient reason (network): retried next round.
+      if (r.sent > 0 || !loadDevices().length || r.results.every((x) => !x.endsWith("-> error"))) {
+        const st = loadState();
+        st.pushed = [...st.pushed, a.id].slice(-200);
+        saveState(st);
+      }
+    }
+  } catch (e) {
+    log(`push: ${(e as Error).message}`);
+  } finally {
+    pushing = false;
+  }
+}
+
+// --- serve -----------------------------------------------------------------------------------
+
+function ensureToken(): string {
+  const t = keychainGet(TOKEN_SERVICE);
+  if (t) return t;
+  const fresh = randomBytes(32).toString("base64url");
+  keychainSet(TOKEN_SERVICE, fresh);
+  log("generated a new bearer token (stored in the keychain)");
+  return fresh;
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function serve(opts: { host?: string; port?: string }): Promise<void> {
+  ensureData();
+  if (opts.port && opts.host === undefined) throw new Error("--port is only accepted with --host 127.0.0.1");
+  const port = opts.port ? Number(opts.port) : HUB_PORT;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("bad --port");
+  // Rotate the LaunchAgent log at 5 MB.
+  if (existsSync(LOG_FILE) && statSync(LOG_FILE).size > 5 << 20) renameSync(LOG_FILE, `${LOG_FILE}.1`);
+
+  let host: string;
+  for (;;) {
+    const b = resolveBind({ override: opts.host, tailscaleIp: opts.host === undefined ? tailscaleIp() : undefined });
+    if ("host" in b) {
+      host = b.host;
+      break;
+    }
+    if (opts.host !== undefined) throw new Error(b.error);
+    log(`${b.error}; retrying in 10 s`);
+    await wait(10_000);
+  }
+
+  const loopback = host === "127.0.0.1";
+  const testPeer = loopback ? process.env.ACR_HUB_TEST_PEER : undefined;
+  const token = (loopback && process.env.ACR_HUB_TEST_TOKEN) || ensureToken();
+  let selfUser = testPeer ? 1 : tailscaleSelfUser();
+
+  const server = createHubServer({
+    token,
+    selfUser: () => selfUser,
+    whois: async (ip) => {
+      if (testPeer) return ip === "127.0.0.1" ? { name: testPeer.toLowerCase(), user: 1, tagged: false, shared: false } : undefined;
+      selfUser = tailscaleSelfUser() ?? selfUser;
+      return whois(ip);
+    },
+    loadPairing: loadState,
+    savePairing: (p) => saveState({ ...loadState(), ...p }),
+    snapshot,
+    agent,
+    journal,
+    answer,
+    mission,
+    orchestrator,
+    addDevice: (d) => saveDevices(upsertDevice(loadDevices(), d)),
+    hudLog: () => readHudLog(),
+    logHud,
+    log,
+    now,
+  });
+  server.on("error", (e) => {
+    log(`server error: ${e.message}`);
+    process.exit(1); // launchd restarts it (e.g. Tailscale address gone)
+  });
+  server.listen(port, host, () => {
+    const addr = server.address();
+    log(
+      `acr hub listening on ${host}:${typeof addr === "object" && addr ? addr.port : port}; push ${apnsReady() ? "on" : "off (no APNs key)"}`,
+    );
+  });
+  setInterval(() => void pushNewApprovals(), 15_000);
+  for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => server.close(() => process.exit(0)));
+}
+
+// --- LaunchAgent -----------------------------------------------------------------------------
+
+export function plist(acrBin: string, logFile: string, path: string): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${LABEL}</string>
+  <!-- acr hub serve: Le Hub server, on the Tailscale address only. Logs hold no secrets. -->
+  <key>ProgramArguments</key>
+  <array><string>${acrBin}</string><string>hub</string><string>serve</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>${path}</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>${logFile}</string>
+  <key>StandardErrorPath</key><string>${logFile}</string>
+</dict>
+</plist>
+`;
+}
+
+const uid = () => String(process.getuid?.() ?? 501);
+
+function launchctl(args: string[]): boolean {
+  try {
+    execFileSync("/bin/launchctl", args, { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function install(): void {
+  ensureData();
+  const path = `${HOME}/.local/bin:${HOME}/.local/share/mise/shims:/opt/homebrew/bin:/usr/bin:/bin`;
+  if (existsSync(PLIST)) renameSync(PLIST, `${PLIST}.bak`);
+  writeAtomic(PLIST, plist(join(HOME, ".local/bin/acr"), LOG_FILE, path));
+  launchctl(["bootout", `gui/${uid()}/${LABEL}`]);
+  if (!launchctl(["bootstrap", `gui/${uid()}`, PLIST])) throw new Error(`launchctl bootstrap failed for ${PLIST}`);
+  console.log(`installed and started ${LABEL} (${PLIST}); log ${LOG_FILE}`);
+}
+
+function uninstall(): void {
+  launchctl(["bootout", `gui/${uid()}/${LABEL}`]);
+  if (existsSync(PLIST)) {
+    try {
+      execFileSync("trash", [PLIST], { stdio: "ignore" });
+    } catch {
+      renameSync(PLIST, `${PLIST}.removed`);
+    }
+  }
+  console.log(`${LABEL} stopped and removed`);
+}
+
+function status(): void {
+  const s = loadState();
+  const loaded = launchctl(["print", `gui/${uid()}/${LABEL}`]);
+  const ip = tailscaleIp()?.trim();
+  const devices = loadDevices();
+  const t = now();
+  console.log(`LaunchAgent\t${existsSync(PLIST) ? "installed" : "not installed"}${loaded ? ", running" : ""}`);
+  console.log(`address\t${ip ? `${ip}:${HUB_PORT}` : "Tailscale down"}`);
+  console.log(`token\t${keychainHas(TOKEN_SERVICE) ? "in keychain" : "not created yet (first serve)"}`);
+  console.log(
+    `pairing\t${!s.claimed ? "open (never claimed)" : s.openUntil && s.openUntil > t ? `open for ${Math.ceil((s.openUntil - t) / 60)} min` : "closed"} — allowed: ${s.allowed.join(", ")}`,
+  );
+  console.log(`devices\t${devices.map((d) => `${d.token.slice(0, 8)}… (${d.environment})`).join(", ") || "none"}`);
+  console.log(
+    `push\t${s.apns && keychainHas(APNS_SERVICE) ? `on (key ${s.apns.keyId}, team ${s.apns.teamId})` : "off (no APNs key: acr hub apns install)"}`,
+  );
+}
+
+function apnsInstall(file: string | undefined, keyId: string | undefined, team: string | undefined): void {
+  if (!file || !keyId || !team) throw new Error("usage: acr hub apns install <file.p8> --key-id X --team T");
+  if (!/^[A-Z0-9]{10}$/.test(keyId) || !/^[A-Z0-9]{10}$/.test(team)) throw new Error("--key-id and --team are 10 characters (A-Z, 0-9)");
+  keychainSet(APNS_SERVICE, pemToLine(readFileSync(file, "utf8")));
+  const s = loadState();
+  s.apns = { keyId, teamId: team };
+  saveState(s);
+  jwtCache = undefined;
+  console.log(`APNs key ${keyId} stored in the keychain (${APNS_SERVICE}); push is on. ${file} is no longer needed by acr.`);
+}
+
+export async function hubCommand(args: string[], opts: { host?: string; port?: string; keyId?: string; team?: string }): Promise<void> {
+  const [sub, ...rest] = args;
+  switch (sub) {
+    case "serve":
+      return serve(opts);
+    case "pair": {
+      const s = loadState();
+      s.openUntil = now() + PAIR_WINDOW;
+      saveState(s);
+      console.log(`pairing open for ${PAIR_WINDOW / 60} min (allowed: ${s.allowed.join(", ")}): open Le Hub on the iPhone`);
+      return;
+    }
+    case "status":
+      return status();
+    case "install":
+      return install();
+    case "uninstall":
+      return uninstall();
+    case "apns":
+      if (rest[0] !== "install") throw new Error("usage: acr hub apns install <file.p8> --key-id X --team T");
+      return apnsInstall(rest[1], opts.keyId, opts.team);
+    case "push-test": {
+      if (!loadDevices().length) throw new Error("no device registered yet (the app registers on launch)");
+      const r = await pushAll({ aps: { alert: { title: "Le Hub", body: "Notification de test" }, sound: "default" } });
+      for (const line of r.results) console.log(line);
+      if (!r.sent) process.exitCode = 1;
+      return;
+    }
+    default:
+      throw new Error("usage: acr hub serve|pair|status|install|uninstall|apns install|push-test");
+  }
+}

@@ -13,7 +13,7 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - No proxy, no relay, no token pooling behind one endpoint.
 - Usage read from local files only (Claude Code status line `rate_limits` snapshots). Never call Anthropic servers with the user's tokens.
 - Credentials only in the macOS Keychain; never in clear text in a file, log or message.
-- No third-party network calls, no telemetry, minimal dependencies.
+- No third-party network calls, no telemetry, minimal dependencies. Two exceptions, both requested by the owner: Tailscale (Le Hub's link to the iPhone; the server binds only the Mac's Tailscale IPv4), and outbound HTTPS/2 to Apple Push Notification service (`api.push.apple.com` / `api.sandbox.push.apple.com`) from `acr hub serve`, to notify the iPhone of critical approvals. Nothing else leaves the Mac.
 - Readable, commented code: the owner reviews everything.
 - Shared across account profiles via symlinks: settings.json, global CLAUDE.md, skills, commands, MCP config. Never credentials.
 - Account eligibility per repo/mission is explicit config: an account may only serve the work it is allowed to (e.g. a client's account for that client's missions).
@@ -21,7 +21,7 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 ## Commands
 - `just setup` (dev tooling + link `acr`), `just test`, `just typecheck`, `just lint`, `just check` (all + `orca plugin validate`).
 - After editing `plugin/`: `just plugin-install` and re-run the printed `--approve` command (the installed copy is pinned to its content hash).
-- Runtime: `acr init|status|pick|launch|run|route|dashboard|orchestrator|notify|tick|ask|answer|approvals|roles|apply-inbox|publish` (usage at the top of `src/cli.ts`).
+- Runtime: `acr init|status|pick|launch|run|route|dashboard|orchestrator|notify|tick|ask|answer|approvals|roles|apply-inbox|publish|hub` (usage at the top of `src/cli.ts`; `acr hub …` at the top of `src/hub-cli.ts`).
 
 ## Layout
 - `src/` — CLI, Node 26 running TypeScript directly (type stripping, no build, erasable syntax only, no runtime dependencies). `pick.ts` is pure (all rules, tested in `test/pick.test.ts`); `store.ts` local state; `launch.ts` Orca/claude processes; `dashboard.ts`.
@@ -32,6 +32,7 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - Publisher permissions: `--permission-mode default` + a PermissionRequest hook in its `--settings` (`bin/acr publisher-permission`, rule `publisherDecision` in publish.ts): allows only the three Artifacts db tools and Write of `<digits>.json` directly in `~/.acr/hud-inbox`; refuses everything else; Bash/Edit/Read/web/Agent also denied by `--disallowedTools`. No shell in that session, so page text can never become a command. `PUBLISHER_VERSION` or a different checkout path → the running publisher is replaced when idle.
 - Orchestrators accept `--extra-args "…"` (stored as `extraArgs`, split shell-like without expansion, each word quoted) so `acr tick` restarts them the same way (Friday: `--channels=plugin:telegram@claude-plugins-official`). `--env NAME=VALUE` (repeatable, stored as `env`) adds environment before `claude`; a value `keychain:<service>` becomes a `security find-generic-password` lookup at each start, so secrets are never stored by acr nor typed into Orca. A restart repoints `~/.acr/roles.json` entries that named the old terminal.
 - Pushes: as before (change ≥10 min apart, hourly heartbeat), plus at once for a new pending question and every tick (5 min) while questions are pending, and one follow-up push after HUD actions were applied.
+- Le Hub server (`acr hub serve`, contract `~/Projects/le-hub/docs/api.md`): `src/hub.ts` pure rules (bind, auth, pairing, validation, idle guard, push payload; tested in `test/hub*.test.ts`), `src/hub-server.ts` node:http routes over injected effects, `src/hub-cli.ts` real effects + `acr hub serve|pair|status|install|uninstall|apns install|push-test`, `src/transcript.ts` read-only transcript text (never tool payloads), `src/apns.ts` ES256 JWT + HTTP/2, `src/keychain.ts` (`acr-hub-token`, `acr-hub-apns-key`; written through `security -i` on stdin so secrets never appear in argv), `src/actions.ts` typing/answers/missions shared with the CLI. Binds only the Tailscale IPv4 on 8787 (retries while Tailscale is down); `--host 127.0.0.1 [--port N]` is the only override, and only there `ACR_HUB_TEST_TOKEN` / `ACR_HUB_TEST_PEER` replace the keychain token and `tailscale whois`. State: `~/.acr/hub.json` (pairing, APNs key id/team, pushed ids), `hub-devices.json`, log `hub.log`. LaunchAgent `com.user.acr-hub` (`acr hub install`). Hub "stop" sets `paused` on the orchestrator: `acr tick` leaves it stopped until a restart/start.
 - `plugin/` — Orca plugin `local.acr-router`: launch hook → `acr route`, `agent.status.changed` → `acr notify`, status bar; never put logic there.
 - `bin/acr` — wrapper linked into `~/.local/bin`.
 - Runtime data: `~/.acr/` (accounts.json, sessions.jsonl, prompts/, DASHBOARD.md, dashboard.json). Usage snapshots: `<account configDir>/.acr-usage.json`, written by `~/dotfiles/claude/statusline.sh`. launchd `com.user.acr-dashboard` refreshes the dashboard every 5 min.
@@ -49,4 +50,7 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - Node's `parseArgs` rejects `--extra-args --channels …` (value starting with a dash): cli.ts rewrites it as `--extra-args=…`.
 - Claude Code's `--channels` is variadic: written `--channels plugin:x` it swallows the first-start prompt that follows. Use `--channels=plugin:x`.
 - Jarvis's home terminal is registered as orchestrator "jarvis" (project = home folder): `projectOf` picks the deepest orchestrator folder so it does not swallow every project.
+- An acr agent's Claude session id is unknown (only orchestrators have a fixed one): Le Hub finds its transcript as the `.jsonl` created within 10 min of the launch whose first user message starts with the saved prompt (`~/.acr/prompts/<id>.md`).
+- `acr hub serve` builds snapshots by running `acr snapshot` in a child process (~2 s, `top`), so the server's event loop is never blocked by it.
+- Orca's `tui-idle` wait only succeeds on a Claude Code TUI: any other program in a terminal (e.g. `cat`) always counts as busy.
 - Keychain service per account: `Claude Code-credentials-<sha256(configDir)[0:8]>`; only check existence, never `-w`.
