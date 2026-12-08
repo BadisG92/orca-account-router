@@ -48,6 +48,8 @@ export function significantHash(s: Snapshot): string {
     ]),
     o: s.orchestrators,
     g: s.agents.map((g) => [g.id, g.state]),
+    // Mac: memory in 10-point steps and its pressure level, so a strained Mac shows up quickly.
+    m: s.system ? [Math.round((s.system.mem.used / s.system.mem.total) * 10), s.system.mem.pressure] : null,
   };
   return createHash("sha256").update(JSON.stringify(key)).digest("hex").slice(0, 16);
 }

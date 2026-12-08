@@ -1,0 +1,21 @@
+- generic [active] [ref=f1e1]:
+  - banner [ref=f1e2]:
+    - generic [ref=f1e3]:
+      - heading "Comptes Claude" [level=1] [ref=f1e4]
+      - paragraph [ref=f1e5]: Connexion aux données…
+      - 'img "Sur 24 heures : usage sur 5 heures de chaque compte, mémoire du Mac et activité des agents" [ref=f1e9]'
+  - generic [ref=f1e11]:
+    - generic [ref=f1e12]:
+      - heading "En ce moment" [level=2] [ref=f1e13]
+      - paragraph [ref=f1e15]: Aucun projet actif.
+    - generic [ref=f1e16]:
+      - heading "Mémoire du Mac" [level=2] [ref=f1e17]
+      - paragraph [ref=f1e19]: Pas encore de relevé du Mac.
+  - generic [ref=f1e21]:
+    - heading "Journal des tâches (48 h)" [level=2] [ref=f1e22]
+    - generic:
+      - table:
+        - rowgroup
+    - paragraph [ref=f1e23]: Aucune tâche déléguée.
+  - contentinfo [ref=f1e24]:
+    - generic [ref=f1e25]: Envoyé par le Mac (acr, orca-account-router) quand quelque chose change, et au moins toutes les heures. Usage lu en local dans la barre de statut de Claude Code ; aucun identifiant n'est transmis.

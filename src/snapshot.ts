@@ -9,12 +9,22 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { effectivePct } from "./pick.ts";
 import { DATA, writeAtomic } from "./store.ts";
+import { type SystemStats, systemStats } from "./system.ts";
 import type { AccountState, Orchestrator, Session } from "./types.ts";
 
 const HISTORY = join(DATA, "usage-history.jsonl");
 const AGENT_STATES = join(DATA, "agent-states.json");
 
-type Sample = { ts: number; u: Record<string, [number | null, number | null]> };
+// u: account id -> [5 h %, 7 d %]; m: Mac memory used %; c: Mac CPU %.
+type Sample = { ts: number; u: Record<string, [number | null, number | null]>; m?: number; c?: number };
+
+function trySystem(): SystemStats | undefined {
+  try {
+    return systemStats();
+  } catch {
+    return undefined; // Mac stats are a bonus: never block the usage data
+  }
+}
 
 export function recordSample(states: AccountState[], now: number): void {
   const u: Sample["u"] = {};
@@ -24,7 +34,13 @@ export function recordSample(states: AccountState[], now: number): void {
       s.usage?.sevenDay ? effectivePct(s.usage.sevenDay, now) : null,
     ];
   }
-  appendFileSync(HISTORY, `${JSON.stringify({ ts: now, u })}\n`, { mode: 0o600 });
+  const sys = trySystem();
+  const sample: Sample = { ts: now, u };
+  if (sys) {
+    sample.m = Math.round((sys.mem.used / sys.mem.total) * 100);
+    sample.c = sys.cpu.pct;
+  }
+  appendFileSync(HISTORY, `${JSON.stringify(sample)}\n`, { mode: 0o600 });
   // Keep 48 h: rewrite the file when it holds older lines.
   const lines = readFileSync(HISTORY, "utf8").split("\n").filter(Boolean);
   const keep = lines.filter((l) => (JSON.parse(l) as Sample).ts > now - 48 * 3600);
@@ -77,10 +93,12 @@ export interface Snapshot {
     model: string;
     mode: string;
     state: string; // working | waiting | done | ended | subtask | from-orca
+    last: number; // last status change Orca reported (end time, roughly, once ended)
     reason: string;
     parent: boolean;
   }[];
   history: Sample[];
+  system?: SystemStats;
 }
 
 export function buildSnapshot(
@@ -107,6 +125,7 @@ export function buildSnapshot(
     model: s.model,
     mode: s.mode,
     state: stateOf(s),
+    last: agentStates[s.id]?.at ?? s.ts,
     reason: s.reason,
     parent: !!s.parent,
   }));
@@ -135,5 +154,6 @@ export function buildSnapshot(
     })),
     agents: agents.reverse(),
     history: history(now),
+    system: trySystem(),
   };
 }
