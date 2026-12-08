@@ -6,11 +6,24 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DATA, ensureData, HOME } from "./store.ts";
-import type { Account, Config } from "./types.ts";
+import type { Account, Config, Effort } from "./types.ts";
 
 /** Quote a string for a POSIX shell: wrap in single quotes, escape inner single quotes. */
 export function shq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+export const EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max"];
+
+/** Check a `--effort` value; throws with the list of accepted levels. */
+export function parseEffort(value: string): Effort {
+  if (!(EFFORTS as readonly string[]).includes(value)) throw new Error(`--effort must be one of ${EFFORTS.join(", ")} (got "${value}")`);
+  return value as Effort;
+}
+
+/** ` --effort <level>` for a shell command, or nothing when no effort was asked (Claude Code's default). */
+export function effortFlag(effort: Effort | undefined): string {
+  return effort ? ` --effort ${shq(parseEffort(effort))}` : "";
 }
 
 export function newSessionId(): string {
@@ -36,8 +49,8 @@ const CHILD_ENV = "JARVIS_CHILD=1 ACR_ROLE=worker";
  * The shell command an Orca terminal runs. The prompt is kept in a file so that no quoting of
  * user text is needed, and an explicit CLAUDE_CONFIG_DIR wins over Orca's selected account.
  */
-export function terminalCommand(a: Account, model: string, promptFile: string): string {
-  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)} "$(cat ${shq(promptFile)})"`;
+export function terminalCommand(a: Account, model: string, promptFile: string, effort?: Effort): string {
+  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)}${effortFlag(effort)} "$(cat ${shq(promptFile)})"`;
 }
 
 export function savePrompt(id: string, prompt: string): string {
@@ -51,6 +64,7 @@ export function savePrompt(id: string, prompt: string): string {
 export function launchTerminal(opts: {
   account: Account;
   model: string;
+  effort?: Effort;
   prompt: string;
   id: string;
   title: string;
@@ -65,7 +79,7 @@ export function launchTerminal(opts: {
     "--title",
     opts.title,
     "--command",
-    terminalCommand(opts.account, opts.model, file),
+    terminalCommand(opts.account, opts.model, file, opts.effort),
     "--keep-open",
   ]);
   return result?.terminal?.handle ?? result?.handle ?? "";
@@ -149,8 +163,23 @@ export function answerStartupScreens(
   return "timeout";
 }
 
+/** Arguments of a headless `claude -p` run (the prompt goes on stdin). */
+export function headlessArgs(opts: { model: string; effort?: Effort; budgetUsd?: number }): string[] {
+  const args = ["-p", "--model", opts.model, "--output-format", "text"];
+  if (opts.effort) args.push("--effort", parseEffort(opts.effort));
+  if (opts.budgetUsd) args.push("--max-budget-usd", String(opts.budgetUsd));
+  return args;
+}
+
 /** Run Claude Code headless (`claude -p`) on `a` in `project`; returns its text answer. */
-export function runHeadless(opts: { account: Account; model: string; prompt: string; project: string; budgetUsd?: number }): {
+export function runHeadless(opts: {
+  account: Account;
+  model: string;
+  effort?: Effort;
+  prompt: string;
+  project: string;
+  budgetUsd?: number;
+}): {
   ok: boolean;
   output: string;
 } {
@@ -158,9 +187,13 @@ export function runHeadless(opts: { account: Account; model: string; prompt: str
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("ORCA_")) env[k] = v;
   Object.assign(env, { CLAUDE_CONFIG_DIR: opts.account.configDir, JARVIS_CHILD: "1", BRAIN_SYNC: "1", ACR_ROLE: "worker" });
-  const args = ["-p", "--model", opts.model, "--output-format", "text"];
-  if (opts.budgetUsd) args.push("--max-budget-usd", String(opts.budgetUsd));
-  const r = spawnSync("claude", args, { cwd: opts.project, env, input: opts.prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync("claude", headlessArgs(opts), {
+    cwd: opts.project,
+    env,
+    input: opts.prompt,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
   return { ok: r.status === 0, output: (r.stdout || r.stderr || "").trim() };
 }
 

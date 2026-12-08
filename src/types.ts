@@ -35,6 +35,9 @@ export interface Usage {
   ts: number; // when the snapshot was written (epoch seconds)
 }
 
+// Claude Code's `--effort` levels (how hard the model thinks). Absent = Claude Code's default.
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+
 export interface Session {
   id: string;
   ts: number; // launch time (epoch seconds)
@@ -42,6 +45,7 @@ export interface Session {
   project: string;
   task: string;
   model: string;
+  effort?: Effort; // --effort given at launch; absent = Claude Code's default
   size: Size;
   mode: "terminal" | "headless" | "orca"; // orca = started from Orca's UI, routed by the plugin
   reason: string;
@@ -54,6 +58,8 @@ export interface Orchestrator {
   project: string; // absolute path; the orchestrator may only delegate inside it
   name: string; // shown as the Remote Control session name "Jarvis · <name>"
   model: string;
+  // Claude Code --effort level; absent = Claude Code's default. Kept for restarts like extraArgs.
+  effort?: Effort;
   sessionId: string; // fixed Claude Code session id, so a restart resumes the same conversation
   terminal?: string; // current Orca terminal handle
   account?: string; // account it currently runs on (the orchestrator account, or a worker while that one is full)

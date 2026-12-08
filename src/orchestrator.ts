@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { orca, savePrompt, shq } from "./launch.ts";
+import { effortFlag, orca, savePrompt, shq } from "./launch.ts";
 import { DATA, HOME, writeAtomic } from "./store.ts";
 import type { Account, Config, Orchestrator, Session } from "./types.ts";
 
@@ -78,7 +78,7 @@ export function orchestratorCommand(o: Orchestrator, account: Account, resume: b
   const extra = splitArgs(o.extraArgs ?? "")
     .map((a) => ` ${shq(a)}`)
     .join("");
-  return `${env} claude --model ${shq(o.model)} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
+  return `${env} claude --model ${shq(o.model)}${effortFlag(o.effort)} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
 }
 
 /**

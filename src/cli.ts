@@ -1,15 +1,19 @@
 // acr — orca-account-router command line.
 //   acr init                          discover Orca's managed Claude accounts into ~/.acr/accounts.json
 //   acr status [--json]               accounts, usage, running agents
-//   acr pick   --project P [--model M] [--size s|m|l] [--account A] [--json]
-//   acr launch --project P --task T (--prompt X | --prompt-file F) [--model M] [--size s|m|l] [--account A] [--worktree SEL] [--json]
-//   acr run    --project P --task T (--prompt X | --prompt-file F) [--model M] [--size s|m|l] [--account A] [--budget USD]
+//   acr pick   --project P [--model M] [--effort E] [--size s|m|l] [--account A] [--json]
+//   acr launch --project P --task T (--prompt X | --prompt-file F) [--model M] [--effort E] [--size s|m|l] [--account A] [--worktree SEL] [--json]
+//   acr run    --project P --task T (--prompt X | --prompt-file F) [--model M] [--effort E] [--size s|m|l] [--account A] [--budget USD]
+//                                     --effort low|medium|high|xhigh|max is passed to claude; omitted = Claude
+//                                     Code's default (pick only checks and echoes it: it starts nothing)
 //   acr route  --project P [--model M]    (used by the Orca plugin) pick, record, print {configDir} as JSON
+//                                     (no --effort: Orca builds that command line, acr only picks the account)
 //   acr dashboard                     rewrite ~/.acr/DASHBOARD.md and dashboard.json
-//   acr orchestrator start|stop <project> [--model M] [--extra-args "..."] [--env NAME=VALUE]...
-//                                     long-lived project orchestrator (Remote Control); extra Claude CLI
-//                                     args and env (VALUE "keychain:<service>" = read from the keychain
-//                                     at each start) are kept for restarts
+//   acr orchestrator start|stop <project> [--model M] [--effort E] [--extra-args "..."] [--env NAME=VALUE]...
+//                                     long-lived project orchestrator (Remote Control); effort, extra Claude
+//                                     CLI args and env (VALUE "keychain:<service>" = read from the keychain
+//                                     at each start) are kept for restarts; start again with a new --effort
+//                                     to change it (--effort "" = back to Claude Code's default)
 //   acr orchestrator list
 //   acr notify --terminal ID --pane KEY --state S       (Orca plugin) tell an agent's orchestrator
 //   acr snapshot                      JSON of what the phone dashboard shows
@@ -58,6 +62,7 @@ import {
   newSessionId,
   orca,
   paneKeyOf,
+  parseEffort,
   runHeadless,
 } from "./launch.ts";
 import {
@@ -87,7 +92,7 @@ import {
 import { launchAllowed } from "./roles.ts";
 import { buildSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
-import type { PickRequest, Session, Size } from "./types.ts";
+import type { Effort, PickRequest, Session, Size } from "./types.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
 // parseArgs: rewrite "--extra-args V" as "--extra-args=V".
@@ -105,6 +110,7 @@ const { positionals, values: v } = parseArgs({
     prompt: { type: "string" },
     "prompt-file": { type: "string" },
     model: { type: "string", default: "opus" },
+    effort: { type: "string" },
     size: { type: "string", default: "m" },
     account: { type: "string" },
     worktree: { type: "string" },
@@ -139,6 +145,16 @@ function request(): PickRequest {
   const project = realpathSync(resolve(v.project as string));
   if (!["s", "m", "l"].includes(v.size as string)) fail("--size must be s, m or l");
   return { project, model: v.model as string, size: v.size as Size, account: v.account };
+}
+
+/** The validated --effort, or undefined when it was not given (claude then runs at its default). */
+function effortOption(): Effort | undefined {
+  if (v.effort === undefined) return undefined;
+  try {
+    return parseEffort(v.effort);
+  } catch (e) {
+    return fail((e as Error).message);
+  }
 }
 
 function promptText(): string {
@@ -185,14 +201,17 @@ function cmdStatus(): void {
 }
 
 function cmdPick(): void {
+  const effort = effortOption();
   const r = choose(request());
-  if (v.json) console.log(JSON.stringify(r.ok ? { ok: true, account: r.account.id, configDir: r.account.configDir, reason: r.reason } : r));
-  else console.log(r.ok ? `${r.account.id}: ${r.reason}` : `refused: ${r.reason}`);
+  if (v.json) {
+    console.log(JSON.stringify(r.ok ? { ok: true, account: r.account.id, configDir: r.account.configDir, reason: r.reason, effort } : r));
+  } else console.log(r.ok ? `${r.account.id}: ${r.reason}${effort ? ` (effort ${effort})` : ""}` : `refused: ${r.reason}`);
   if (!r.ok) process.exit(2);
 }
 
 function cmdLaunch(headless: boolean): void {
   const req = request();
+  const effort = effortOption();
   const allowed = launchAllowed(process.env, req.project);
   if (!allowed.ok) fail(allowed.reason);
   const task = (v.task as string) ?? fail("--task is required (a short title)");
@@ -208,6 +227,7 @@ function cmdLaunch(headless: boolean): void {
     project: req.project,
     task,
     model: req.model,
+    effort,
     size: req.size,
     mode: headless ? "headless" : "terminal",
     reason: r.reason,
@@ -218,7 +238,7 @@ function cmdLaunch(headless: boolean): void {
     logSession(session);
     refresh();
     const budget = v.budget ? Number(v.budget) : undefined;
-    const out = runHeadless({ account: r.account, model: req.model, prompt, project: req.project, budgetUsd: budget });
+    const out = runHeadless({ account: r.account, model: req.model, effort, prompt, project: req.project, budgetUsd: budget });
     console.log(out.output);
     if (!out.ok) process.exit(1);
     return;
@@ -226,6 +246,7 @@ function cmdLaunch(headless: boolean): void {
   session.terminal = launchTerminal({
     account: r.account,
     model: req.model,
+    effort,
     prompt,
     id,
     title: `[${r.account.id}] ${task}`.slice(0, 60),
@@ -273,7 +294,10 @@ function cmdOrchestrator(): void {
   const list = loadOrchestrators();
   if (sub === "list") {
     const live = liveTerminals();
-    for (const o of list) console.log(`${o.name}\t${o.terminal && live.has(o.terminal) ? "running" : "stopped"}\t${o.model}\t${o.project}`);
+    for (const o of list)
+      console.log(
+        `${o.name}\t${o.terminal && live.has(o.terminal) ? "running" : "stopped"}\t${o.model}${o.effort ? ` (effort ${o.effort})` : ""}\t${o.project}`,
+      );
     if (!list.length) console.log("no orchestrator");
     return;
   }
@@ -290,6 +314,8 @@ function cmdOrchestrator(): void {
   }
   const extra = v["extra-args"];
   if (extra !== undefined) splitArgs(extra); // refuse a malformed value before saving it
+  // --effort "" clears a stored effort (back to Claude Code's default), like an empty --extra-args.
+  const effort = v.effort === "" ? "" : effortOption();
   let env: Record<string, string> | undefined;
   try {
     env = v.env?.length ? parseEnv(v.env, existing?.env) : undefined;
@@ -299,8 +325,10 @@ function cmdOrchestrator(): void {
   const live = liveTerminals();
   if (existing?.terminal && live.has(existing.terminal)) {
     const extraChanged = extra !== undefined && extra !== (existing.extraArgs ?? "");
-    if (extraChanged || env) {
+    const effortChanged = effort !== undefined && effort !== (existing.effort ?? "");
+    if (extraChanged || effortChanged || env) {
       if (extraChanged) existing.extraArgs = extra || undefined;
+      if (effortChanged) existing.effort = effort || undefined;
       if (env) existing.env = Object.keys(env).length ? env : undefined;
       saveOrchestrators(list);
       console.log(`${existing.name} already running; options saved, applied at its next restart (acr orchestrator stop + start)`);
@@ -312,6 +340,7 @@ function cmdOrchestrator(): void {
   const o = existing ?? newOrchestrator(project, v.model as string);
   o.paused = undefined;
   if (extra !== undefined) o.extraArgs = extra || undefined;
+  if (effort !== undefined) o.effort = effort || undefined;
   if (env) o.env = Object.keys(env).length ? env : undefined;
   const account = orchestratorAccount(loadConfig());
   const previous = o.terminal;
@@ -321,7 +350,7 @@ function cmdOrchestrator(): void {
   if (o.terminal) answerStartupScreens(o.terminal, isTrusted(project, loadConfig().trustedRoots));
   saveOrchestrators([...list.filter((x) => x !== existing), o]);
   console.log(
-    `${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}${o.extraArgs ? `, extra args: ${o.extraArgs}` : ""}`,
+    `${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}${o.effort ? `, effort: ${o.effort}` : ""}${o.extraArgs ? `, extra args: ${o.extraArgs}` : ""}`,
   );
 }
 
