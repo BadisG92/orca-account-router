@@ -1,0 +1,195 @@
+// Approvals queue: questions agents ask while they keep working, answered later by Jarvis or by
+// Badis (from Telegram through Friday, or from the phone HUD). Shared interface: see
+// ~/Brain/Jarvis/Ecosysteme.md.
+//
+//   ~/.acr/approvals.json  array of Approval (below)
+//   ~/.acr/roles.json      {jarvis: <terminal>, friday: <terminal>}: where questions are delivered
+//
+// A normal question goes to Jarvis's terminal; a critical one (production deploy or publish,
+// payments, deleting data the agent did not create, force-push, rewriting main, sending something
+// outward in Badis's name) goes to Friday, which relays it to Badis. Jarvis never answers a
+// critical question itself. The pure functions here hold every rule (tested in
+// test/approvals.test.ts); cli.ts does the terminal I/O.
+
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { basename, join } from "node:path";
+import { DATA, HOME, writeAtomic } from "./store.ts";
+
+export const APPROVALS_FILE = join(DATA, "approvals.json");
+export const ROLES_FILE = join(DATA, "roles.json");
+
+export type Answerer = "jarvis" | "badis";
+export type RoleName = "jarvis" | "friday";
+
+export interface Approval {
+  id: string;
+  at: number; // epoch seconds
+  project: string; // short project name of the asker
+  terminal: string; // asker's Orca terminal (ORCA_TERMINAL_HANDLE): the answer is typed there
+  question: string;
+  options: string[];
+  critical: boolean;
+  status: "pending" | "answered";
+  answer?: string;
+  by?: Answerer;
+  answeredAt?: number;
+  delivered?: boolean; // the question reached Jarvis's or Friday's terminal (retried by `acr tick`)
+}
+
+export type Roles = Partial<Record<RoleName, string>>;
+
+const MAX_TEXT = 2000;
+
+/** Messages are typed into a terminal: one line, so Enter is pressed only once at the end. */
+export function oneLine(s: string): string {
+  return s.replace(/\s*[\r\n]+\s*/g, " ").trim();
+}
+
+/** "a|b|c" -> ["a", "b", "c"], empty parts dropped. */
+export function parseOptions(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split("|")
+    .map((o) => oneLine(o))
+    .filter(Boolean);
+}
+
+/** Short name of the asker's project: its orchestrator's name, else the folder under ~/Projects. */
+export function projectOf(cwd: string, orchestrators: { project: string; name: string }[], home = HOME): string {
+  const o = orchestrators.find((x) => cwd === x.project || cwd.startsWith(`${x.project}/`));
+  if (o) return o.name;
+  const root = join(home, "Projects");
+  if (cwd.startsWith(`${root}/`)) return cwd.slice(root.length + 1).split("/")[0];
+  return basename(cwd) || cwd;
+}
+
+export function newApproval(
+  input: { question: string; options?: string[]; critical?: boolean; project: string; terminal: string },
+  existing: Approval[],
+  now: number,
+): Approval {
+  const question = oneLine(input.question);
+  if (!question) throw new Error("the question is empty");
+  if (question.length > MAX_TEXT) throw new Error(`the question is longer than ${MAX_TEXT} characters`);
+  const options = input.options ?? [];
+  if (options.length > 10) throw new Error("at most 10 options");
+  let id: string;
+  do id = `q-${randomBytes(3).toString("hex")}`;
+  while (existing.some((a) => a.id === id));
+  return {
+    id,
+    at: now,
+    project: input.project,
+    terminal: input.terminal,
+    question,
+    options,
+    critical: !!input.critical,
+    status: "pending",
+    delivered: false,
+  };
+}
+
+/** Record an answer in `list` (mutated) and return the approval. Throws on any rule violation. */
+export function answerApproval(list: Approval[], id: string, answer: string, by: Answerer, now: number): Approval {
+  const a = list.find((x) => x.id === id);
+  if (!a) throw new Error(`no question ${id}`);
+  if (a.status === "answered") throw new Error(`${id} was already answered by ${a.by}: ${a.answer}`);
+  if (by !== "jarvis" && by !== "badis") throw new Error('--by must be "jarvis" or "badis"');
+  if (a.critical && by !== "badis") throw new Error(`${id} is critical: only Badis may answer it (--by badis)`);
+  const text = oneLine(answer);
+  if (!text) throw new Error("the answer is empty");
+  if (text.length > MAX_TEXT) throw new Error(`the answer is longer than ${MAX_TEXT} characters`);
+  Object.assign(a, { status: "answered", answer: text, by, answeredAt: now });
+  return a;
+}
+
+export function pendingApprovals(list: Approval[]): Approval[] {
+  return list.filter((a) => a.status === "pending");
+}
+
+/** Who receives a question: Friday for critical ones (relayed to Badis), else Jarvis. */
+export function roleFor(a: Approval): RoleName {
+  return a.critical ? "friday" : "jarvis";
+}
+
+/** Message typed into Jarvis's or Friday's terminal (French: their working language with Badis). */
+export function questionText(a: Approval): string {
+  const opts = a.options.length ? ` Options : ${a.options.join(" | ")}.` : "";
+  if (a.critical) {
+    return (
+      `[acr] Question CRITIQUE ${a.id} de ${a.project} : ${a.question}${opts} ` +
+      "Ne réponds pas toi-même : relaie-la à Badis sur Telegram, puis enregistre sa réponse avec " +
+      `acr answer ${a.id} "<réponse>" --by badis`
+    );
+  }
+  return (
+    `[acr] Question ${a.id} de ${a.project} (terminal ${a.terminal || "?"}) : ${a.question}${opts} ` +
+    `Réponds avec acr answer ${a.id} "<réponse>" --by jarvis (ou transmets à Badis si c'est à lui de décider).`
+  );
+}
+
+/** Message typed into the asker's terminal once answered. */
+export function answerText(a: Approval): string {
+  return `[acr] Réponse à ${a.id} : ${a.answer} (${a.by === "badis" ? "Badis" : "Jarvis"})`;
+}
+
+// --- files ---------------------------------------------------------------------------------
+
+export function loadApprovals(file = APPROVALS_FILE): Approval[] {
+  return existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Approval[]) : [];
+}
+
+export function loadRoles(file = ROLES_FILE): Roles {
+  return existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Roles) : {};
+}
+
+export function saveRoles(r: Roles, file = ROLES_FILE): void {
+  writeAtomic(file, `${JSON.stringify(r, null, 2)}\n`);
+}
+
+const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Run `fn` holding `<file>.lock`: several agents may ask at the same time, and a read-modify-write
+ * without it would lose questions. A lock older than 30 s is a crashed process's: taken over.
+ * With `wait: false`, returns undefined at once when the lock is held.
+ */
+export function withLock<T>(file: string, fn: () => T, opts: { wait?: boolean } = {}): T | undefined {
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      closeSync(openSync(lock, "wx", 0o600));
+      break;
+    } catch {
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 30_000) unlinkSync(lock);
+      } catch {
+        // the holder just released it
+      }
+      if (opts.wait === false) return undefined;
+      if (Date.now() > deadline) throw new Error(`${lock} is held by another acr process`);
+      sleep(50);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lock);
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** Load, change and save approvals.json under the lock; returns what `fn` returns. */
+export function updateApprovals<T>(fn: (list: Approval[]) => T, file = APPROVALS_FILE): T {
+  return withLock(file, () => {
+    const list = loadApprovals(file);
+    const out = fn(list);
+    writeAtomic(file, `${JSON.stringify(list, null, 2)}\n`);
+    return out;
+  }) as T;
+}

@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  type Approval,
+  answerApproval,
+  answerText,
+  loadApprovals,
+  newApproval,
+  parseOptions,
+  pendingApprovals,
+  projectOf,
+  questionText,
+  roleFor,
+  updateApprovals,
+} from "../src/approvals.ts";
+
+const ask = (list: Approval[], critical = false) =>
+  newApproval(
+    { question: "Déployer\nen prod ?", options: parseOptions(" oui | non ||"), critical, project: "ryze", terminal: "term_a" },
+    list,
+    100,
+  );
+
+test("a question is recorded pending, on one line, with its options", () => {
+  const a = ask([]);
+  assert.match(a.id, /^q-[0-9a-f]{6}$/);
+  assert.equal(a.question, "Déployer en prod ?");
+  assert.deepEqual(a.options, ["oui", "non"]);
+  assert.equal(a.status, "pending");
+  assert.equal(a.delivered, false);
+  assert.throws(() => newApproval({ question: "  ", project: "p", terminal: "" }, [], 1), /empty/);
+});
+
+test("normal questions go to Jarvis, critical ones to Friday", () => {
+  assert.equal(roleFor(ask([])), "jarvis");
+  assert.equal(roleFor(ask([], true)), "friday");
+  assert.match(questionText(ask([], true)), /CRITIQUE .*--by badis/);
+  assert.match(questionText(ask([])), /--by jarvis/);
+});
+
+test("answering records who and when, once", () => {
+  const list = [ask([])];
+  const id = list[0].id;
+  const a = answerApproval(list, id, "oui", "jarvis", 200);
+  assert.equal(a.status, "answered");
+  assert.equal(a.by, "jarvis");
+  assert.equal(a.answeredAt, 200);
+  assert.equal(answerText(a), `[acr] Réponse à ${id} : oui (Jarvis)`);
+  assert.equal(pendingApprovals(list).length, 0);
+  assert.throws(() => answerApproval(list, id, "non", "badis", 300), /already answered/);
+  assert.throws(() => answerApproval(list, "q-000000", "x", "badis", 300), /no question/);
+});
+
+test("Jarvis never answers a critical question", () => {
+  const list = [ask([], true)];
+  assert.throws(() => answerApproval(list, list[0].id, "oui", "jarvis", 2), /only Badis/);
+  assert.throws(() => answerApproval(list, list[0].id, "oui", "someone" as "badis", 2), /--by/);
+  assert.equal(answerApproval(list, list[0].id, "non", "badis", 2).by, "badis");
+});
+
+test("project name from the asker's folder", () => {
+  const orch = [{ project: "/h/Projects/ryze", name: "ryze" }];
+  assert.equal(projectOf("/h/Projects/ryze/ios", orch, "/h"), "ryze");
+  assert.equal(projectOf("/h/Projects/media-forge/x", orch, "/h"), "media-forge");
+  assert.equal(projectOf("/h", orch, "/h"), "h");
+});
+
+test("the store survives a round trip and keeps every concurrent question", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "acr-")), "approvals.json");
+  for (let i = 0; i < 5; i++) updateApprovals((list) => void list.push(ask(list)), file);
+  const ids = loadApprovals(file).map((a) => a.id);
+  assert.equal(new Set(ids).size, 5);
+  updateApprovals((list) => answerApproval(list, ids[2], "ok", "badis", 9), file);
+  assert.equal(pendingApprovals(loadApprovals(file)).length, 4);
+});
