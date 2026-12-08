@@ -7,6 +7,8 @@
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadApprovals, loadRoles, pendingApprovals } from "./approvals.ts";
+import { readHudLog } from "./hud.ts";
 import { effectivePct } from "./pick.ts";
 import { DATA, writeAtomic } from "./store.ts";
 import { type SystemStats, systemStats } from "./system.ts";
@@ -83,7 +85,12 @@ export interface Snapshot {
     seenAt: number | null;
     agents: number;
   }[];
-  orchestrators: { project: string; account: string; running: boolean; model: string }[];
+  // state: last status Orca reported for its terminal (working | waiting | done), "stopped" when
+  // the terminal is gone, "running" when no status was seen yet.
+  orchestrators: { project: string; account: string; running: boolean; model: string; state: string; since: number | null }[];
+  approvals: { id: string; project: string; question: string; options: string[]; critical: boolean; at: number }[];
+  hud: { id: string; at: number; kind: string; target: string; ok: boolean; note: string }[]; // last HUD actions applied
+  jarvis: boolean; // Jarvis's terminal is up: the page offers it as a mission target
   agents: {
     id: string;
     ts: number;
@@ -146,12 +153,31 @@ export function buildSnapshot(
         agents: agents.filter((a) => a.account === s.account.id && ["working", "waiting", "blocked", "done"].includes(a.state)).length,
       };
     }),
-    orchestrators: orchestrators.map((o) => ({
-      project: o.name,
-      account: o.account ?? "?",
-      running: !!o.terminal && live.has(o.terminal),
-      model: o.model,
+    orchestrators: orchestrators.map((o) => {
+      const running = !!o.terminal && live.has(o.terminal);
+      const st = agentStates[`orch:${o.name}`];
+      return {
+        project: o.name,
+        account: o.account ?? "?",
+        running,
+        model: o.model,
+        state: running ? (st?.state ?? "running") : "stopped",
+        since: running ? (st?.at ?? null) : null,
+      };
+    }),
+    approvals: pendingApprovals(loadApprovals()).map((a) => ({
+      id: a.id,
+      project: a.project,
+      question: a.question,
+      options: a.options,
+      critical: a.critical,
+      at: a.at,
     })),
+    hud: readHudLog()
+      .filter((r) => r.at > now - 48 * 3600)
+      .slice(-8)
+      .reverse(),
+    jarvis: !!loadRoles().jarvis && live.has(loadRoles().jarvis as string),
     agents: agents.reverse(),
     history: history(now),
     system: trySystem(),

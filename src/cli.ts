@@ -6,18 +6,44 @@
 //   acr run    --project P --task T (--prompt X | --prompt-file F) [--model M] [--size s|m|l] [--account A] [--budget USD]
 //   acr route  --project P [--model M]    (used by the Orca plugin) pick, record, print {configDir} as JSON
 //   acr dashboard                     rewrite ~/.acr/DASHBOARD.md and dashboard.json
-//   acr orchestrator start|stop <project> [--model M]   long-lived project orchestrator (Remote Control)
+//   acr orchestrator start|stop <project> [--model M] [--extra-args "..."]   long-lived project orchestrator
+//                                     (Remote Control); extra Claude CLI args are kept for restarts
 //   acr orchestrator list
 //   acr notify --terminal ID --pane KEY --state S       (Orca plugin) tell an agent's orchestrator
 //   acr snapshot                      JSON of what the phone dashboard shows
 //   acr publish [--force]             push the snapshot to the phone dashboard artifact if it changed
 //   acr publish --slug <artifact>     set the dashboard artifact (once)
-//   acr tick                          (launchd, every 5 min) restart orchestrators, refresh dashboard
+//   acr ask "<question>" [--options "a|b|c"] [--critical] [--terminal ID]   queue a question, print its id
+//   acr answer <id> "<answer>" [--by jarvis|badis]                           answer it (typed into the asker)
+//   acr approvals [--pending] [--json]
+//   acr roles [set jarvis|friday [terminal]]   where questions go (default: this terminal)
+//   acr apply-inbox [file...]         apply what the phone HUD sent (default: ~/.acr/hud-inbox/*.json)
+//   acr tick                          (launchd, every 5 min) restart orchestrators, refresh dashboard,
+//                                     deliver questions, apply the HUD inbox, push the snapshot
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import {
+  type Answerer,
+  type Approval,
+  answerApproval,
+  answerText,
+  loadApprovals,
+  loadRoles,
+  newApproval,
+  parseOptions,
+  pendingApprovals,
+  projectOf,
+  questionText,
+  roleFor,
+  saveRoles,
+  updateApprovals,
+  withLock,
+} from "./approvals.ts";
 import { writeDashboard } from "./dashboard.ts";
+import { applyItems, INBOX_DIR, logHud, missionText, parseInbox, readHudLog } from "./hud.ts";
 import {
   answerStartupScreens,
   discoverAccounts,
@@ -37,16 +63,25 @@ import {
   notificationText,
   orchestratorAccount,
   saveOrchestrators,
+  splitArgs,
   startTerminal,
 } from "./orchestrator.ts";
 import { effectivePct, pick } from "./pick.ts";
-import { loadPublisher, savePublisher, sendPush, shouldPush, significantHash, startPublisher } from "./publish.ts";
+import { loadPublisher, PUBLISHER_VERSION, savePublisher, sendPush, shouldPush, significantHash, startPublisher } from "./publish.ts";
 import { launchAllowed } from "./roles.ts";
 import { buildSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import type { PickRequest, Session, Size } from "./types.ts";
 
+// A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
+// parseArgs: rewrite "--extra-args V" as "--extra-args=V".
+const argv = process.argv.slice(2);
+for (let i = 0; i < argv.length - 1; i++) {
+  if (argv[i] === "--extra-args") argv.splice(i, 2, `--extra-args=${argv[i + 1]}`);
+}
+
 const { positionals, values: v } = parseArgs({
+  args: argv,
   allowPositionals: true,
   options: {
     project: { type: "string" },
@@ -64,6 +99,11 @@ const { positionals, values: v } = parseArgs({
     force: { type: "boolean", default: false },
     state: { type: "string" },
     json: { type: "boolean", default: false },
+    options: { type: "string" },
+    critical: { type: "boolean", default: false },
+    by: { type: "string" },
+    pending: { type: "boolean", default: false },
+    "extra-args": { type: "string" },
   },
 });
 
@@ -227,18 +267,29 @@ function cmdOrchestrator(): void {
     console.log(`stopped ${existing?.name}`);
     return;
   }
+  const extra = v["extra-args"];
+  if (extra !== undefined) splitArgs(extra); // refuse a malformed value before saving it
   const live = liveTerminals();
   if (existing?.terminal && live.has(existing.terminal)) {
+    if (extra !== undefined && extra !== (existing.extraArgs ?? "")) {
+      existing.extraArgs = extra || undefined;
+      saveOrchestrators(list);
+      console.log(`${existing.name} already running; extra args saved, applied at its next restart (acr orchestrator stop + start)`);
+      return;
+    }
     console.log(`${existing.name} already running (terminal ${existing.terminal})`);
     return;
   }
   const o = existing ?? newOrchestrator(project, v.model as string);
+  if (extra !== undefined) o.extraArgs = extra || undefined;
   const account = orchestratorAccount(loadConfig());
   o.terminal = startTerminal(o, account);
   o.account = account.id;
   if (o.terminal) answerStartupScreens(o.terminal, isTrusted(project, loadConfig().trustedRoots));
   saveOrchestrators([...list.filter((x) => x !== existing), o]);
-  console.log(`${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}`);
+  console.log(
+    `${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}${o.extraArgs ? `, extra args: ${o.extraArgs}` : ""}`,
+  );
 }
 
 /** Restart registered orchestrators whose terminal is gone (after a reboot or an Orca restart). */
@@ -286,7 +337,9 @@ function cmdNotify(): void {
   const session = readSessions()
     .reverse()
     .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
-  if (session) writeAgentState(session.id, state, now()); // shown on the phone dashboard
+  if (session)
+    writeAgentState(session.id, state, now()); // shown on the phone dashboard
+  else recordOrchestratorState(state);
   if (state !== "done" && state !== "waiting" && state !== "blocked") return;
   if (!session?.parent || !session.terminal) return;
   if (!liveTerminals().has(session.parent)) return;
@@ -298,6 +351,21 @@ function cmdNotify(): void {
   seen[session.id] = key;
   writeAtomic(file, JSON.stringify(seen));
   orca(["terminal", "send", "--terminal", session.parent, "--text", notificationText(session, state), "--enter"]);
+}
+
+/** Status of an orchestrator's own terminal (not a delegated agent), for the phone dashboard. */
+function recordOrchestratorState(state: string): void {
+  const list = loadOrchestrators();
+  if (!list.length) return;
+  let handle = v.terminal as string | undefined;
+  if (!handle && v.pane) {
+    const t = (orca(["terminal", "list"]).terminals ?? []).find(
+      (x: { tabId: string; leafId: string }) => `${x.tabId}:${x.leafId}` === v.pane,
+    );
+    handle = t?.handle;
+  }
+  const o = handle ? list.find((x) => x.terminal === handle) : undefined;
+  if (o) writeAgentState(`orch:${o.name}`, state, now());
 }
 
 /** Reset the dedupe mark when an agent starts working again, so its next "done" is reported. */
@@ -315,11 +383,17 @@ function cmdNotifyWorking(): void {
   }
 }
 
-/** Push the snapshot to the phone dashboard when it changed (see publish.ts). */
+/** Push the snapshot to the phone dashboard when it changed (see publish.ts), then apply the HUD inbox. */
 function cmdPublish(): void {
   const st = loadPublisher() ?? (v.slug ? { slug: v.slug as string } : undefined);
   if (!st) fail("no dashboard artifact yet: acr publish --slug <artifact slug>");
   if (!st) return;
+  // One publish at a time (tick, a question just asked, a manual run): skip if one is running.
+  const ran = withLock(join(DATA, "publisher.json"), () => publishOnce(st), { wait: false });
+  if (ran === undefined) console.error("acr: a publish is already running");
+}
+
+function publishOnce(st: NonNullable<ReturnType<typeof loadPublisher>>): void {
   if (v.slug) st.slug = v.slug as string;
   const cfg = loadConfig();
   const sessions = readSessions();
@@ -328,21 +402,193 @@ function cmdPublish(): void {
   const t = now();
   const snap = buildSnapshot(accountStates(cfg, sessions), sessions, loadOrchestrators(), live, t);
   const hash = significantHash(snap);
-  if (!shouldPush(hash, st, t, v.force as boolean)) return;
+  if (!shouldPush(hash, st, t, v.force as boolean, snap.approvals.length)) return;
+  // A publisher started by an older acr has other permissions: replace it once it is idle.
+  if (st.terminal && live.has(st.terminal) && st.version !== PUBLISHER_VERSION && isIdle(st.terminal)) {
+    orca(["terminal", "close", "--terminal", st.terminal]);
+    live.delete(st.terminal);
+  }
   if (!st.terminal || !live.has(st.terminal)) {
     st.terminal = startPublisher(orchestratorAccount(cfg), join(HOME, "Projects/orca-account-router"));
+    st.version = PUBLISHER_VERSION;
     savePublisher(st);
     if (st.terminal) answerStartupScreens(st.terminal, true);
   }
-  if (st.terminal && sendPush(st.terminal, st.slug, snap)) {
+  const drop = join(INBOX_DIR, `${t}.json`);
+  if (st.terminal && sendPush(st.terminal, st.slug, snap, drop)) {
     st.lastHash = hash;
     st.lastPush = t;
+    savePublisher(st);
+    // The publisher writes the inbox file as its 4th step (~30 s): wait for it, then apply.
+    const deadline = Date.now() + 150_000;
+    while (!existsSync(drop) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+    if (existsSync(drop)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); // let the write finish
+    applyInbox();
+    return;
   }
   savePublisher(st);
 }
 
+// --- approvals ---------------------------------------------------------------------------
+
+/** Type text into a terminal if it is still open. */
+function typeInto(terminal: string | undefined, text: string, live = liveTerminals()): boolean {
+  if (!terminal || !live.has(terminal)) return false;
+  orca(["terminal", "send", "--terminal", terminal, "--text", text, "--enter"]);
+  return true;
+}
+
+/** Deliver a question to Jarvis (or Friday when critical). Returns false if that terminal is not up. */
+function deliver(a: Approval, live = liveTerminals()): boolean {
+  const role = roleFor(a);
+  if (!typeInto(loadRoles()[role], questionText(a), live)) return false;
+  updateApprovals((list) => {
+    const x = list.find((y) => y.id === a.id);
+    if (x) x.delivered = true;
+  });
+  return true;
+}
+
+/** Start a publish in the background (it may wait for the publisher), so the caller is not held. */
+function publishSoon(): void {
+  if (!loadPublisher()) return;
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", process.argv[1], "publish"], {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+}
+
+function cmdAsk(): void {
+  const question = positionals.slice(1).join(" ");
+  const terminal = (v.terminal as string) ?? process.env.ORCA_TERMINAL_HANDLE ?? "";
+  const cwd = v.project ? realpathSync(resolve(v.project as string)) : process.cwd();
+  const a = updateApprovals((list) => {
+    const x = newApproval(
+      {
+        question,
+        options: parseOptions(v.options),
+        critical: v.critical as boolean,
+        project: projectOf(cwd, loadOrchestrators()),
+        terminal,
+      },
+      list,
+      now(),
+    );
+    list.push(x);
+    return x;
+  });
+  const role = roleFor(a);
+  if (!terminal) console.error("acr: no ORCA_TERMINAL_HANDLE: the answer can only be read with acr approvals");
+  if (!deliver(a)) {
+    console.error(
+      `acr: ${role === "jarvis" ? "Jarvis" : "Friday"}'s terminal is not running (~/.acr/roles.json): ${a.id} stays pending, ` +
+        "delivered by acr tick once it is up" +
+        (a.critical ? "; it also shows on the phone HUD" : ""),
+    );
+  }
+  publishSoon();
+  console.log(a.id);
+}
+
+/** Record an answer and type it into the asker's terminal. Returns a French note for the HUD. */
+function applyAnswer(id: string, answer: string, by: Answerer): string {
+  const a = updateApprovals((list) => answerApproval(list, id, answer, by, now()));
+  return typeInto(a.terminal, answerText(a)) ? `réponse transmise à ${a.project}` : `réponse enregistrée ; terminal de ${a.project} fermé`;
+}
+
+function cmdAnswer(): void {
+  const id = positionals[1];
+  const answer = positionals.slice(2).join(" ");
+  if (!id || !answer) fail('usage: acr answer <id> "<answer>" [--by jarvis|badis]');
+  const by = (v.by ?? "jarvis") as Answerer;
+  const note = applyAnswer(id, answer, by);
+  console.log(`${id} answered by ${by}: ${note}`);
+}
+
+function cmdApprovals(): void {
+  const all = loadApprovals();
+  const list = v.pending ? pendingApprovals(all) : all;
+  if (v.json) return void console.log(JSON.stringify(list, null, 2));
+  if (!list.length) return void console.log(v.pending ? "no pending question" : "no question");
+  for (const a of list) {
+    const head = `${a.id}\t${a.status}${a.critical ? " CRITICAL" : ""}${a.status === "pending" && !a.delivered ? " (not delivered)" : ""}\t${a.project}`;
+    const tail = a.status === "answered" ? `\t-> ${a.answer} (${a.by})` : a.options.length ? `\t[${a.options.join(" | ")}]` : "";
+    console.log(`${head}\t${a.question}${tail}`);
+  }
+}
+
+function cmdRoles(): void {
+  const roles = loadRoles();
+  if (positionals[1] === "set") {
+    const role = positionals[2];
+    if (role !== "jarvis" && role !== "friday") fail("usage: acr roles set jarvis|friday [terminal]");
+    const terminal = positionals[3] ?? process.env.ORCA_TERMINAL_HANDLE;
+    if (!terminal) fail("no terminal given and no ORCA_TERMINAL_HANDLE");
+    roles[role as "jarvis" | "friday"] = terminal;
+    saveRoles(roles);
+  }
+  const live = liveTerminals();
+  for (const r of ["jarvis", "friday"] as const) {
+    const t = roles[r];
+    console.log(`${r}\t${t ?? "-"}\t${t ? (live.has(t) ? "running" : "not running") : "unset"}`);
+  }
+}
+
+/** Questions not yet delivered (Jarvis or Friday was down): try again. */
+function redeliver(): void {
+  const live = liveTerminals();
+  if (!live.size) return;
+  for (const a of pendingApprovals(loadApprovals())) if (!a.delivered) deliver(a, live);
+}
+
+/** Apply the HUD inbox files the publisher wrote (see hud.ts), or the given files. */
+function applyInbox(files?: string[]): void {
+  const list = files?.length
+    ? files
+    : existsSync(INBOX_DIR)
+      ? readdirSync(INBOX_DIR)
+          .filter((f) => f.endsWith(".json"))
+          .sort()
+          .map((f) => join(INBOX_DIR, f))
+      : [];
+  if (!list.length) return;
+  const seen = new Set(readHudLog().map((r) => r.id));
+  const live = liveTerminals();
+  const effects = {
+    answer: (id: string, text: string) => applyAnswer(id, text, "badis"),
+    mission: (target: string, text: string) => {
+      const roles = loadRoles();
+      const terminal = target === "jarvis" ? roles.jarvis : loadOrchestrators().find((o) => o.name === target)?.terminal;
+      if (target !== "jarvis" && !loadOrchestrators().some((o) => o.name === target)) throw new Error(`orchestrateur ${target} inconnu`);
+      if (!typeInto(terminal, missionText(text), live)) throw new Error(`${target} n'est pas lancé : mission non transmise`);
+      return `mission transmise à ${target}`;
+    },
+  };
+  for (const file of list) {
+    const { items, rejected } = parseInbox(readFileSync(file, "utf8"));
+    const t = now();
+    for (const r of applyItems(items, seen, effects, t)) {
+      logHud(r);
+      console.log(`${r.ok ? "applied" : "refused"} ${r.kind} ${r.id} -> ${r.target}: ${r.note}`);
+    }
+    for (const r of rejected) {
+      if (seen.has(r.id)) continue;
+      logHud({ id: r.id, at: t, kind: "?", target: "", ok: false, note: r.why });
+      console.log(`rejected ${r.id}: ${r.why}`);
+    }
+    // A transfer file of the publisher's: its content is now in hud-log.jsonl.
+    if (!files?.length) unlinkSync(file);
+  }
+}
+
 const commands: Record<string, () => void> = {
   publish: cmdPublish,
+  ask: cmdAsk,
+  answer: cmdAnswer,
+  approvals: cmdApprovals,
+  roles: cmdRoles,
+  "apply-inbox": () => applyInbox(positionals.slice(1)),
   orchestrator: cmdOrchestrator,
   notify: () => {
     if (v.state === "working") cmdNotifyWorking();
@@ -360,6 +606,8 @@ const commands: Record<string, () => void> = {
       refresh();
       try {
         recordSample(accountStates(loadConfig()), now());
+        redeliver();
+        applyInbox(); // left over from a push whose file came late
         if (loadPublisher()) cmdPublish();
       } catch {
         // history and the phone dashboard are conveniences; never break the tick
