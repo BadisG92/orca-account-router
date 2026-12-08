@@ -292,6 +292,16 @@ function orchestrator(name: string, action: "stop" | "restart"): string {
     detached: true,
     stdio: "ignore",
   });
+  // The answer has already gone out: a failed start shows up in the app's journal instead.
+  const failed = (why: string) => {
+    log(`restart ${name} failed: ${why}`);
+    const note = `redémarrage de ${name} en échec ; nouvel essai dans les 5 min`;
+    logHud({ id: `hub-${randomBytes(4).toString("hex")}`, at: now(), kind: "restart", target: name, ok: false, note });
+  };
+  child.on("error", (e) => failed(e.message));
+  child.on("exit", (code) => {
+    if (code !== 0) failed(`exit ${code}`);
+  });
   child.unref();
   return `redémarrage de ${name} lancé`;
 }
