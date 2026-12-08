@@ -1,0 +1,25 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Agents (personal)
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/worktrees/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Deps / build (trim to the stack)
+node_modules/
+dist/
+build/
+.venv/
+__pycache__/
+target/
+DerivedData/
+*.xcuserstate

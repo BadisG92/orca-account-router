@@ -1,0 +1,2 @@
+# Gitignored files copied into each `claude -w` worktree
+.env
