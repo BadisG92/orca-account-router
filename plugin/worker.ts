@@ -6,7 +6,9 @@
 // 1. agent.launch.before: for a Claude agent on this Mac, asks `acr route` which account to use and
 //    prefixes the command with CLAUDE_CONFIG_DIR='<that account's folder>'. A prefix is required:
 //    Orca applies its own account variables after hooks, so `env` would be overwritten.
-// 2. Status bar: every minute, shows each account's 5-hour usage from `acr status --json`.
+// 2. agent.status.changed: passes the change to `acr notify`, which tells the orchestrator that
+//    launched that agent (if any) that it finished or is waiting.
+// 3. Status bar: every minute, shows each account's 5-hour usage from `acr status --json`.
 // No network, no credentials: acr only reads local files and asks the Keychain whether an item exists.
 
 import { execFile } from "node:child_process";
@@ -113,6 +115,14 @@ export default function activate(orca: OrcaWorkerApi) {
     // an internal error lets Orca launch as usual.
     if (r.reason) return { deny: `acr: ${r.reason}` };
     orca.log(`route error, launching unchanged: ${r.error}`);
+  });
+
+  orca.events.on("agent.status.changed", (e) => {
+    const args = ["notify", "--state", e.state, "--pane", e.paneKey];
+    if (e.terminalId) args.push("--terminal", e.terminalId);
+    acr(args, 10_000).catch(() => {
+      // acr notify prints nothing: a JSON parse error here is expected and harmless
+    });
   });
 
   orca.commands.register("acr.status", async () => {

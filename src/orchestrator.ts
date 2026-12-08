@@ -1,0 +1,111 @@
+// Project orchestrators: one long-lived Claude Code session per active project, on the
+// orchestrator (personal) account, reachable from the Claude iPhone app through Remote Control
+// ("Jarvis · <project>"). It delegates work to worker accounts with acr, only inside its project.
+//
+// Registry: ~/.acr/orchestrators.json. `acr tick` (launchd, every 5 min) restarts any registered
+// orchestrator whose terminal is gone, resuming the same conversation (fixed session id).
+
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { orca, savePrompt, shq } from "./launch.ts";
+import { DATA, HOME, writeAtomic } from "./store.ts";
+import type { Account, Config, Orchestrator, Session } from "./types.ts";
+
+const REGISTRY = join(DATA, "orchestrators.json");
+
+export function loadOrchestrators(): Orchestrator[] {
+  return existsSync(REGISTRY) ? (JSON.parse(readFileSync(REGISTRY, "utf8")) as Orchestrator[]) : [];
+}
+
+export function saveOrchestrators(list: Orchestrator[]): void {
+  writeAtomic(REGISTRY, `${JSON.stringify(list, null, 2)}\n`);
+}
+
+export function orchestratorAccount(cfg: Config): Account {
+  const a = cfg.accounts.find((x) => x.role === "orchestrator");
+  if (!a) throw new Error("no account has role orchestrator in accounts.json");
+  return a;
+}
+
+/** The standing brief of a project orchestrator (French: it talks to Badis). */
+export function orchestratorPrompt(o: Orchestrator): string {
+  const brain = join(HOME, "Brain/Projects", o.name, `${o.name}.md`);
+  return [
+    `Tu es l'orchestrateur du projet ${o.name} (${o.project}), sur le compte Claude principal de Badis.`,
+    `Badis te parle depuis l'app Claude sur son téléphone (session « Jarvis · ${o.name} »).`,
+    "",
+    "Ton rôle :",
+    `- Connaître le projet : lis ${existsSync(brain) ? brain : "la fiche du projet dans ~/Brain/Projects/ si elle existe"} et AGENTS.md.`,
+    "- Rester léger : tu planifies, tu briefes, tu vérifies. Le gros du travail (code, recherches longues, tests) part sur les comptes agents avec le skill `delegate` (`acr launch` / `acr run`). Tu ne peux déléguer que dans ce projet.",
+    "- Quand un agent termine ou attend une réponse, tu reçois un message « [acr] … » : lis son travail, vérifie-le (diff, tests), corrige ou relance si besoin, puis rends compte à Badis en quelques lignes.",
+    "- Petites tâches : fais-les toi-même.",
+    "- Réponds en français, de façon concise. Statut clair : fait, vérifié, reste à faire.",
+    "",
+    `Pour l'instant, réponds seulement : « Orchestrateur ${o.name} prêt » et attends les instructions de Badis.`,
+  ].join("\n");
+}
+
+/** Has Claude Code already saved this session (so it can be resumed)? */
+function sessionExists(configDir: string, sessionId: string): boolean {
+  const projects = join(configDir, "projects");
+  if (!existsSync(projects)) return false;
+  return readdirSync(projects).some((d) => existsSync(join(projects, d, `${sessionId}.jsonl`)));
+}
+
+/** Open the orchestrator's terminal. First start: new session with a fixed id; later: resume it. */
+export function startTerminal(o: Orchestrator, account: Account): string {
+  const resume = sessionExists(account.configDir, o.sessionId);
+  const session = resume ? `--resume ${o.sessionId}` : `--session-id ${o.sessionId}`;
+  const prompt = resume ? "" : ` "$(cat ${shq(savePrompt(`orch-${o.name}`, orchestratorPrompt(o)))})"`;
+  const env = `ACR_ROLE=orchestrator ACR_SCOPE=${shq(o.project)} CLAUDE_CONFIG_DIR=${shq(account.configDir)}`;
+  const command = `${env} claude --model ${shq(o.model)} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${prompt}`;
+  const r = orca([
+    "terminal",
+    "create",
+    "--worktree",
+    `path:${o.project}`,
+    "--title",
+    `[orchestrateur${account.role === "worker" ? ` · ${account.id}` : ""}] ${o.name}`,
+    "--command",
+    command,
+    "--keep-open",
+  ]);
+  return r?.terminal?.handle ?? "";
+}
+
+export function newOrchestrator(project: string, model: string): Orchestrator {
+  return { project, name: basename(project), model, sessionId: randomUUID(), startedAt: Math.floor(Date.now() / 1000) };
+}
+
+// Failover of orchestrators when the orchestrator account is full. Hysteresis: leave at 95 %
+// (5 h) or 98 % (7 d), come back once the 5-hour window is under 80 % and the week under 95 %.
+export const FAILOVER = { leave5h: 95, leave7d: 98, back5h: 80, back7d: 95 };
+
+/**
+ * Which account an orchestrator should run on now. Pure: `orchUsage` is the orchestrator
+ * account's current usage (%), `current` the account it runs on, `fallback` the best worker.
+ */
+export function desiredAccount(
+  orchId: string,
+  current: string | undefined,
+  orchUsage: { five: number; seven: number },
+  fallback: string | undefined,
+): string {
+  const onOrch = !current || current === orchId;
+  const full = orchUsage.five >= FAILOVER.leave5h || orchUsage.seven >= FAILOVER.leave7d;
+  const recovered = orchUsage.five < FAILOVER.back5h && orchUsage.seven < FAILOVER.back7d;
+  if (onOrch) return full && fallback ? fallback : orchId;
+  return recovered || !fallback ? orchId : current;
+}
+
+/** Message typed into the orchestrator's session when one of its agents changes state. */
+export function notificationText(s: Session, state: string): string {
+  const what = state === "done" ? "a terminé son tour" : "attend une réponse";
+  return (
+    `[acr] L'agent « ${s.task} » (compte ${s.account}) ${what}. ` +
+    `Lis son écran : orca terminal read --terminal ${s.terminal} --screen --json | jq -r '.result.terminal.tail[]' ` +
+    `(ou réponds-lui : orca terminal send --terminal ${s.terminal} --text "…" --enter). ` +
+    "Vérifie le travail puis rends compte à Badis."
+  );
+}

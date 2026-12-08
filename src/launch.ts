@@ -29,7 +29,8 @@ export function orca(args: string[]): any {
 
 // Environment for delegated agents. Our Jarvis hooks (prediction, brain journal) are for the
 // owner's own conversations, so they are switched off in agents driven by the orchestrator.
-const CHILD_ENV = "JARVIS_CHILD=1";
+// ACR_ROLE=worker makes acr refuse to launch further agents from inside them (see roles.ts).
+const CHILD_ENV = "JARVIS_CHILD=1 ACR_ROLE=worker";
 
 /**
  * The shell command an Orca terminal runs. The prompt is kept in a file so that no quoting of
@@ -68,6 +69,26 @@ export function launchTerminal(opts: {
     "--keep-open",
   ]);
   return result?.terminal?.handle ?? result?.handle ?? "";
+}
+
+/** Orca's pane key ("<tabId>:<leafId>") of a terminal handle, as agent status events name it. */
+export function paneKeyOf(handle: string): string | undefined {
+  try {
+    const t = (orca(["terminal", "list"]).terminals ?? []).find((x: { handle: string }) => x.handle === handle);
+    return t ? `${t.tabId}:${t.leafId}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Is Claude Code in this terminal idle (no turn running)? Waits at most ~1.5 s. */
+export function isIdle(handle: string): boolean {
+  try {
+    orca(["terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", "1500"]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Is `project` inside one of the configured trusted roots? */
@@ -131,7 +152,7 @@ export function runHeadless(opts: { account: Account; model: string; prompt: str
   // Drop Orca's per-terminal variables so the child is not mistaken for the parent's session.
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("ORCA_")) env[k] = v;
-  Object.assign(env, { CLAUDE_CONFIG_DIR: opts.account.configDir, JARVIS_CHILD: "1", BRAIN_SYNC: "1" });
+  Object.assign(env, { CLAUDE_CONFIG_DIR: opts.account.configDir, JARVIS_CHILD: "1", BRAIN_SYNC: "1", ACR_ROLE: "worker" });
   const args = ["-p", "--model", opts.model, "--output-format", "text"];
   if (opts.budgetUsd) args.push("--max-budget-usd", String(opts.budgetUsd));
   const r = spawnSync("claude", args, { cwd: opts.project, env, input: opts.prompt, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });

@@ -21,11 +21,12 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 ## Commands
 - `just setup` (dev tooling + link `acr`), `just test`, `just typecheck`, `just lint`, `just check` (all + `orca plugin validate`).
 - After editing `plugin/`: `just plugin-install` and re-run the printed `--approve` command (the installed copy is pinned to its content hash).
-- Runtime: `acr init|status|pick|launch|run|route|dashboard` (usage at the top of `src/cli.ts`).
+- Runtime: `acr init|status|pick|launch|run|route|dashboard|orchestrator|notify|tick` (usage at the top of `src/cli.ts`).
 
 ## Layout
 - `src/` — CLI, Node 26 running TypeScript directly (type stripping, no build, erasable syntax only, no runtime dependencies). `pick.ts` is pure (all rules, tested in `test/pick.test.ts`); `store.ts` local state; `launch.ts` Orca/claude processes; `dashboard.ts`.
-- `plugin/` — Orca plugin `local.acr-router`: delegates every decision to `acr route`; never put logic there.
+- `src/roles.ts` — who may launch (`ACR_ROLE`/`ACR_SCOPE`); `src/orchestrator.ts` — project orchestrators (Remote Control, fixed session id, failover rule `desiredAccount`).
+- `plugin/` — Orca plugin `local.acr-router`: launch hook → `acr route`, `agent.status.changed` → `acr notify`, status bar; never put logic there.
 - `bin/acr` — wrapper linked into `~/.local/bin`.
 - Runtime data: `~/.acr/` (accounts.json, sessions.jsonl, prompts/, DASHBOARD.md, dashboard.json). Usage snapshots: `<account configDir>/.acr-usage.json`, written by `~/dotfiles/claude/statusline.sh`. launchd `com.user.acr-dashboard` refreshes the dashboard every 5 min.
 - `docs/research.md` (phase 1 findings), `docs/architecture.md` (design).
@@ -34,4 +35,6 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - An explicit `CLAUDE_CONFIG_DIR=` prefix on the command beats Orca's selected account; Orca's `env` from hooks does not (applied before Orca's own).
 - `orca terminal read` without `--screen` can miss the last menu lines (trust dialog).
 - Git worktrees inherit Claude Code's folder trust from their main repo.
+- Session history (`projects/`) is shared between account folders (Orca symlinks it), so `claude --resume <id>` works from any account: this is what makes orchestrator failover possible.
+- An `acr notify` message lands in the orchestrator's input; Claude Code queues it if a turn is running.
 - Keychain service per account: `Claude Code-credentials-<sha256(configDir)[0:8]>`; only check existence, never `-w`.

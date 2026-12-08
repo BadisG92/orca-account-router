@@ -6,14 +6,39 @@
 //   acr run    --project P --task T (--prompt X | --prompt-file F) [--model M] [--size s|m|l] [--account A] [--budget USD]
 //   acr route  --project P [--model M]    (used by the Orca plugin) pick, record, print {configDir} as JSON
 //   acr dashboard                     rewrite ~/.acr/DASHBOARD.md and dashboard.json
+//   acr orchestrator start|stop <project> [--model M]   long-lived project orchestrator (Remote Control)
+//   acr orchestrator list
+//   acr notify --terminal ID --pane KEY --state S       (Orca plugin) tell an agent's orchestrator
+//   acr tick                          (launchd, every 5 min) restart orchestrators, refresh dashboard
 
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { writeDashboard } from "./dashboard.ts";
-import { answerStartupScreens, discoverAccounts, isTrusted, launchTerminal, liveTerminals, newSessionId, runHeadless } from "./launch.ts";
-import { pick } from "./pick.ts";
-import { accountStates, CONFIG_FILE, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
+import {
+  answerStartupScreens,
+  discoverAccounts,
+  isIdle,
+  isTrusted,
+  launchTerminal,
+  liveTerminals,
+  newSessionId,
+  orca,
+  paneKeyOf,
+  runHeadless,
+} from "./launch.ts";
+import {
+  desiredAccount,
+  loadOrchestrators,
+  newOrchestrator,
+  notificationText,
+  orchestratorAccount,
+  saveOrchestrators,
+  startTerminal,
+} from "./orchestrator.ts";
+import { effectivePct, pick } from "./pick.ts";
+import { launchAllowed } from "./roles.ts";
+import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import type { PickRequest, Session, Size } from "./types.ts";
 
 const { positionals, values: v } = parseArgs({
@@ -28,6 +53,9 @@ const { positionals, values: v } = parseArgs({
     account: { type: "string" },
     worktree: { type: "string" },
     budget: { type: "string" },
+    terminal: { type: "string" },
+    pane: { type: "string" },
+    state: { type: "string" },
     json: { type: "boolean", default: false },
   },
 });
@@ -97,6 +125,8 @@ function cmdPick(): void {
 
 function cmdLaunch(headless: boolean): void {
   const req = request();
+  const allowed = launchAllowed(process.env, req.project);
+  if (!allowed.ok) fail(allowed.reason);
   const task = (v.task as string) ?? fail("--task is required (a short title)");
   const prompt = promptText();
   const r = choose(req);
@@ -113,6 +143,8 @@ function cmdLaunch(headless: boolean): void {
     size: req.size,
     mode: headless ? "headless" : "terminal",
     reason: r.reason,
+    // An orchestrator's own terminal: it is told when this agent finishes (acr notify).
+    parent: process.env.ACR_ROLE === "orchestrator" ? process.env.ORCA_TERMINAL_HANDLE : undefined,
   };
   if (headless) {
     logSession(session);
@@ -131,6 +163,7 @@ function cmdLaunch(headless: boolean): void {
     title: `[${r.account.id}] ${task}`.slice(0, 60),
     worktree: (v.worktree as string) ?? `path:${req.project}`,
   });
+  session.paneKey = session.terminal ? paneKeyOf(session.terminal) : undefined;
   logSession(session);
   refresh();
   const trust = session.terminal ? answerStartupScreens(session.terminal, isTrusted(req.project, loadConfig().trustedRoots)) : "ready";
@@ -167,7 +200,123 @@ function cmdRoute(): void {
   }
 }
 
+function cmdOrchestrator(): void {
+  const sub = positionals[1];
+  const list = loadOrchestrators();
+  if (sub === "list") {
+    const live = liveTerminals();
+    for (const o of list) console.log(`${o.name}\t${o.terminal && live.has(o.terminal) ? "running" : "stopped"}\t${o.model}\t${o.project}`);
+    if (!list.length) console.log("no orchestrator");
+    return;
+  }
+  const target = positionals[2] ?? v.project;
+  if (!target || (sub !== "start" && sub !== "stop")) fail("usage: acr orchestrator start|stop <project> | list");
+  const project = realpathSync(resolve(target as string));
+  const existing = list.find((o) => o.project === project);
+  if (sub === "stop") {
+    if (!existing) fail(`no orchestrator for ${project}`);
+    if (existing?.terminal) orca(["terminal", "close", "--terminal", existing.terminal]);
+    saveOrchestrators(list.filter((o) => o !== existing));
+    console.log(`stopped ${existing?.name}`);
+    return;
+  }
+  const live = liveTerminals();
+  if (existing?.terminal && live.has(existing.terminal)) {
+    console.log(`${existing.name} already running (terminal ${existing.terminal})`);
+    return;
+  }
+  const o = existing ?? newOrchestrator(project, v.model as string);
+  const account = orchestratorAccount(loadConfig());
+  o.terminal = startTerminal(o, account);
+  o.account = account.id;
+  if (o.terminal) answerStartupScreens(o.terminal, isTrusted(project, loadConfig().trustedRoots));
+  saveOrchestrators([...list.filter((x) => x !== existing), o]);
+  console.log(`${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}`);
+}
+
+/** Restart registered orchestrators whose terminal is gone (after a reboot or an Orca restart). */
+/**
+ * Keep orchestrators running, and on an account with room:
+ * - restart any whose terminal is gone (reboot, Orca restart), resuming the same conversation;
+ * - when the orchestrator account is full, move idle orchestrators to the best worker account
+ *   (history is shared between account folders, so --resume finds the conversation), and move
+ *   them back once it has room again. A busy orchestrator is never moved.
+ */
+function ensureOrchestrators(): void {
+  const list = loadOrchestrators();
+  if (!list.length) return;
+  const live = liveTerminals();
+  if (!live.size) return; // Orca not reachable (or nothing open yet): try again next tick
+  const cfg = loadConfig();
+  const states = accountStates(cfg);
+  const orch = orchestratorAccount(cfg);
+  const orchState = states.find((s) => s.account.id === orch.id);
+  const t = now();
+  const usage = { five: effectivePct(orchState?.usage?.fiveHour, t), seven: effectivePct(orchState?.usage?.sevenDay, t) };
+  let changed = false;
+  for (const o of list) {
+    const best = pick(cfg, states, { project: o.project, model: "any", size: "s" }, t, HOME);
+    const fallback = best.ok && best.account.id !== orch.id ? best.account.id : undefined;
+    const want = desiredAccount(orch.id, o.account, usage, fallback);
+    const running = !!o.terminal && live.has(o.terminal);
+    if (running && (o.account ?? orch.id) === want) continue;
+    if (running && o.terminal) {
+      if (!isIdle(o.terminal)) continue; // never interrupt a turn; try again next tick
+      orca(["terminal", "close", "--terminal", o.terminal]);
+    }
+    const account = cfg.accounts.find((a) => a.id === want) ?? orch;
+    o.terminal = startTerminal(o, account);
+    o.account = account.id;
+    if (o.terminal) answerStartupScreens(o.terminal, isTrusted(o.project, cfg.trustedRoots));
+    changed = true;
+  }
+  if (changed) saveOrchestrators(list);
+}
+
+/** Called by the Orca plugin when an agent's status changes: tell the orchestrator that launched it. */
+function cmdNotify(): void {
+  const state = v.state as string;
+  if (state !== "done" && state !== "waiting" && state !== "blocked") return;
+  const session = readSessions()
+    .reverse()
+    .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
+  if (!session?.parent || !session.terminal) return;
+  if (!liveTerminals().has(session.parent)) return;
+  // One message per agent and state change: Orca can repeat a status.
+  const file = join(DATA, "notified.json");
+  const seen: Record<string, string> = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  const key = state === "done" ? "done" : "waiting";
+  if (seen[session.id] === key) return;
+  seen[session.id] = key;
+  writeAtomic(file, JSON.stringify(seen));
+  orca(["terminal", "send", "--terminal", session.parent, "--text", notificationText(session, state), "--enter"]);
+}
+
+/** Reset the dedupe mark when an agent starts working again, so its next "done" is reported. */
+function cmdNotifyWorking(): void {
+  const file = join(DATA, "notified.json");
+  if (!existsSync(file)) return;
+  const session = readSessions()
+    .reverse()
+    .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
+  if (!session) return;
+  const seen: Record<string, string> = JSON.parse(readFileSync(file, "utf8"));
+  if (seen[session.id]) {
+    delete seen[session.id];
+    writeAtomic(file, JSON.stringify(seen));
+  }
+}
+
 const commands: Record<string, () => void> = {
+  orchestrator: cmdOrchestrator,
+  notify: () => (v.state === "working" ? cmdNotifyWorking() : cmdNotify()),
+  tick: () => {
+    try {
+      ensureOrchestrators();
+    } finally {
+      refresh();
+    }
+  },
   route: cmdRoute,
   init: cmdInit,
   status: cmdStatus,

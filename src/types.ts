@@ -46,6 +46,18 @@ export interface Session {
   mode: "terminal" | "headless" | "orca"; // orca = started from Orca's UI, routed by the plugin
   reason: string;
   terminal?: string; // Orca terminal handle, for terminal sessions
+  paneKey?: string; // Orca pane key of that terminal (agent status events name panes this way)
+  parent?: string; // Orca terminal handle of the orchestrator that launched it (gets notified)
+}
+
+export interface Orchestrator {
+  project: string; // absolute path; the orchestrator may only delegate inside it
+  name: string; // shown as the Remote Control session name "Jarvis · <name>"
+  model: string;
+  sessionId: string; // fixed Claude Code session id, so a restart resumes the same conversation
+  terminal?: string; // current Orca terminal handle
+  account?: string; // account it currently runs on (the orchestrator account, or a worker while that one is full)
+  startedAt: number;
 }
 
 export interface PickRequest {

@@ -3,19 +3,50 @@
   "execution": "trusted-worker",
   "id": "acr-router",
   "name": "Claude account router",
-  "version": "0.1.0",
-  "description": "Picks which Claude Code account an agent launched from Orca runs on (via the local acr CLI) and shows each account's usage in the status bar. Local only: no network.",
-  "engines": { "orca": ">=1.4.274" },
+  "version": "0.2.0",
+  "description": "Picks which Claude Code account an agent launched from Orca runs on (via the local acr CLI), tells an orchestrator when one of its agents finishes, and shows each account's usage in the status bar. Local only: no network.",
+  "engines": {
+    "orca": ">=1.4.274"
+  },
   "main": "worker.ts",
-  "capabilities": [{ "kind": "workspace:read" }],
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ],
   "contributes": {
-    "hooks": [{ "event": "agent.launch.before", "onError": "pass" }],
+    "hooks": [
+      {
+        "event": "agent.launch.before",
+        "onError": "pass"
+      }
+    ],
     "commands": [
-      { "id": "acr.status", "title": "Claude accounts: usage and delegated tasks" },
-      { "id": "acr.refresh", "title": "Claude accounts: refresh usage" }
+      {
+        "id": "acr.status",
+        "title": "Claude accounts: usage and delegated tasks"
+      },
+      {
+        "id": "acr.refresh",
+        "title": "Claude accounts: refresh usage"
+      }
     ],
     "statusBarItems": [
-      { "id": "usage", "text": "Claude …", "icon": "gauge", "tooltip": "Claude accounts usage (acr)", "command": "acr.status" }
+      {
+        "id": "usage",
+        "text": "Claude \u2026",
+        "icon": "gauge",
+        "tooltip": "Claude accounts usage (acr)",
+        "command": "acr.status"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
     ]
   }
 }
