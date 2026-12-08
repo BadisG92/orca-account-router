@@ -58,6 +58,9 @@ export interface Orchestrator {
   terminal?: string; // current Orca terminal handle
   account?: string; // account it currently runs on (the orchestrator account, or a worker while that one is full)
   startedAt: number;
+  // Extra Claude Code CLI arguments, as typed (e.g. "--channels plugin:telegram@claude-plugins-official"
+  // for Friday). Kept so that `acr tick` restarts the orchestrator the same way.
+  extraArgs?: string;
 }
 
 export interface PickRequest {

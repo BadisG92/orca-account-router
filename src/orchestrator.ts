@@ -59,7 +59,10 @@ export function startTerminal(o: Orchestrator, account: Account): string {
   const session = resume ? `--resume ${o.sessionId}` : `--session-id ${o.sessionId}`;
   const prompt = resume ? "" : ` "$(cat ${shq(savePrompt(`orch-${o.name}`, orchestratorPrompt(o)))})"`;
   const env = `ACR_ROLE=orchestrator ACR_SCOPE=${shq(o.project)} CLAUDE_CONFIG_DIR=${shq(account.configDir)}`;
-  const command = `${env} claude --model ${shq(o.model)} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${prompt}`;
+  const extra = splitArgs(o.extraArgs ?? "")
+    .map((a) => ` ${shq(a)}`)
+    .join("");
+  const command = `${env} claude --model ${shq(o.model)} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
   const r = orca([
     "terminal",
     "create",
@@ -72,6 +75,33 @@ export function startTerminal(o: Orchestrator, account: Account): string {
     "--keep-open",
   ]);
   return r?.terminal?.handle ?? "";
+}
+
+/**
+ * Split extra CLI arguments into words like a shell would for plain text: spaces separate words,
+ * '…' and "…" group them. Nothing is expanded: each word is passed to claude quoted (shq).
+ */
+export function splitArgs(s: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote = "";
+  let has = false;
+  for (const c of s) {
+    if (quote) {
+      if (c === quote) quote = "";
+      else cur += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      has = true;
+    } else if (/\s/.test(c)) {
+      if (has || cur) out.push(cur);
+      cur = "";
+      has = false;
+    } else cur += c;
+  }
+  if (quote) throw new Error("extra args: unclosed quote");
+  if (has || cur) out.push(cur);
+  return out;
 }
 
 export function newOrchestrator(project: string, model: string): Orchestrator {
