@@ -1,8 +1,8 @@
 // Local state: config, usage snapshots, Keychain presence check and the session log.
 // Everything lives in ~/.acr (override with ACR_HOME). No secret is ever read or written.
 
-import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -112,9 +112,7 @@ export function accountStates(cfg: Config, sessions = readSessions()): AccountSt
     // Launches after the snapshot are not reflected in it yet; count them so that several
     // launches in a row spread over accounts. Ignore anything older than 5 hours.
     const horizon = Date.now() / 1000 - 5 * 3600;
-    const inFlight: Size[] = sessions
-      .filter((s) => s.account === account.id && s.ts > since && s.ts > horizon)
-      .map((s) => s.size);
+    const inFlight: Size[] = sessions.filter((s) => s.account === account.id && s.ts > since && s.ts > horizon).map((s) => s.size);
     return { account, loggedIn: isLoggedIn(account.configDir), usage, inFlight };
   });
 }

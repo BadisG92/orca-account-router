@@ -47,13 +47,24 @@ export function savePrompt(id: string, prompt: string): string {
 }
 
 /** Open a visible Orca terminal running Claude Code on `a`. Returns the terminal handle. */
-export function launchTerminal(opts: { account: Account; model: string; prompt: string; id: string; title: string; worktree: string }): string {
+export function launchTerminal(opts: {
+  account: Account;
+  model: string;
+  prompt: string;
+  id: string;
+  title: string;
+  worktree: string;
+}): string {
   const file = savePrompt(opts.id, opts.prompt);
   const result = orca([
-    "terminal", "create",
-    "--worktree", opts.worktree,
-    "--title", opts.title,
-    "--command", terminalCommand(opts.account, opts.model, file),
+    "terminal",
+    "create",
+    "--worktree",
+    opts.worktree,
+    "--title",
+    opts.title,
+    "--command",
+    terminalCommand(opts.account, opts.model, file),
     "--keep-open",
   ]);
   return result?.terminal?.handle ?? result?.handle ?? "";
@@ -101,7 +112,10 @@ export function answerTrustPrompt(handle: string, trusted: boolean, timeoutMs = 
 }
 
 /** Run Claude Code headless (`claude -p`) on `a` in `project`; returns its text answer. */
-export function runHeadless(opts: { account: Account; model: string; prompt: string; project: string; budgetUsd?: number }): { ok: boolean; output: string } {
+export function runHeadless(opts: { account: Account; model: string; prompt: string; project: string; budgetUsd?: number }): {
+  ok: boolean;
+  output: string;
+} {
   // Drop Orca's per-terminal variables so the child is not mistaken for the parent's session.
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("ORCA_")) env[k] = v;
@@ -139,7 +153,13 @@ export function discoverAccounts(existing: Config | undefined): Config {
   for (const o of claude.accounts ?? []) {
     if (known.has(o.home)) continue;
     const isOrchestrator = o.home === orchestratorHome && !cfg.accounts.some((a) => a.role === "orchestrator");
-    let id = isOrchestrator ? "perso" : String(o.email ?? "acct").split("@")[0].toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 24);
+    let id = isOrchestrator
+      ? "perso"
+      : String(o.email ?? "acct")
+          .split("@")[0]
+          .toLowerCase()
+          .replace(/[^a-z0-9-]/g, "-")
+          .slice(0, 24);
     for (let n = 2; ids.has(id); n++) id = `${id.replace(/-\d+$/, "")}-${n}`;
     ids.add(id);
     cfg.accounts.push({

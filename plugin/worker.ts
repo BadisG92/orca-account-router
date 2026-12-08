@@ -9,18 +9,29 @@
 // 2. Status bar: every minute, shows each account's 5-hour usage from `acr status --json`.
 // No network, no credentials: acr only reads local files and asks the Keychain whether an item exists.
 
-import type { OrcaWorkerApi } from "orca/worker";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { OrcaWorkerApi } from "orca/worker";
 
 const HOME = homedir();
 const ACR = join(HOME, ".local/bin/acr");
 // Orca filters the worker's environment; give acr's wrapper a PATH where it finds node and orca.
-const ENV = { HOME, PATH: [join(HOME, ".local/bin"), join(HOME, ".local/share/mise/shims"), "/opt/homebrew/bin", "/usr/bin", "/bin"].join(":") };
+const ENV = {
+  HOME,
+  PATH: [join(HOME, ".local/bin"), join(HOME, ".local/share/mise/shims"), "/opt/homebrew/bin", "/usr/bin", "/bin"].join(":"),
+};
 
 type Workspace = { id: string; path: string; hostId: string | null };
-type AccountView = { id: string; role: string; loggedIn: boolean; fiveHour: number | null; fiveHourResetsAt: number | null; sevenDay: number | null; running: number };
+type AccountView = {
+  id: string;
+  role: string;
+  loggedIn: boolean;
+  fiveHour: number | null;
+  fiveHourResetsAt: number | null;
+  sevenDay: number | null;
+  running: number;
+};
 
 /** Run acr with a hard timeout and parse its JSON output. */
 function acr(args: string[], timeoutMs: number): Promise<any> {

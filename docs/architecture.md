@@ -1,4 +1,4 @@
-# Architecture proposal — awaiting validation
+# Architecture — validated 2026-12-08, built
 
 ## Goal
 The orchestrator (Jarvis, on Badis's personal account) delegates tasks to agents running on the most suitable Claude subscription account — fixed per project/mission, or chosen by remaining quota, model needed and task size — fully autonomously, without re-logins, without touching credentials.
@@ -47,9 +47,14 @@ Assigning accounts per project/mission is the clean, explainable default. Balanc
 - Add the 3 company accounts in Orca (`orca account add`, I start it; you complete each sign-in in the browser).
 - Answer the open questions below.
 
-## Open questions
-1. Zero-dependency TypeScript on Node: OK?
-2. Use Orca's managed account folders (recommended) rather than our own?
-3. Keep the personal account reserved for orchestration, or include it in the pool when others are busy?
-4. Turn off Orca's usage polling to strictly meet "no calls with my tokens"?
-5. Phase 3 Orca plugin: yes / later / no?
+## Decisions (Badis, 2026-12-08)
+1. Zero-dependency TypeScript on Node: yes.
+2. Orca's managed account folders: yes.
+3. Personal account reserved for orchestration; backup only when every worker is full.
+4. Orca's usage polling off, since local status line data is enough (needs a click in Orca Settings → Accounts → Claude).
+5. Orca plugin: yes, plus a phone view (Orca mobile: DASHBOARD.md in the `.acr` folder workspace, terminal titles `[account] task`).
+
+## As built (differences from the proposal)
+- Folder-trust question answered by acr through the terminal for `trustedRoots` (default `~/Projects`, `~/dotfiles`, `~/Brain`); elsewhere the launch waits for Badis.
+- `acr route` for the plugin; launches from Orca's UI are logged with mode `orca`.
+- Delegated agents run with `JARVIS_CHILD=1` (no prediction/journal hooks).

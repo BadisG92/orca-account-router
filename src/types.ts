@@ -62,6 +62,4 @@ export interface AccountState {
   inFlight: Size[]; // sessions launched since the last usage snapshot of this account
 }
 
-export type PickResult =
-  | { ok: true; account: Account; reason: string }
-  | { ok: false; reason: string };
+export type PickResult = { ok: true; account: Account; reason: string } | { ok: false; reason: string };

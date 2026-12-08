@@ -72,9 +72,18 @@ export function renderMarkdown(views: AccountView[], sessions: Session[], live: 
   else {
     lines.push("| Lancée | Compte | Projet | Tâche | Modèle | État | Pourquoi ce compte |", "|---|---|---|---|---|---|---|");
     for (const s of recent) {
-      const state = s.mode === "headless" ? "sous-tâche" : s.mode === "orca" ? "depuis Orca" : s.terminal && live.has(s.terminal) ? "**en cours**" : "terminée";
+      const state =
+        s.mode === "headless"
+          ? "sous-tâche"
+          : s.mode === "orca"
+            ? "depuis Orca"
+            : s.terminal && live.has(s.terminal)
+              ? "**en cours**"
+              : "terminée";
       const project = s.project.split("/").pop();
-      lines.push(`| ${hhmm(s.ts)} | ${s.account} | ${project} | ${s.task.replace(/\|/g, "/")} | ${s.model} | ${state} | ${s.reason.replace(/\|/g, "/")} |`);
+      lines.push(
+        `| ${hhmm(s.ts)} | ${s.account} | ${project} | ${s.task.replace(/\|/g, "/")} | ${s.model} | ${state} | ${s.reason.replace(/\|/g, "/")} |`,
+      );
     }
   }
   return `${lines.join("\n")}\n`;
