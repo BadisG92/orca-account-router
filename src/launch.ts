@@ -133,6 +133,11 @@ export function answerStartupScreens(
       enter();
       return "trusted";
     }
+    // Offer to switch the default permission mode: decline, keep the owner's settings.
+    if (/Make auto mode your default/.test(text)) {
+      orca(["terminal", "send", "--terminal", handle, "--text", "\u001b"]);
+      continue;
+    }
     // First use of an account: keep the default theme, acknowledge the security notes.
     if (/Choose the text style|Syntax theme:|Press Enter to continue/.test(text)) {
       enter();

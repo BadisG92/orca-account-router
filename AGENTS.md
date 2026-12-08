@@ -26,6 +26,7 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 ## Layout
 - `src/` — CLI, Node 26 running TypeScript directly (type stripping, no build, erasable syntax only, no runtime dependencies). `pick.ts` is pure (all rules, tested in `test/pick.test.ts`); `store.ts` local state; `launch.ts` Orca/claude processes; `dashboard.ts`.
 - `src/roles.ts` — who may launch (`ACR_ROLE`/`ACR_SCOPE`); `src/orchestrator.ts` — project orchestrators (Remote Control, fixed session id, failover rule `desiredAccount`).
+- `src/snapshot.ts` + `src/publish.ts` — phone dashboard: snapshot (no credentials) pushed into the database of the Claude artifact "Comptes Claude" (orchestrator account, slug in `~/.acr/publisher.json`) by a small interactive Haiku session ("publisher"), when it changed (≥10 min apart) or hourly. Page source: `dashboard/index.html` (republish with the artifacts tools).
 - `plugin/` — Orca plugin `local.acr-router`: launch hook → `acr route`, `agent.status.changed` → `acr notify`, status bar; never put logic there.
 - `bin/acr` — wrapper linked into `~/.local/bin`.
 - Runtime data: `~/.acr/` (accounts.json, sessions.jsonl, prompts/, DASHBOARD.md, dashboard.json). Usage snapshots: `<account configDir>/.acr-usage.json`, written by `~/dotfiles/claude/statusline.sh`. launchd `com.user.acr-dashboard` refreshes the dashboard every 5 min.
@@ -37,4 +38,5 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - Git worktrees inherit Claude Code's folder trust from their main repo.
 - Session history (`projects/`) is shared between account folders (Orca symlinks it), so `claude --resume <id>` works from any account: this is what makes orchestrator failover possible.
 - An `acr notify` message lands in the orchestrator's input; Claude Code queues it if a turn is running.
+- The Artifacts tools load only in interactive sessions (not `claude -p`) and disappear with `--tools`; the publisher denies risky tools with `--disallowedTools` instead.
 - Keychain service per account: `Claude Code-credentials-<sha256(configDir)[0:8]>`; only check existence, never `-w`.

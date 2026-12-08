@@ -9,6 +9,9 @@
 //   acr orchestrator start|stop <project> [--model M]   long-lived project orchestrator (Remote Control)
 //   acr orchestrator list
 //   acr notify --terminal ID --pane KEY --state S       (Orca plugin) tell an agent's orchestrator
+//   acr snapshot                      JSON of what the phone dashboard shows
+//   acr publish [--force]             push the snapshot to the phone dashboard artifact if it changed
+//   acr publish --slug <artifact>     set the dashboard artifact (once)
 //   acr tick                          (launchd, every 5 min) restart orchestrators, refresh dashboard
 
 import { existsSync, readFileSync, realpathSync } from "node:fs";
@@ -37,7 +40,9 @@ import {
   startTerminal,
 } from "./orchestrator.ts";
 import { effectivePct, pick } from "./pick.ts";
+import { loadPublisher, savePublisher, sendPush, shouldPush, significantHash, startPublisher } from "./publish.ts";
 import { launchAllowed } from "./roles.ts";
+import { buildSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import type { PickRequest, Session, Size } from "./types.ts";
 
@@ -55,6 +60,8 @@ const { positionals, values: v } = parseArgs({
     budget: { type: "string" },
     terminal: { type: "string" },
     pane: { type: "string" },
+    slug: { type: "string" },
+    force: { type: "boolean", default: false },
     state: { type: "string" },
     json: { type: "boolean", default: false },
   },
@@ -276,10 +283,11 @@ function ensureOrchestrators(): void {
 /** Called by the Orca plugin when an agent's status changes: tell the orchestrator that launched it. */
 function cmdNotify(): void {
   const state = v.state as string;
-  if (state !== "done" && state !== "waiting" && state !== "blocked") return;
   const session = readSessions()
     .reverse()
     .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
+  if (session) writeAgentState(session.id, state, now()); // shown on the phone dashboard
+  if (state !== "done" && state !== "waiting" && state !== "blocked") return;
   if (!session?.parent || !session.terminal) return;
   if (!liveTerminals().has(session.parent)) return;
   // One message per agent and state change: Orca can repeat a status.
@@ -307,14 +315,55 @@ function cmdNotifyWorking(): void {
   }
 }
 
+/** Push the snapshot to the phone dashboard when it changed (see publish.ts). */
+function cmdPublish(): void {
+  const st = loadPublisher() ?? (v.slug ? { slug: v.slug as string } : undefined);
+  if (!st) fail("no dashboard artifact yet: acr publish --slug <artifact slug>");
+  if (!st) return;
+  if (v.slug) st.slug = v.slug as string;
+  const cfg = loadConfig();
+  const sessions = readSessions();
+  const live = liveTerminals();
+  if (!live.size) return; // Orca not reachable
+  const t = now();
+  const snap = buildSnapshot(accountStates(cfg, sessions), sessions, loadOrchestrators(), live, t);
+  const hash = significantHash(snap);
+  if (!shouldPush(hash, st, t, v.force as boolean)) return;
+  if (!st.terminal || !live.has(st.terminal)) {
+    st.terminal = startPublisher(orchestratorAccount(cfg), join(HOME, "Projects/orca-account-router"));
+    savePublisher(st);
+    if (st.terminal) answerStartupScreens(st.terminal, true);
+  }
+  if (st.terminal && sendPush(st.terminal, st.slug, snap)) {
+    st.lastHash = hash;
+    st.lastPush = t;
+  }
+  savePublisher(st);
+}
+
 const commands: Record<string, () => void> = {
+  publish: cmdPublish,
   orchestrator: cmdOrchestrator,
-  notify: () => (v.state === "working" ? cmdNotifyWorking() : cmdNotify()),
+  notify: () => {
+    if (v.state === "working") cmdNotifyWorking();
+    cmdNotify();
+  },
+  snapshot: () => {
+    const cfg = loadConfig();
+    const sessions = readSessions();
+    console.log(JSON.stringify(buildSnapshot(accountStates(cfg, sessions), sessions, loadOrchestrators(), liveTerminals(), now())));
+  },
   tick: () => {
     try {
       ensureOrchestrators();
     } finally {
       refresh();
+      try {
+        recordSample(accountStates(loadConfig()), now());
+        if (loadPublisher()) cmdPublish();
+      } catch {
+        // history and the phone dashboard are conveniences; never break the tick
+      }
     }
   },
   route: cmdRoute,
