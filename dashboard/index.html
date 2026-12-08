@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Comptes Claude</title>
-<meta name="claude:search" content="Tableau de bord des comptes Claude et du Mac : usage sur 5 heures et sur 7 jours de chaque compte, mémoire, processeur et disque du Mac, projets et agents en cours avec leur tâche. Une planche bleu nuit avec trois bandes sur un même axe de 24 heures : usage des comptes, mémoire du Mac, activité des agents. Moniteur de quotas et de ressources.">
+<meta name="claude:search" content="Cockpit des comptes Claude et du Mac : questions des agents à valider d'un bouton, missions à envoyer aux orchestrateurs, usage sur 5 heures et 7 jours de chaque compte, mémoire et processeur du Mac, projets et agents en cours. Une planche bleu nuit avec trois bandes sur un même axe de 24 heures. Moniteur de quotas, file de validations et HUD de pilotage.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;600;700&display=swap" rel="stylesheet">
 <style>
@@ -73,6 +73,29 @@ td{border-bottom:1px solid var(--rule);padding:9px 12px 9px 0;vertical-align:top
 td.t{white-space:nowrap;font-variant-numeric:tabular-nums}
 td.why{color:var(--mute);font-size:14px}
 footer{color:var(--mute);font-size:14px}
+.q{border-top:1px solid var(--rule);padding:14px 0 12px;display:grid;gap:8px}
+.q .meta{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;font-size:14px;color:var(--mute)}
+.q .meta b{color:var(--ink);font-weight:600;font-size:15px}
+.tag{font-size:13px;font-weight:600;padding:1px 8px;border-radius:10px;background:var(--pink);color:#fff}
+.q p{margin:0;font-size:17px}
+.acts{display:flex;flex-wrap:wrap;gap:8px}
+button,select,textarea,input{font:inherit;font-size:16px;color:var(--ink)}
+button{min-height:44px;padding:0 16px;border-radius:22px;border:1px solid var(--sky);background:transparent;cursor:pointer}
+button.pri{background:var(--sky);color:var(--bg);font-weight:600}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,select:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--sky);outline-offset:2px}
+.free{display:flex;gap:8px}
+input,select,textarea{min-height:44px;background:var(--panel);border:1px solid var(--rule);border-radius:6px;padding:8px 12px;width:100%}
+.free input{flex:1}
+textarea{min-height:110px;resize:vertical;line-height:1.45}
+.mform{display:grid;gap:10px}
+.mform label{font-size:14px;color:var(--mute)}
+.note{font-size:14px;color:var(--mute);margin:0}
+.note.ok{color:var(--sky)}.note.err{color:var(--pink);font-weight:600}
+.sent{list-style:none;margin:16px 0 0;padding:0;display:grid;gap:6px;font-size:14px;border-top:1px solid var(--rule);padding-top:12px}
+.sent li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;color:var(--mute)}
+.sent li b{color:var(--ink);font-weight:600}
+.sent li.bad b{color:var(--pink)}
 @media(max-width:900px){.figs{grid-template-columns:repeat(3,minmax(0,1fr))}.fg:nth-child(4){padding-left:0;border-left:0}.fg:nth-child(n+4){border-top:1px solid var(--rule)}.cols{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:600px){.figs{grid-template-columns:repeat(2,minmax(0,1fr))}.fg{padding-left:0!important;border-left:0!important}.fg:nth-child(even){padding-left:14px!important;border-left:1px solid var(--rule)!important}.fg:nth-child(n+3){border-top:1px solid var(--rule)}.fg.mac{grid-column:1/-1;border-left:0!important;padding-left:0!important}.fig{height:400px}table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flex;justify-content:space-between;gap:12px;border:0;padding:2px 0;text-align:right}.stack td::before{content:attr(data-l);color:var(--mute);text-align:left}}
 </style>
@@ -85,6 +108,20 @@ footer{color:var(--mute);font-size:14px}
   <div class="figs" id="figs"></div>
   <div class="plate"><div class="fig"><svg id="chart" role="img" aria-label="Sur 24 heures : usage sur 5 heures de chaque compte, mémoire du Mac et activité des agents"></svg></div></div>
 </div></header>
+<section class="band" id="hud"><div class="wrap cols">
+  <div><h2 id="qTitle">À valider</h2><div id="queue"><p class="empty">Aucune question en attente.</p></div></div>
+  <div><h2>Mission</h2>
+    <form class="mform" id="mission">
+      <label for="mTarget">Pour</label>
+      <select id="mTarget"><option value="">Aucun orchestrateur en ligne</option></select>
+      <label for="mText">Ce qu'il doit faire</label>
+      <textarea id="mText" maxlength="4000" placeholder="Ex. : prépare la build TestFlight et dis-moi ce qui bloque"></textarea>
+      <div class="acts"><button class="pri" type="submit" id="mSend">Envoyer la mission</button></div>
+      <p class="note" id="mNote">Transmise par le Mac à son prochain envoi.</p>
+    </form>
+    <ul class="sent" id="sent"></ul>
+  </div>
+</div></section>
 <section class="band"><div class="wrap cols">
   <div><h2>En ce moment</h2><div id="projects"><p class="empty">Aucun projet actif.</p></div></div>
   <div><h2>Mémoire du Mac</h2><div id="mac"><p class="empty">Pas encore de relevé du Mac.</p></div></div>
@@ -94,7 +131,7 @@ footer{color:var(--mute);font-size:14px}
   <div class="scroll"><table class="stack"><thead><tr><th>Lancée</th><th>Projet</th><th>Compte</th><th>Tâche</th><th>État</th><th>Pourquoi ce compte</th></tr></thead><tbody id="log"></tbody></table></div>
   <p class="empty" id="logEmpty">Aucune tâche déléguée.</p>
 </div></section>
-<footer class="band"><div class="wrap">Envoyé par le Mac (acr, orca-account-router) quand quelque chose change, et au moins toutes les heures. Usage lu en local dans la barre de statut de Claude Code ; aucun identifiant n'est transmis.</div></footer>
+<footer class="band"><div class="wrap">Envoyé par le Mac (acr, orca-account-router) quand quelque chose change, toutes les 5 minutes tant que des questions attendent, et au moins toutes les heures. Tes réponses et missions sont relevées au même moment. Usage lu en local dans la barre de statut de Claude Code ; aucun identifiant n'est transmis.</div></footer>
 <script>
 {
 const $ = (id) => document.getElementById(id);
@@ -109,6 +146,7 @@ const WHY = [[/^most room among workers/, "le plus de marge parmi les comptes ag
 const why = (r) => { for (const [re, fr] of WHY) if (re.test(r)) return r.replace(re, fr); return r; };
 // Each account keeps one hue everywhere: figure key, chart line, agent lane.
 const HUES = ["#ffffff", "#8fd3ff", "#b9a6ff", "#6fe3c1", "#ffd36b"];
+const ORCH = { working: "au travail", waiting: "attend une réponse", blocked: "attend une réponse", done: "en ligne, tour terminé", running: "en ligne", stopped: "arrêté" };
 const PRESSURE = { normal: "pression normale", warn: "mémoire sous tension", critical: "mémoire saturée" };
 let snap = null;
 const hue = (id) => HUES[Math.max(0, snap.accounts.findIndex((a) => a.id === id)) % HUES.length];
@@ -130,7 +168,8 @@ function renderTitle() {
   const active = snap.agents.filter((a) => LIVE.includes(a.state)).length;
   const top = snap.accounts.filter((a) => a.five != null).sort((a, b) => b.five - a.five)[0];
   const head = active === 0 ? "Aucun agent en cours" : active === 1 ? "1 agent en cours" : `${active} agents en cours`;
-  const parts = [head];
+  const open = openQuestions().length;
+  const parts = open ? [`${open} question${open > 1 ? "s" : ""} à valider`, head.charAt(0).toLowerCase() + head.slice(1)] : [head];
   if (top) parts.push(`${top.id} le plus chargé à ${pct(top.five)} %`);
   if (snap.system) parts.push(`Mac à ${memPct(snap.system)} % de mémoire`);
   $("title").textContent = parts.join(", ");
@@ -243,7 +282,7 @@ function renderProjects() {
   $("projects").innerHTML = [...names].sort().map((p) => {
     const o = snap.orchestrators.find((x) => x.project === p);
     const live = snap.agents.filter((a) => a.project === p && LIVE.includes(a.state));
-    const head = o ? `<span class="o">orchestrateur ${o.running ? "en ligne" : "arrêté"} sur ${esc(o.account)}</span>` : "";
+    const head = o ? `<span class="o">orchestrateur ${esc(ORCH[o.state] || (o.running ? "en ligne" : "arrêté"))} sur ${esc(o.account)}</span>` : "";
     const list = live.length
       ? `<ul>${live.map((a) => `<li><span class="st ${esc(a.state)}">${esc(STATE[a.state] || a.state)}</span><span>${esc(a.task)}</span><span class="sub">${esc(a.account)} · ${esc(a.model)} · depuis ${esc(hhmm(a.ts))}</span></li>`).join("")}</ul>`
       : '<p class="empty">Aucun agent en cours.</p>';
@@ -276,9 +315,107 @@ function renderLog() {
   $("logEmpty").style.display = snap.agents.length ? "none" : "";
 }
 
+// --- HUD: answers and missions go to the database (inbox/<id>); the Mac picks them up on its
+// next push and applies them (acr apply-inbox). Until then they show as "en attente du Mac".
+let db = null, canWrite = false, queued = [];
+const sentKey = "acr-hud-answered";
+const answered = (() => { try { return JSON.parse(localStorage.getItem(sentKey) || "{}"); } catch { return {}; } })();
+const remember = () => { try { localStorage.setItem(sentKey, JSON.stringify(answered)); } catch {} };
+const openQuestions = () => (snap?.approvals || []).filter((q) => !answered[q.id]);
+const newId = () => `h${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+
+async function send(data) {
+  if (!db || !canWrite) throw new Error("écriture impossible ici");
+  const id = newId();
+  await db.doc(`inbox/${id}`).set({ ...data, at: Date.now() });
+  return id;
+}
+
+function renderQueue() {
+  const qs = snap.approvals || [];
+  const open = qs.filter((q) => !answered[q.id]).length;
+  $("qTitle").textContent = open ? `À valider (${open})` : "À valider";
+  if (!qs.length) return void ($("queue").innerHTML = '<p class="empty">Aucune question en attente.</p>');
+  $("queue").innerHTML = qs.map((q) => {
+    const done = answered[q.id];
+    const acts = done
+      ? `<p class="note ok">Réponse « ${esc(done)} » envoyée, transmise au prochain passage du Mac.</p>`
+      : `<div class="acts">${q.options.map((o, i) => `<button type="button" data-q="${esc(q.id)}" data-i="${i}"${canWrite ? "" : " disabled"}>${esc(o)}</button>`).join("")}</div>
+         <form class="free" data-q="${esc(q.id)}"><input aria-label="Réponse libre" maxlength="2000" placeholder="${q.options.length ? "Autre réponse" : "Ta réponse"}"${canWrite ? "" : " disabled"}><button class="pri" type="submit"${canWrite ? "" : " disabled"}>Répondre</button></form>
+         <p class="note" data-n="${esc(q.id)}"></p>`;
+    return `<div class="q"><div class="meta">${q.critical ? '<span class="tag">critique</span>' : ""}<b>${esc(q.project)}</b><span>${esc(q.id)} · ${esc(ago(q.at))}</span></div><p>${esc(q.question)}</p>${acts}</div>`;
+  }).join("");
+}
+
+async function answer(qid, text, el) {
+  text = text.trim();
+  if (!text) return;
+  const note = document.querySelector(`[data-n="${CSS.escape(qid)}"]`);
+  for (const b of el.closest(".q").querySelectorAll("button,input")) b.disabled = true;
+  try {
+    await send({ kind: "answer", approval: qid, answer: text });
+    answered[qid] = text;
+    remember();
+    renderQueue();
+    renderTitle();
+  } catch (e) {
+    for (const b of el.closest(".q").querySelectorAll("button,input")) b.disabled = false;
+    if (note) { note.className = "note err"; note.textContent = `Pas envoyé : ${e?.message || e}`; }
+  }
+}
+
+$("queue").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-i]");
+  if (!b) return;
+  const q = (snap.approvals || []).find((x) => x.id === b.dataset.q);
+  if (q) answer(q.id, q.options[Number(b.dataset.i)] ?? "", b);
+});
+$("queue").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const f = e.target.closest("form[data-q]");
+  if (f) answer(f.dataset.q, f.querySelector("input").value, f);
+});
+
+function renderTargets() {
+  const sel = $("mTarget"), keep = sel.value;
+  const t = (snap.orchestrators || []).filter((o) => o.running).map((o) => [o.project, `${o.project === "jarvis" ? "Jarvis" : o.project} (${ORCH[o.state] || "en ligne"})`]);
+  if (snap.jarvis && !t.some(([v]) => v === "jarvis")) t.unshift(["jarvis", "Jarvis"]);
+  sel.innerHTML = t.length ? t.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("") : '<option value="">Aucun orchestrateur en ligne</option>';
+  if (t.some(([v]) => v === keep)) sel.value = keep;
+  $("mSend").disabled = !canWrite || !t.length;
+}
+
+$("mission").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const target = $("mTarget").value, text = $("mText").value.trim();
+  if (!target || !text) return;
+  $("mSend").disabled = true;
+  try {
+    await send({ kind: "mission", orchestrator: target, text });
+    $("mText").value = "";
+    $("mNote").className = "note ok";
+    $("mNote").textContent = `Mission pour ${target} enregistrée : transmise au prochain passage du Mac.`;
+  } catch (err) {
+    $("mNote").className = "note err";
+    $("mNote").textContent = `Pas envoyée : ${err?.message || err}`;
+  }
+  $("mSend").disabled = !canWrite;
+});
+
+function renderSent() {
+  const wait = queued.map((d) => `<li><b>en attente du Mac</b><span>${d.kind === "mission" ? `mission pour ${esc(d.orchestrator)} : ${esc(String(d.text || "").slice(0, 80))}` : `réponse à ${esc(d.approval)} : ${esc(d.answer)}`}</span></li>`);
+  const done = (snap?.hud || []).map((r) => `<li class="${r.ok ? "" : "bad"}"><b>${esc(hhmm(r.at))} ${r.ok ? "fait" : "refusé"}</b><span>${esc(r.note)}</span></li>`);
+  $("sent").innerHTML = [...wait, ...done].join("");
+  $("sent").style.display = wait.length || done.length ? "" : "none";
+}
+
 function render(data) {
   snap = data;
-  for (const f of [renderFresh, renderTitle, renderFigs, renderProjects, renderMac, renderLog, drawChart]) {
+  // Forget local "answered" marks once the Mac no longer lists the question.
+  const ids = new Set((snap.approvals || []).map((q) => q.id));
+  for (const k of Object.keys(answered)) if (!ids.has(k)) delete answered[k];
+  remember();
+  for (const f of [renderFresh, renderTitle, renderFigs, renderQueue, renderTargets, renderSent, renderProjects, renderMac, renderLog, drawChart]) {
     try { f(); } catch (e) { console.error(e); }
   }
 }
@@ -287,7 +424,7 @@ setInterval(renderFresh, 30000);
 
 (async () => {
   const timer = setTimeout(() => { if (!snap) $("fresh").textContent = "Pas de données pour l'instant : le Mac n'a encore rien envoyé."; }, 10000);
-  const db = await window.claude?.use?.("db");
+  db = await window.claude?.use?.("db");
   if (!db) {
     clearTimeout(timer);
     $("fresh").textContent = "Données indisponibles ici : ouvre ce tableau de bord connecté à ton compte Claude.";
@@ -301,6 +438,14 @@ setInterval(renderFresh, 30000);
     clearTimeout(timer);
     $("fresh").textContent = "Lecture des données impossible pour le moment.";
   });
+  const user = await window.claude?.use?.("user");
+  canWrite = (await user?.isOwner()) ?? false;
+  if (!canWrite) $("mNote").textContent = "Seul le propriétaire du tableau de bord peut répondre ou envoyer une mission.";
+  if (snap) { renderQueue(); renderTargets(); }
+  db.collection("inbox").onSnapshot((qs) => {
+    queued = qs.docs.map((d) => ({ id: d.id, ...d.data() }));
+    if (snap) renderSent();
+  }, () => {});
 })();
 }
 </script>

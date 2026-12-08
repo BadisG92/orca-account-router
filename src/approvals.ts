@@ -57,10 +57,14 @@ export function parseOptions(raw: string | undefined): string[] {
 
 /** Short name of the asker's project: its orchestrator's name, else the folder under ~/Projects. */
 export function projectOf(cwd: string, orchestrators: { project: string; name: string }[], home = HOME): string {
-  const o = orchestrators.find((x) => cwd === x.project || cwd.startsWith(`${x.project}/`));
-  if (o) return o.name;
   const root = join(home, "Projects");
-  if (cwd.startsWith(`${root}/`)) return cwd.slice(root.length + 1).split("/")[0];
+  const inProjects = (p: string) => p.startsWith(`${root}/`);
+  // The deepest orchestrator folder containing cwd (Jarvis's is the home folder, which contains all).
+  const o = orchestrators
+    .filter((x) => cwd === x.project || cwd.startsWith(`${x.project}/`))
+    .sort((a, b) => b.project.length - a.project.length)[0];
+  if (o && (inProjects(o.project) || !inProjects(cwd))) return o.name;
+  if (inProjects(cwd)) return cwd.slice(root.length + 1).split("/")[0];
   return basename(cwd) || cwd;
 }
 

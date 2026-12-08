@@ -66,6 +66,10 @@ test("project name from the asker's folder", () => {
   assert.equal(projectOf("/h/Projects/ryze/ios", orch, "/h"), "ryze");
   assert.equal(projectOf("/h/Projects/media-forge/x", orch, "/h"), "media-forge");
   assert.equal(projectOf("/h", orch, "/h"), "h");
+  const withJarvis = [{ project: "/h", name: "jarvis" }, ...orch];
+  assert.equal(projectOf("/h/Projects/ryze/ios", withJarvis, "/h"), "ryze", "deepest wins");
+  assert.equal(projectOf("/h/Projects/media-forge", withJarvis, "/h"), "media-forge", "a project folder beats the home folder");
+  assert.equal(projectOf("/h/Brain", withJarvis, "/h"), "jarvis");
 });
 
 test("the store survives a round trip and keeps every concurrent question", () => {
