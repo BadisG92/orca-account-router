@@ -120,6 +120,7 @@ export default function activate(orca: OrcaWorkerApi) {
   orca.events.on("agent.status.changed", (e) => {
     const args = ["notify", "--state", e.state, "--pane", e.paneKey];
     if (e.terminalId) args.push("--terminal", e.terminalId);
+    if (e.sessionId) args.push("--session", e.sessionId); // Claude Code session id (host API 1.8)
     acr(args, 10_000).catch(() => {
       // acr notify prints nothing: a JSON parse error here is expected and harmless
     });

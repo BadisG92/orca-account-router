@@ -30,7 +30,7 @@
 //                                     deliver questions, apply the HUD inbox, push the snapshot
 
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { applyAnswer, sendMission, typeInto } from "./actions.ts";
@@ -121,6 +121,7 @@ const { positionals, values: v } = parseArgs({
     slug: { type: "string" },
     force: { type: "boolean", default: false },
     state: { type: "string" },
+    session: { type: "string" },
     json: { type: "boolean", default: false },
     options: { type: "string" },
     critical: { type: "boolean", default: false },
@@ -404,11 +405,23 @@ function ensureOrchestrators(): void {
 }
 
 /** Called by the Orca plugin when an agent's status changes: tell the orchestrator that launched it. */
+// Every status event and what acr made of it, to debug wrong notifications (kept small).
+function logNotify(entry: Record<string, unknown>): void {
+  try {
+    const file = join(DATA, "notify.log");
+    if (existsSync(file) && statSync(file).size > 2 << 20) renameSync(file, `${file}.1`);
+    appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`, { mode: 0o600 });
+  } catch {
+    // logging must never break a notification
+  }
+}
+
 function cmdNotify(): void {
   const state = v.state as string;
   const session = readSessions()
     .reverse()
     .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
+  logNotify({ state, pane: v.pane, terminal: v.terminal, claudeSession: v.session, matched: session?.id });
   if (session)
     writeAgentState(session.id, state, now()); // shown on the phone dashboard
   else recordOrchestratorState(state);
