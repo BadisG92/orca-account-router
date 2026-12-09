@@ -613,7 +613,9 @@ function publishSoon(): void {
 function cmdAsk(): void {
   const question = positionals.slice(1).join(" ");
   const terminal = (v.terminal as string) ?? process.env.ORCA_TERMINAL_HANDLE ?? "";
-  const cwd = v.project ? realpathSync(resolve(v.project as string)) : process.cwd();
+  // An orchestrator asks for its own project, whatever folder it is in (Jarvis works all over ~/Projects).
+  const scope = process.env.ACR_ROLE === "orchestrator" ? process.env.ACR_SCOPE : undefined;
+  const cwd = v.project ? realpathSync(resolve(v.project as string)) : (scope ?? process.cwd());
   const a = updateApprovals((list) => {
     const x = newApproval(
       {
