@@ -32,7 +32,7 @@ export interface Approval {
   critical: boolean;
   forBadis?: boolean; // asked straight to Badis (on the phone), not delivered to Jarvis or Friday
   images?: string[]; // absolute paths of PNG/JPEG pictures the question is about (shown with it on the phone)
-  status: "pending" | "answered";
+  status: "pending" | "answered" | "withdrawn"; // withdrawn: the asker closed it (answered elsewhere, moot)
   answer?: string;
   by?: Answerer;
   answeredAt?: number;
@@ -114,6 +114,7 @@ export function answerApproval(list: Approval[], id: string, answer: string, by:
   const a = list.find((x) => x.id === id);
   if (!a) throw new Error(`no question ${id}`);
   if (a.status === "answered") throw new Error(`${id} was already answered by ${a.by}: ${a.answer}`);
+  if (a.status === "withdrawn") throw new Error(`${id} was withdrawn by its asker: ${a.answer ?? "no longer needed"}`);
   if (by !== "jarvis" && by !== "badis") throw new Error('--by must be "jarvis" or "badis"');
   if (a.critical && by !== "badis") throw new Error(`${id} is critical: only Badis may answer it (--by badis)`);
   if (a.forBadis && by !== "badis") throw new Error(`${id} was asked to Badis: only he may answer it (--by badis)`);
@@ -121,6 +122,16 @@ export function answerApproval(list: Approval[], id: string, answer: string, by:
   if (!text) throw new Error("the answer is empty");
   if (text.length > MAX_TEXT) throw new Error(`the answer is longer than ${MAX_TEXT} characters`);
   Object.assign(a, { status: "answered", answer: text, by, answeredAt: now });
+  return a;
+}
+
+/** The asker closes a question nobody needs to answer any more (answered in its own terminal, superseded). */
+export function withdrawApproval(list: Approval[], id: string, reason: string, now: number): Approval {
+  const a = list.find((x) => x.id === id);
+  if (!a) throw new Error(`no question ${id}`);
+  if (a.status !== "pending") throw new Error(`${id} is already ${a.status}`);
+  const text = oneLine(reason).slice(0, MAX_TEXT);
+  Object.assign(a, { status: "withdrawn", answeredAt: now, ...(text ? { answer: text } : {}) });
   return a;
 }
 

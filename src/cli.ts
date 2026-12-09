@@ -15,6 +15,7 @@ import {
   roleFor,
   saveRoles,
   updateApprovals,
+  withdrawApproval,
   withLock,
 } from "./approvals.ts";
 import { writeDashboard } from "./dashboard.ts";
@@ -97,6 +98,7 @@ const { positionals, values: v } = parseArgs({
     port: { type: "string" },
     "key-id": { type: "string" },
     team: { type: "string" },
+    replaces: { type: "string" },
   },
 });
 
@@ -601,7 +603,16 @@ function cmdAsk(): void {
   // An orchestrator asks for its own project, whatever folder it is in (Jarvis works all over ~/Projects).
   const scope = process.env.ACR_ROLE === "orchestrator" ? process.env.ACR_SCOPE : undefined;
   const cwd = v.project ? realpathSync(resolve(v.project as string)) : (scope ?? process.cwd());
+  const replaces = v.replaces as string | undefined;
   const a = updateApprovals((list) => {
+    // A corrected question replaces the old one: Badis never answers both.
+    if (replaces) {
+      try {
+        withdrawApproval(list, replaces, "remplacée par une nouvelle question", now());
+      } catch (e) {
+        console.error(`acr: --replaces: ${(e as Error).message}`);
+      }
+    }
     const x = newApproval(
       {
         question,
@@ -624,6 +635,7 @@ function cmdAsk(): void {
   });
   if (a.forBadis) {
     if (!terminal) console.error("acr: no ORCA_TERMINAL_HANDLE: Badis's answer can only be read with acr approvals");
+    console.error(`acr: if Badis answers you another way, or the question becomes moot: acr withdraw ${a.id}`);
     console.log(a.id);
     return;
   }
@@ -648,6 +660,17 @@ function cmdAnswer(): void {
   console.log(`${id} answered by ${by}: ${note}`);
 }
 
+function cmdWithdraw(): void {
+  const id = positionals[1];
+  if (!id) fail('usage: acr withdraw <id> ["<why>"]');
+  try {
+    updateApprovals((list) => withdrawApproval(list, id, positionals.slice(2).join(" "), now()));
+  } catch (e) {
+    fail((e as Error).message);
+  }
+  console.log(`${id} withdrawn`);
+}
+
 function cmdApprovals(): void {
   const all = loadApprovals();
   const list = v.pending ? pendingApprovals(all) : all;
@@ -655,7 +678,7 @@ function cmdApprovals(): void {
   if (!list.length) return void console.log(v.pending ? "no pending question" : "no question");
   for (const a of list) {
     const head = `${a.id}\t${a.status}${a.critical ? " CRITICAL" : ""}${a.status === "pending" && !a.delivered ? " (not delivered)" : ""}\t${a.project}`;
-    const tail = a.status === "answered" ? `\t-> ${a.answer} (${a.by})` : a.options.length ? `\t[${a.options.join(" | ")}]` : "";
+    const tail = a.status !== "pending" ? `\t-> ${a.answer} (${a.by})` : a.options.length ? `\t[${a.options.join(" | ")}]` : "";
     console.log(`${head}\t${a.question}${tail}`);
   }
 }
@@ -688,6 +711,7 @@ const commands: Record<string, () => void> = {
   ask: cmdAsk,
   answer: cmdAnswer,
   approvals: cmdApprovals,
+  withdraw: cmdWithdraw,
   roles: cmdRoles,
   orchestrator: cmdOrchestrator,
   hub: () =>

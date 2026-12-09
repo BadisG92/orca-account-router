@@ -15,6 +15,7 @@ import {
   questionText,
   roleFor,
   updateApprovals,
+  withdrawApproval,
 } from "../src/approvals.ts";
 
 const ask = (list: Approval[], critical = false) =>
@@ -97,4 +98,17 @@ test("the store survives a round trip and keeps every concurrent question", () =
   assert.equal(new Set(ids).size, 5);
   updateApprovals((list) => answerApproval(list, ids[2], "ok", "badis", 9), file);
   assert.equal(pendingApprovals(loadApprovals(file)).length, 4);
+});
+
+test("a withdrawn question leaves the queue and can no longer be answered", () => {
+  const list: Approval[] = [];
+  const a = ask(list);
+  list.push(a);
+  withdrawApproval(list, a.id, "  answered in the terminal ", 50);
+  assert.equal(pendingApprovals(list).length, 0);
+  assert.equal(list[0].status, "withdrawn");
+  assert.equal(list[0].answer, "answered in the terminal");
+  assert.throws(() => answerApproval(list, a.id, "oui", "badis", 60), /withdrawn/);
+  assert.throws(() => withdrawApproval(list, a.id, "", 70), /already withdrawn/);
+  assert.throws(() => withdrawApproval(list, "q-nope", "", 70), /no question/);
 });

@@ -260,6 +260,7 @@ export function checkAnswerable(list: Approval[], id: string): Approval {
   const a = list.find((x) => x.id === id);
   if (!a) throw new HubError(404, `question ${id} inconnue`);
   if (a.status === "answered") throw new HubError(409, `${id} a déjà reçu une réponse (${a.answer})`);
+  if (a.status === "withdrawn") throw new HubError(409, `${id} n’attend plus de réponse : ${a.project} l’a retirée`);
   return a;
 }
 
