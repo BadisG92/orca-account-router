@@ -64,7 +64,20 @@ test("transcript: text messages only, no tool payloads", () => {
 });
 
 test("transcript: tool calls said in words, never the command", () => {
-  assert.equal(toolPhrase({ name: "Bash", input: { command: "cat ~/.env", description: "Run the tests" } }), "Commande : Run the tests");
+  assert.equal(
+    toolPhrase({ name: "Bash", input: { command: "cat ~/.env", description: "Vérifie la config" } }),
+    "Commande : Vérifie la config",
+  );
+  assert.equal(toolPhrase({ name: "Bash", input: { command: "ls", description: "Wait for the agent to go idle" } }), "Lance une commande");
+  assert.equal(
+    toolPhrase({
+      name: "Bash",
+      input: { command: "orca terminal wait --terminal t --for tui-idle; orca terminal read --terminal t", description: "Wait" },
+    }),
+    "Attend que son agent ait fini",
+  );
+  assert.equal(toolPhrase({ name: "Bash", input: { command: "acr launch --project p", description: "Launch" } }), "Lance un agent");
+  assert.equal(toolPhrase({ name: "SendMessage", input: { to: "media-forge-dc", message: "x" } }), "Écrit à media-forge");
   assert.equal(toolPhrase({ name: "Bash", input: { command: "cat ~/.env" } }), "Lance une commande");
   assert.equal(toolPhrase({ name: "Read", input: { file_path: "/etc/x" } }), "Lit x");
   assert.equal(toolPhrase({ name: "Agent", input: { description: "Review the diff" } }), "Confie à un sous-agent : Review the diff");
@@ -98,7 +111,7 @@ test("pending: an open AskUserQuestion, or an open call while Orca says waiting"
     kind: "permission",
     id: "toolu_b",
     at: 1796724001,
-    what: "Commande : Move hello file to Trash",
+    what: "Lance une commande",
     detail: "trash hello.txt",
   });
   writeFileSync(file, line(user([{ type: "tool_result", tool_use_id: "toolu_b", content: "" }])), { flag: "a" });

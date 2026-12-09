@@ -134,7 +134,7 @@ export function toolPhrase({ name, input }: ToolCall): string {
   const desc = str(input.description);
   switch (name) {
     case "Bash":
-      return desc ? `Commande : ${desc}` : "Lance une commande";
+      return bashPhrase(str(input.command), desc);
     case "Read":
       return file ? `Lit ${file}` : "Lit un fichier";
     case "Edit":
@@ -165,11 +165,37 @@ export function toolPhrase({ name, input }: ToolCall): string {
       return str(input.skill) ? `Suit la méthode ${str(input.skill)}` : "Suit une méthode";
     case "ToolSearch":
       return "Prépare un outil";
+    case "SendMessage":
+    case "SendToProject": {
+      const to = str(input.to).replace(/-[a-z0-9]{2,4}$/, "");
+      return to ? `Écrit à ${to}` : "Écrit à une autre session";
+    }
+    case "ListAgents":
+      return "Regarde quelles sessions tournent";
     default: {
       const mcp = /^mcp__(.+?)__/.exec(name);
       return mcp ? `Utilise ${mcp[1].replace(/^claude_ai_/, "").replace(/[_-]/g, " ")}` : `Utilise ${name}`;
     }
   }
+}
+
+/** Commands an orchestrator runs all day, said plainly; otherwise the agent's description when it is French. */
+const KNOWN_COMMANDS: [RegExp, string][] = [
+  [/\bacr (launch|run)\b/, "Lance un agent"],
+  [/\borca terminal wait\b/, "Attend que son agent ait fini"],
+  [/\borca terminal send\b/, "Écrit à son agent"],
+  [/\borca terminal read\b/, "Regarde où en est son agent"],
+  [/\bjust testflight\b/, "Envoie une build sur TestFlight"],
+  [/\b(just (check|test)|pnpm (run )?test|xcodebuild test|pytest|vitest)\b/, "Lance les tests"],
+  [/\bgit push\b/, "Envoie son travail sur GitHub"],
+  [/\bgit (commit|merge)\b/, "Enregistre son travail"],
+];
+
+const FRENCH = /[àâçéèêëîïôûùœ]|\b(le|la|les|des|du|un|une|et|pour|dans|sur|avec|vérifie|lance)\b/i;
+
+function bashPhrase(command: string, desc: string): string {
+  for (const [re, phrase] of KNOWN_COMMANDS) if (re.test(command)) return phrase;
+  return desc && FRENCH.test(desc) ? `Commande : ${desc}` : "Lance une commande";
 }
 
 function epoch(ts: unknown): number | null {
