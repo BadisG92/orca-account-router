@@ -200,6 +200,76 @@ export function lastMessages(file: string, limit = 30): TextMessage[] {
   return out.slice(-limit);
 }
 
+/** A dialog open in the session's terminal: a permission prompt, or a question asked with AskUserQuestion. */
+export type Pending =
+  | { kind: "permission"; id: string; at: number | null; what: string; detail: string }
+  | {
+      kind: "question";
+      id: string;
+      at: number | null;
+      header: string;
+      question: string;
+      options: { label: string; description: string }[];
+      answerable: boolean;
+    };
+
+/** The tool call the transcript ends on, still without its result, or null. */
+export function openCall(file: string): { call: ToolCall; id: string; at: number | null } | null {
+  const entries = tailLines(file, 256 * 1024);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.isSidechain || e.isMeta) continue;
+    if (e.type === "user") return null; // a tool result or a message: nothing open
+    if (e.type !== "assistant") continue; // system lines, attachments, progress
+    const content = (e.message as { content?: unknown } | undefined)?.content;
+    if (!Array.isArray(content) || !content.length) return null;
+    const last = content[content.length - 1] as { type?: string; id?: unknown; name?: unknown; input?: unknown };
+    if (last?.type !== "tool_use" || typeof last.name !== "string" || typeof last.id !== "string") return null;
+    const input = (last.input && typeof last.input === "object" ? last.input : {}) as Record<string, unknown>;
+    return { call: { name: last.name, input }, id: last.id, at: epoch(e.timestamp) };
+  }
+  return null;
+}
+
+const callDetail = ({ input }: ToolCall) =>
+  (
+    str(input.command) ||
+    str(input.file_path) ||
+    str(input.notebook_path) ||
+    str(input.url) ||
+    str(input.pattern) ||
+    str(input.query)
+  ).slice(0, 600);
+
+/**
+ * What the session waits for in its terminal. A question asked with AskUserQuestion always waits; any
+ * other open call only counts while Orca says the session waits (otherwise the tool is simply running).
+ */
+export function pendingDialog(file: string, state: string): Pending | null {
+  const open = openCall(file);
+  if (!open) return null;
+  const { call, id, at } = open;
+  if (call.name === "AskUserQuestion") {
+    const qs = Array.isArray(call.input.questions) ? (call.input.questions as Record<string, unknown>[]) : [];
+    const q = qs[0];
+    if (!q || typeof q !== "object") return null;
+    const options = (Array.isArray(q.options) ? (q.options as Record<string, unknown>[]) : [])
+      .map((o) => ({ label: str(o?.label), description: str(o?.description) }))
+      .filter((o) => o.label);
+    return {
+      kind: "question",
+      id,
+      at,
+      header: str(q.header),
+      question: str(q.question).slice(0, 1000),
+      options,
+      answerable: qs.length === 1 && q.multiSelect !== true && options.length > 0 && options.length <= 9,
+    };
+  }
+  if (state !== "waiting") return null;
+  return { kind: "permission", id, at, what: toolPhrase(call), detail: callDetail(call) };
+}
+
 /** One line on what the session is doing: its last assistant text, or the tool it is running. */
 export function activityLine(file: string): string | null {
   const entries = tailLines(file, 256 * 1024);

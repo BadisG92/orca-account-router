@@ -32,6 +32,7 @@ const snap = {
   history: [],
 } as unknown as HubSnapshot;
 
+const pressed: string[] = [];
 const server = createHubServer({
   token: TOKEN,
   selfUser: () => 7,
@@ -51,6 +52,18 @@ const server = createHubServer({
           model: "opus",
           state: "waiting",
           messages: [{ role: "assistant" as const, text: "Les planches", at: 1, images: ["/x/board-B.png", "/x/gone.png"] }],
+          pending: {
+            kind: "question" as const,
+            id: "toolu_q1",
+            at: 1,
+            header: "Couleur",
+            question: "Quelle couleur ?",
+            options: [
+              { label: "Rouge", description: "" },
+              { label: "Bleu", description: "" },
+            ],
+            answerable: true,
+          },
         }
       : undefined,
   journal: async () => ({ actions: [], entries: [], proposals: [] }),
@@ -63,6 +76,10 @@ const server = createHubServer({
     if (target === "nobody") throw new HubError(404, "orchestrateur nobody inconnu");
     typed.push(`${target}: ${text}`);
     return `mission transmise à ${target}`;
+  },
+  choose: (id, p, choice) => {
+    pressed.push(`${id}:${p.id}:${choice}`);
+    return "répondu";
   },
   orchestrator: (name, action) => {
     const s = orchState[name];
@@ -252,4 +269,15 @@ test("events: SSE sends the snapshot at once", async () => {
   while (reader && !text.includes(": ping")) text += new TextDecoder().decode((await reader.read()).value);
   assert.match(text, /^event: snapshot\ndata: \{.*"jarvis":true/);
   ctl.abort();
+});
+
+test("choose: answers the dialog the conversation shows, nothing else", async () => {
+  const path = "/v1/agents/orch%3Aryze/choose";
+  assert.equal((await call("POST", path, { pending: "toolu_q1", choice: 2 })).status, 200);
+  assert.deepEqual(pressed, ["orch:ryze:toolu_q1:2"]);
+  assert.equal((await call("POST", path, { pending: "toolu_old", choice: 1 })).status, 409);
+  assert.equal((await call("POST", path, { pending: "toolu_q1", choice: 3 })).status, 400);
+  assert.equal((await call("POST", path, { pending: "toolu_q1", choice: 1.5 })).status, 400);
+  assert.equal((await call("POST", "/v1/agents/nope/choose", { pending: "toolu_q1", choice: 1 })).status, 404);
+  assert.equal(pressed.length, 1);
 });

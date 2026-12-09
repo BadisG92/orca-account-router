@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { apnsJwt, lineToPem, pemToLine } from "../src/apns.ts";
-import { activityLine, findByPrompt, findBySessionId, lastMessages, toolPhrase, turnEnd } from "../src/transcript.ts";
+import { dialogOnScreen } from "../src/hub.ts";
+import { activityLine, findByPrompt, findBySessionId, lastMessages, pendingDialog, toolPhrase, turnEnd } from "../src/transcript.ts";
 
 const line = (o: unknown) => `${JSON.stringify(o)}\n`;
 const user = (content: unknown, ts = "2026-12-08T10:00:00.000Z", extra = {}) => ({
@@ -78,6 +79,61 @@ test("transcript: a vague tool call gives way to the agent's last words in the t
   assert.equal(activityLine(file), "Je lance les tests.");
   writeFileSync(file, line(user("Mission : autre chose")) + line(asst([{ type: "tool_use", name: "Bash", input: {} }])), { flag: "a" });
   assert.equal(activityLine(file), "Lance une commande");
+});
+
+test("pending: an open AskUserQuestion, or an open call while Orca says waiting", () => {
+  const { file } = transcript();
+  // ends on an Edit call with no result: running, unless Orca says it waits (permission prompt)
+  assert.equal(pendingDialog(file, "working"), null);
+  writeFileSync(
+    file,
+    line(
+      asst([
+        { type: "tool_use", id: "toolu_b", name: "Bash", input: { command: "trash hello.txt", description: "Move hello file to Trash" } },
+      ]),
+    ),
+    { flag: "a" },
+  );
+  assert.deepEqual(pendingDialog(file, "waiting"), {
+    kind: "permission",
+    id: "toolu_b",
+    at: 1796724001,
+    what: "Commande : Move hello file to Trash",
+    detail: "trash hello.txt",
+  });
+  writeFileSync(file, line(user([{ type: "tool_result", tool_use_id: "toolu_b", content: "" }])), { flag: "a" });
+  assert.equal(pendingDialog(file, "waiting"), null);
+  const ask = {
+    questions: [
+      {
+        header: "Couleur",
+        question: "Quelle couleur préfères-tu ?",
+        multiSelect: false,
+        options: [
+          { label: "Rouge", description: "Choisir le rouge" },
+          { label: "Bleu", description: "Choisir le bleu" },
+        ],
+      },
+    ],
+  };
+  writeFileSync(file, line(asst([{ type: "tool_use", id: "toolu_q", name: "AskUserQuestion", input: ask }])), { flag: "a" });
+  const q = pendingDialog(file, "working");
+  assert.equal(q?.kind, "question");
+  assert.equal(q?.kind === "question" && q.answerable, true);
+  // what Claude Code 2.1 draws for these two dialogs
+  const screen = [
+    "  Ask · Couleur",
+    "  Quelle couleur préfères-tu ?",
+    "  ❯ 1. Rouge",
+    "       Choisir le rouge",
+    "    2. Bleu",
+    "  ↑/↓ to navigate · Enter to select · Esc to cancel",
+  ];
+  assert.equal(q && dialogOnScreen(q, screen), true);
+  assert.equal(q && dialogOnScreen(q, ["❯ "]), false);
+  const perm = { kind: "permission" as const, id: "x", at: null, what: "", detail: "" };
+  assert.equal(dialogOnScreen(perm, [" Bash command", " Do you want to proceed?", " ❯ 1. Yes", "   4. No"]), true);
+  assert.equal(dialogOnScreen(perm, screen), false);
 });
 
 test("transcript: found by session id or by the launch prompt", () => {

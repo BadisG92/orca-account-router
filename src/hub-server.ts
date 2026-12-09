@@ -9,6 +9,7 @@ import {
   API_VERSION,
   APPROVAL_RE,
   changeKey,
+  checkChoice,
   type Device,
   HubError,
   type HubSnapshot,
@@ -22,13 +23,14 @@ import {
   type Peer,
   pairingDecision,
   parseAnswerBody,
+  parseChooseBody,
   parseDeviceBody,
   parseMissionBody,
   tokenMatches,
   UUID_RE,
 } from "./hub.ts";
 import type { HudResult } from "./hud.ts";
-import type { TextMessage } from "./transcript.ts";
+import type { Pending, TextMessage } from "./transcript.ts";
 
 export interface AgentDetail {
   id: string;
@@ -38,6 +40,7 @@ export interface AgentDetail {
   model: string;
   state: string;
   messages: TextMessage[];
+  pending: Pending | null;
 }
 
 export interface Journal {
@@ -58,6 +61,7 @@ export interface HubDeps {
   // Actions: return a French note, throw HubError (404, 409…) to refuse.
   answer: (approvalId: string, text: string) => string;
   mission: (target: string, text: string) => string;
+  choose: (id: string, pending: Pending, choice: number) => string; // press a key in a session's open dialog
   orchestrator: (name: string, action: "stop" | "restart") => string;
   addDevice: (d: Device) => void;
   // Uploaded images: kept as files on the Mac, the agent gets their paths.
@@ -300,6 +304,17 @@ export function createHubServer(deps: HubDeps): Server {
         } finally {
           inFlight.delete(m.requestId);
         }
+      }
+      const ch = /^\/v1\/agents\/([^/]+)\/choose$/.exec(path);
+      if (ch) {
+        const id = decodeURIComponent(ch[1]);
+        const body = parseChooseBody(await readBody(req));
+        const a = await deps.agent(id);
+        if (!a) throw new HubError(404, "session inconnue");
+        const p = a.pending;
+        if (!p || p.id !== body.pending) throw new HubError(409, "cette demande n'attend plus : relis la conversation");
+        checkChoice(p, body.choice);
+        return action(res, actionId(), "choose", id, () => deps.choose(id, p, body.choice));
       }
       const orch = /^\/v1\/orchestrators\/([^/]+)\/(stop|restart)$/.exec(path);
       if (orch) {

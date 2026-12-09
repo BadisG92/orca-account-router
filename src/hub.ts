@@ -5,6 +5,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { Approval } from "./approvals.ts";
 import type { Snapshot } from "./snapshot.ts";
+import type { Pending } from "./transcript.ts";
 
 export const HUB_PORT = 8787;
 export const API_VERSION = 1;
@@ -134,6 +135,34 @@ export function parseAnswerBody(body: unknown): { answer: string } {
   return { answer: text(obj(body).answer, "answer", 2000) };
 }
 
+export function parseChooseBody(body: unknown): { pending: string; choice: number } {
+  const b = obj(body);
+  const pending = text(b.pending, "pending", 128);
+  const choice = b.choice;
+  if (typeof choice !== "number" || !Number.isInteger(choice) || choice < 0 || choice > 9)
+    throw new HubError(400, "choice invalide (0 à 9)");
+  return { pending, choice };
+}
+
+/** Is `choice` a valid answer to this dialog? A refusal (0) always is. */
+export function checkChoice(p: Pending, choice: number): void {
+  if (p.kind === "permission" && choice > 1) throw new HubError(400, "autorisation : 1 pour oui, 0 pour non");
+  if (p.kind === "question") {
+    if (!p.answerable) throw new HubError(400, "question à plusieurs choix : réponds dans le terminal");
+    if (choice > p.options.length) throw new HubError(400, "cette option n'existe pas");
+  }
+}
+
+/** The dialog is on the terminal's screen: Claude Code's permission prompt, or the question with its first option. */
+export function dialogOnScreen(p: Pending, screen: string[]): boolean {
+  const lines = screen.slice(-40);
+  const squash = (t: string) => t.replace(/\s+/g, "");
+  const all = squash(lines.join(""));
+  const first = lines.some((l) => /^\s*(❯\s*)?1\.\s/.test(l));
+  if (p.kind === "permission") return first && lines.some((l) => /Do you want to /.test(l));
+  return first && all.includes(squash(p.question).slice(0, 40)) && all.includes(squash(p.options[0]?.label ?? "").slice(0, 30));
+}
+
 export function parseMissionBody(body: unknown): { requestId: string; target: string; text: string; attachments: string[] } {
   const b = obj(body);
   const requestId = text(b.requestId, "requestId", 64);
@@ -253,8 +282,8 @@ export function apnsDisposition(status: number, reason: string | undefined): "ok
 // --- snapshot and journal --------------------------------------------------------------------
 
 export type HubSnapshot = Omit<Snapshot, "orchestrators" | "agents"> & {
-  orchestrators: (Snapshot["orchestrators"][number] & { id: string; activity: string | null })[];
-  agents: (Snapshot["agents"][number] & { activity: string | null })[];
+  orchestrators: (Snapshot["orchestrators"][number] & { id: string; activity: string | null; pending: Pending | null })[];
+  agents: (Snapshot["agents"][number] & { activity: string | null; pending: Pending | null })[];
 };
 
 /** What decides an SSE push: everything but the timestamp and the Mac's ever-moving numbers. */

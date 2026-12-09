@@ -27,6 +27,7 @@ import {
   checkAnswerable,
   DEFAULT_ALLOWED,
   type Device,
+  dialogOnScreen,
   HUB_PORT,
   HubError,
   type HubSnapshot,
@@ -49,7 +50,7 @@ import { isIdle, liveTerminals, orca } from "./launch.ts";
 import { loadOrchestrators, saveOrchestrators } from "./orchestrator.ts";
 import { currentSnapshot } from "./snapshot.ts";
 import { DATA, ensureData, HOME, loadConfig, readSessions, writeAtomic } from "./store.ts";
-import { activityLine, findByPrompt, findBySessionId, lastMessages, turnEnd } from "./transcript.ts";
+import { activityLine, findByPrompt, findBySessionId, lastMessages, type Pending, pendingDialog, turnEnd } from "./transcript.ts";
 
 const run = promisify(execFile);
 const HUB_FILE = join(DATA, "hub.json");
@@ -174,12 +175,23 @@ async function snapshot(): Promise<HubSnapshot> {
     ...s,
     orchestrators: s.orchestrators.map((o) => {
       const f = o.running ? safe(() => orchTranscript(o.project), undefined) : undefined;
-      return { ...o, id: `orch:${o.project}`, state: checkedState(o.state, f), activity: f ? safe(() => activityLine(f), null) : null };
+      return {
+        ...o,
+        id: `orch:${o.project}`,
+        state: checkedState(o.state, f),
+        activity: f ? safe(() => activityLine(f), null) : null,
+        pending: f ? safe(() => pendingDialog(f, o.state), null) : null,
+      };
     }),
     agents: s.agents.map((a) => {
       const sess = sessions.get(a.id);
       const f = sess && LIVE_STATES.includes(a.state) ? safe(() => agentTranscript(sess), undefined) : undefined;
-      return { ...a, state: checkedState(a.state, f), activity: f ? safe(() => activityLine(f), null) : null };
+      return {
+        ...a,
+        state: checkedState(a.state, f),
+        activity: f ? safe(() => activityLine(f), null) : null,
+        pending: f ? safe(() => pendingDialog(f, a.state), null) : null,
+      };
     }),
   };
 }
@@ -200,6 +212,7 @@ async function agent(id: string): Promise<AgentDetail | undefined> {
       model: o.model,
       state: s?.state ?? "stopped",
       messages: f ? lastMessages(f) : [],
+      pending: s?.pending ?? null,
     };
   }
   const sess = readSessions().find((x) => x.id === id);
@@ -213,6 +226,7 @@ async function agent(id: string): Promise<AgentDetail | undefined> {
     model: sess.model,
     state: snap.agents.find((x) => x.id === id)?.state ?? "ended",
     messages: f ? lastMessages(f) : [],
+    pending: snap.agents.find((x) => x.id === id)?.pending ?? null,
   };
 }
 
@@ -278,6 +292,23 @@ function mission(target: string, text: string): string {
     const msg = (e as Error).message;
     throw new HubError(msg.includes("inconnu") ? 404 : 409, msg);
   }
+}
+
+/** The Orca terminal of an orchestrator (`orch:<name>`) or of a session. */
+function terminalOf(id: string): string | undefined {
+  if (id.startsWith("orch:")) return loadOrchestrators().find((x) => x.name === id.slice(5))?.terminal;
+  return readSessions().find((x) => x.id === id)?.terminal;
+}
+
+/** Answer the dialog open in a session's terminal by pressing its key, once it is seen on screen. */
+function choose(id: string, pending: Pending, choice: number): string {
+  const h = terminalOf(id);
+  if (!h || !liveTerminals().has(h)) throw new HubError(409, "le terminal de cette session est fermé");
+  const screen = safe(() => (orca(["terminal", "read", "--terminal", h, "--screen"])?.terminal?.tail ?? []) as string[], []);
+  if (!dialogOnScreen(pending, screen)) throw new HubError(409, "la demande n'est plus affichée dans le terminal : relis la conversation");
+  orca(["terminal", "send", "--terminal", h, "--text", choice === 0 ? "\x1b" : String(choice)]);
+  if (pending.kind === "permission") return choice === 1 ? `autorisé : ${pending.what}` : `refusé : ${pending.what}`;
+  return choice === 0 ? "question fermée" : `répondu : ${pending.options[choice - 1].label}`;
 }
 
 /** Stop or restart an orchestrator, only when its session is idle (or stopped, for restart). */
@@ -434,6 +465,7 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     journal,
     answer,
     mission,
+    choose,
     orchestrator,
     addDevice: (d) => saveDevices(upsertDevice(loadDevices(), d)),
     saveUpload,
