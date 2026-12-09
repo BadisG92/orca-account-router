@@ -1,6 +1,7 @@
 // Local state: config, usage snapshots, Keychain presence check and the session log.
 // Everything lives in ~/.acr (override with ACR_HOME). No secret is ever read or written.
 
+import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -21,8 +22,11 @@ export function ensureData(): void {
 
 /** Write a file atomically (temp file + rename), so readers never see half a file. */
 export function writeAtomic(path: string, content: string): void {
-  writeFileSync(`${path}.tmp`, content, { mode: 0o600 });
-  renameSync(`${path}.tmp`, path);
+  // One temp file per writer: concurrent acr processes (e.g. two `acr notify`) sharing one
+  // `.tmp` interleaved their bytes and renamed a corrupt file into place.
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, content, { mode: 0o600 });
+  renameSync(tmp, path);
 }
 
 /** Load and validate accounts.json. Throws with a readable message on any mistake. */

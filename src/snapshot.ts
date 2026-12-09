@@ -66,7 +66,12 @@ function history(now: number): Sample[] {
 }
 
 export function readAgentStates(): Record<string, { state: string; at: number }> {
-  return existsSync(AGENT_STATES) ? JSON.parse(readFileSync(AGENT_STATES, "utf8")) : {};
+  if (!existsSync(AGENT_STATES)) return {};
+  try {
+    return JSON.parse(readFileSync(AGENT_STATES, "utf8"));
+  } catch {
+    return {}; // a convenience cache: never let it break the snapshot (states come back with the next event)
+  }
 }
 
 export function writeAgentState(sessionId: string, state: string, now: number): void {
