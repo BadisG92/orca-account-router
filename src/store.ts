@@ -94,12 +94,26 @@ export function readUsage(configDir: string): Usage | undefined {
   }
 }
 
+/**
+ * Lines of a JSON Lines file. A line that does not parse (a write cut short by a crash or a full
+ * disk) is skipped: one bad line must not take down every reader of the log.
+ */
+export function readJsonl<T>(file: string): T[] {
+  if (!existsSync(file)) return [];
+  const out: T[] = [];
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!line) continue;
+    try {
+      out.push(JSON.parse(line) as T);
+    } catch {
+      // skipped, see above
+    }
+  }
+  return out;
+}
+
 export function readSessions(): Session[] {
-  if (!existsSync(SESSIONS_FILE)) return [];
-  return readFileSync(SESSIONS_FILE, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => JSON.parse(l) as Session);
+  return readJsonl<Session>(SESSIONS_FILE);
 }
 
 export function logSession(s: Session): void {

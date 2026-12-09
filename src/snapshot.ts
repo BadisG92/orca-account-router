@@ -7,12 +7,12 @@
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadApprovals, loadRoles, pendingApprovals } from "./approvals.ts";
+import { loadApprovals, loadRoles, pendingApprovals, withLock } from "./approvals.ts";
 import { facts } from "./facts.ts";
 import { readHudLog } from "./hud.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
 import { effectivePct } from "./pick.ts";
-import { accountStates, DATA, loadConfig, readSessions, writeAtomic } from "./store.ts";
+import { accountStates, DATA, loadConfig, readJsonl, readSessions, writeAtomic } from "./store.ts";
 import { type AppMemory, quickStats, type SystemStats, systemStats } from "./system.ts";
 import type { AccountState, Orchestrator, Session } from "./types.ts";
 
@@ -47,18 +47,13 @@ export function recordSample(states: AccountState[], now: number): void {
   }
   appendFileSync(HISTORY, `${JSON.stringify(sample)}\n`, { mode: 0o600 });
   // Keep 48 h: rewrite the file when it holds older lines.
-  const lines = readFileSync(HISTORY, "utf8").split("\n").filter(Boolean);
-  const keep = lines.filter((l) => (JSON.parse(l) as Sample).ts > now - 48 * 3600);
-  if (keep.length < lines.length) writeAtomic(HISTORY, `${keep.join("\n")}\n`);
+  const all = readJsonl<Sample>(HISTORY);
+  const keep = all.filter((s) => s.ts > now - 48 * 3600);
+  if (keep.length < all.length) writeAtomic(HISTORY, `${keep.map((s) => JSON.stringify(s)).join("\n")}\n`);
 }
 
 function history(now: number): Sample[] {
-  if (!existsSync(HISTORY)) return [];
-  const all = readFileSync(HISTORY, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => JSON.parse(l) as Sample)
-    .filter((s) => s.ts > now - 24 * 3600);
+  const all = readJsonl<Sample>(HISTORY).filter((s) => s.ts > now - 24 * 3600);
   // One point per 15 minutes is plenty for a phone chart and keeps the document small.
   const out: Sample[] = [];
   for (const s of all) if (!out.length || s.ts - out[out.length - 1].ts >= 900) out.push(s);
@@ -74,10 +69,14 @@ export function readAgentStates(): Record<string, { state: string; at: number }>
   }
 }
 
+// Under a lock: two `acr notify` at the same moment would each read, change and write the file,
+// and the second write would drop the first one's state.
 export function writeAgentState(sessionId: string, state: string, now: number): void {
-  const all = readAgentStates();
-  all[sessionId] = { state, at: now };
-  writeAtomic(AGENT_STATES, JSON.stringify(all));
+  withLock(AGENT_STATES, () => {
+    const all = readAgentStates();
+    all[sessionId] = { state, at: now };
+    writeAtomic(AGENT_STATES, JSON.stringify(all));
+  });
 }
 
 export interface Snapshot {

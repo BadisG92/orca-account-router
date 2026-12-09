@@ -11,10 +11,10 @@
 // Every item is checked: the file content is treated as untrusted data. Results go to
 // ~/.acr/hud-log.jsonl (shown on the page), which also stops an item from being applied twice.
 
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { oneLine } from "./approvals.ts";
-import { DATA } from "./store.ts";
+import { DATA, readJsonl } from "./store.ts";
 
 export const INBOX_DIR = join(DATA, "hud-inbox");
 export const HUD_LOG = join(DATA, "hud-log.jsonl");
@@ -82,11 +82,7 @@ export function missionText(text: string): string {
 }
 
 export function readHudLog(file = HUD_LOG): HudResult[] {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => JSON.parse(l) as HudResult);
+  return readJsonl<HudResult>(file);
 }
 
 export function logHud(r: HudResult, file = HUD_LOG): void {
