@@ -46,7 +46,7 @@ import { logHud, readHudLog } from "./hud.ts";
 import { APNS_SERVICE, keychainGet, keychainHas, keychainSet, TOKEN_SERVICE } from "./keychain.ts";
 import { isIdle, liveTerminals, orca } from "./launch.ts";
 import { loadOrchestrators, saveOrchestrators } from "./orchestrator.ts";
-import type { Snapshot } from "./snapshot.ts";
+import { currentSnapshot } from "./snapshot.ts";
 import { DATA, ensureData, HOME, loadConfig, readSessions, writeAtomic } from "./store.ts";
 import { activityLine, findByPrompt, findBySessionId, lastMessages } from "./transcript.ts";
 
@@ -158,37 +158,23 @@ const safe = <T>(fn: () => T, fallback: T): T => {
 
 const LIVE_STATES = ["working", "waiting", "blocked", "done", "running"];
 
-// `acr snapshot` runs in a child process (it calls top and Orca, ~2 s): the server stays responsive.
-let snapCache: { at: number; value: Promise<HubSnapshot> } | undefined;
-
-function snapshot(): Promise<HubSnapshot> {
-  if (snapCache && Date.now() - snapCache.at < 3000) return snapCache.value;
-  const value = (async () => {
-    const { stdout } = await run(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "snapshot"], {
-      maxBuffer: 32 << 20,
-      timeout: 30_000,
-    });
-    const s = JSON.parse(stdout) as Snapshot;
-    const sessions = new Map(readSessions().map((x) => [x.id, x]));
-    return {
-      ...s,
-      orchestrators: s.orchestrators.map((o) => ({
-        ...o,
-        id: `orch:${o.project}`,
-        activity: o.running ? safe(() => ((f) => (f ? activityLine(f) : null))(orchTranscript(o.project)), null) : null,
-      })),
-      agents: s.agents.map((a) => {
-        const sess = sessions.get(a.id);
-        const f = sess && LIVE_STATES.includes(a.state) ? safe(() => agentTranscript(sess), undefined) : undefined;
-        return { ...a, activity: f ? safe(() => activityLine(f), null) : null };
-      }),
-    };
-  })();
-  snapCache = { at: Date.now(), value };
-  value.catch(() => {
-    snapCache = undefined;
-  });
-  return value;
+// Built in this process: the slow readings (top, Orca) come from facts.ts, the rest takes ~20 ms.
+async function snapshot(): Promise<HubSnapshot> {
+  const s = await currentSnapshot();
+  const sessions = new Map(readSessions().map((x) => [x.id, x]));
+  return {
+    ...s,
+    orchestrators: s.orchestrators.map((o) => ({
+      ...o,
+      id: `orch:${o.project}`,
+      activity: o.running ? safe(() => ((f) => (f ? activityLine(f) : null))(orchTranscript(o.project)), null) : null,
+    })),
+    agents: s.agents.map((a) => {
+      const sess = sessions.get(a.id);
+      const f = sess && LIVE_STATES.includes(a.state) ? safe(() => agentTranscript(sess), undefined) : undefined;
+      return { ...a, activity: f ? safe(() => activityLine(f), null) : null };
+    }),
+  };
 }
 
 async function agent(id: string): Promise<AgentDetail | undefined> {

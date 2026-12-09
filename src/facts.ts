@@ -1,0 +1,93 @@
+// The two facts a snapshot needs that are slow to read: which Orca terminals are alive
+// (`orca terminal list`, ~0.2 s) and the memory per app (`top`, ~0.5 s). Their last reading is
+// kept in ~/.acr/facts.json so that a snapshot never waits for them while it is recent:
+//
+//   younger than 3 s    used as it is
+//   3 s to 60 s         used, and a detached `acr refresh-facts` rereads it for the next snapshot
+//   older, or missing   reread first (the only slow case: the first snapshot after a quiet time)
+//
+// While the phone is watching, Le Hub asks for a snapshot every 5 s, so each one is fast and
+// shows facts at most a few seconds old.
+
+import { execFile, spawn } from "node:child_process";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { liveTerminals } from "./launch.ts";
+import { DATA, writeAtomic } from "./store.ts";
+import { type AppMemory, appMemory, PS, TOP } from "./system.ts";
+
+export interface Facts {
+  at: number; // epoch ms
+  terminals: string[]; // handles of the live Orca terminals (empty when Orca is not reachable)
+  memory: AppMemory | null; // null when top or ps failed
+}
+
+const FILE = join(DATA, "facts.json");
+const MARK = join(DATA, "facts.refreshing"); // touched when a background refresh starts
+const CLI = join(import.meta.dirname, "cli.ts");
+const run = promisify(execFile);
+
+const FRESH_MS = 3000;
+const MAX_STALE_MS = 60_000;
+
+/** What to do with a reading of that age: use it, use it and refresh behind, or wait for a new one. */
+export function factsAction(ageMs: number): "use" | "refresh" | "wait" {
+  if (ageMs < 0 || ageMs >= MAX_STALE_MS) return "wait"; // negative: the clock was set back
+  return ageMs < FRESH_MS ? "use" : "refresh";
+}
+
+function load(): Facts | undefined {
+  try {
+    return JSON.parse(readFileSync(FILE, "utf8")) as Facts;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Read both facts now (top runs while Orca answers) and store them. Runs as `acr refresh-facts`. */
+export async function refreshFacts(): Promise<void> {
+  const top = run(...TOP, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined);
+  const terminals = [...liveTerminals()];
+  const ps = await run(...PS, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined);
+  const topOut = await top;
+  const memory = topOut && ps ? appMemory(topOut.stdout, ps.stdout) : null;
+  try {
+    writeAtomic(FILE, JSON.stringify({ at: Date.now(), terminals, memory } satisfies Facts));
+  } catch {
+    // another refresh wrote the file at the same moment: its reading is as good
+  }
+}
+
+const refreshArgs = ["--disable-warning=ExperimentalWarning", CLI, "refresh-facts"];
+
+function refreshBehind(): void {
+  // One at a time: skip when another process started one in the last 10 s.
+  try {
+    if (Date.now() - statSync(MARK).mtimeMs < 10_000) return;
+  } catch {
+    // no mark yet
+  }
+  writeFileSync(MARK, "", { mode: 0o600 });
+  spawn(process.execPath, refreshArgs, { detached: true, stdio: "ignore" }).unref();
+}
+
+let waiting: Promise<unknown> | undefined; // callers of one process share one slow refresh
+
+/** The facts, by the rule at the top of this file. Never blocks the event loop. */
+export async function facts(): Promise<Facts> {
+  const known = load();
+  const action = known ? factsAction(Date.now() - known.at) : "wait";
+  if (known && action === "use") return known;
+  if (known && action === "refresh") {
+    refreshBehind();
+    return known;
+  }
+  waiting ??= run(process.execPath, refreshArgs, { timeout: 30_000 }).finally(() => {
+    waiting = undefined;
+  });
+  await waiting;
+  const fresh = load();
+  if (!fresh) throw new Error(`acr refresh-facts wrote no ${FILE}`);
+  return fresh;
+}

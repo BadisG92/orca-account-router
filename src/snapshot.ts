@@ -8,10 +8,12 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadApprovals, loadRoles, pendingApprovals } from "./approvals.ts";
+import { facts } from "./facts.ts";
 import { readHudLog } from "./hud.ts";
+import { loadOrchestrators } from "./orchestrator.ts";
 import { effectivePct } from "./pick.ts";
-import { DATA, writeAtomic } from "./store.ts";
-import { type SystemStats, systemStats } from "./system.ts";
+import { accountStates, DATA, loadConfig, readSessions, writeAtomic } from "./store.ts";
+import { type AppMemory, quickStats, type SystemStats, systemStats } from "./system.ts";
 import type { AccountState, Orchestrator, Session } from "./types.ts";
 
 const HISTORY = join(DATA, "usage-history.jsonl");
@@ -20,13 +22,14 @@ const AGENT_STATES = join(DATA, "agent-states.json");
 // u: account id -> [5 h %, 7 d %]; m: Mac memory used %; c: Mac CPU %.
 type Sample = { ts: number; u: Record<string, [number | null, number | null]>; m?: number; c?: number };
 
-function trySystem(): SystemStats | undefined {
+// Mac stats are a bonus: never block the usage data.
+const attempt = <T>(read: () => T): T | undefined => {
   try {
-    return systemStats();
+    return read();
   } catch {
-    return undefined; // Mac stats are a bonus: never block the usage data
+    return undefined;
   }
-}
+};
 
 export function recordSample(states: AccountState[], now: number): void {
   const u: Sample["u"] = {};
@@ -36,7 +39,7 @@ export function recordSample(states: AccountState[], now: number): void {
       s.usage?.sevenDay ? effectivePct(s.usage.sevenDay, now) : null,
     ];
   }
-  const sys = trySystem();
+  const sys = attempt(quickStats);
   const sample: Sample = { ts: now, u };
   if (sys) {
     sample.m = Math.round((sys.mem.used / sys.mem.total) * 100);
@@ -114,6 +117,7 @@ export function buildSnapshot(
   orchestrators: Orchestrator[],
   live: Set<string>,
   now: number,
+  memory?: AppMemory, // per-app memory when already known; read now (~0.5 s) otherwise
 ): Snapshot {
   const agentStates = readAgentStates();
   const recent = sessions.filter((s) => s.ts > now - 48 * 3600).slice(-80);
@@ -180,6 +184,26 @@ export function buildSnapshot(
     jarvis: !!loadRoles().jarvis && live.has(loadRoles().jarvis as string),
     agents: agents.reverse(),
     history: history(now),
-    system: trySystem(),
+    system: attempt(() => systemStats(memory)),
   };
+}
+
+/**
+ * The snapshot of this moment, fast: live terminals and per-app memory come from facts.ts (a few
+ * seconds old at most while snapshots are being asked for), everything else is read now.
+ */
+export async function currentSnapshot(): Promise<Snapshot> {
+  const f = await facts();
+  const sessions = readSessions();
+  const now = Math.floor(Date.now() / 1000);
+  const snap = buildSnapshot(
+    accountStates(loadConfig(), sessions),
+    sessions,
+    loadOrchestrators(),
+    new Set(f.terminals),
+    now,
+    f.memory ?? undefined,
+  );
+  if (!f.memory) snap.system = undefined; // top failed: no Mac stats rather than a slow second try
+  return snap;
 }

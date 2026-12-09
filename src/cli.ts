@@ -50,6 +50,7 @@ import {
   withLock,
 } from "./approvals.ts";
 import { writeDashboard } from "./dashboard.ts";
+import { refreshFacts } from "./facts.ts";
 import { hubCommand } from "./hub-cli.ts";
 import { applyItems, INBOX_DIR, logHud, parseInbox, readHudLog } from "./hud.ts";
 import {
@@ -90,7 +91,7 @@ import {
   startPublisher,
 } from "./publish.ts";
 import { launchAllowed } from "./roles.ts";
-import { buildSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
+import { buildSnapshot, currentSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import type { Effort, PickRequest, Session, Size } from "./types.ts";
 
@@ -679,11 +680,12 @@ const commands: Record<string, () => void> = {
     if (v.state === "working") cmdNotifyWorking();
     cmdNotify();
   },
-  snapshot: () => {
-    const cfg = loadConfig();
-    const sessions = readSessions();
-    console.log(JSON.stringify(buildSnapshot(accountStates(cfg, sessions), sessions, loadOrchestrators(), liveTerminals(), now())));
-  },
+  snapshot: () =>
+    void currentSnapshot()
+      .then((s) => console.log(JSON.stringify(s)))
+      .catch((e) => fail((e as Error).message)),
+  // internal: reread the slow facts behind a snapshot (see facts.ts)
+  "refresh-facts": () => void refreshFacts(),
   tick: () => {
     try {
       ensureOrchestrators();

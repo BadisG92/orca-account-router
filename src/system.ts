@@ -1,10 +1,20 @@
 // Mac health for the phone dashboard: memory (as Activity Monitor counts it), memory pressure,
-// swap, CPU, disk, uptime, and which apps hold the memory. Read with stock macOS tools (vm_stat,
-// sysctl, top, ps, df); nothing leaves the Mac except through the dashboard snapshot, and only
-// app names are kept, never command lines (they can hold tokens or paths with secrets).
+// swap, CPU, disk, uptime, and which apps hold the memory. Nothing leaves the Mac except through
+// the dashboard snapshot, and only app names are kept, never command lines (they can hold tokens
+// or paths with secrets).
+//
+// Two speeds:
+// - quickStats (~15 ms): memory, CPU, disk, uptime, from Node's os/fs calls plus vm_stat and
+//   one sysctl. CPU is the share of busy time since the previous reading (kept in
+//   ~/.acr/cpu.json), so no call ever waits a second for a sample as `top` does.
+// - readAppMemory (~0.5 s): memory per app. Only `top` (setuid root) can read the footprint of
+//   every process, and it takes that long; facts.ts keeps its last result for fast snapshots.
 
 import { execFileSync } from "node:child_process";
-import { homedir } from "node:os";
+import { readFileSync, statfsSync } from "node:fs";
+import { cpus, homedir, loadavg, totalmem } from "node:os";
+import { join } from "node:path";
+import { DATA, writeAtomic } from "./store.ts";
 
 export interface SystemStats {
   mem: { total: number; used: number; pressure: "normal" | "warn" | "critical"; swap: number }; // bytes
@@ -16,7 +26,6 @@ export interface SystemStats {
 }
 
 const run = (cmd: string, args: string[]): string => execFileSync(cmd, args, { encoding: "utf8", timeout: 10_000 });
-const sysctl = (key: string): string => run("/usr/sbin/sysctl", ["-n", key]).trim();
 
 /** "50G", "687M+", "433K-" -> bytes. */
 export function parseSize(s: string): number {
@@ -44,38 +53,116 @@ function memUsed(vmStat: string): number {
   return (get("Anonymous pages") - get("Pages purgeable") + get("Pages wired down") + get("Pages occupied by compressor")) * page;
 }
 
-// One reading per process run is enough (a tick records a sample, then may publish).
-let cached: SystemStats | undefined;
+// --- CPU --------------------------------------------------------------------------------------
 
-export function systemStats(): SystemStats {
-  cached ??= readStats();
-  return cached;
+/** Cumulated CPU time of all cores (ms) at a moment, and the percentage computed at that moment. */
+export interface CpuReading {
+  at: number; // epoch ms
+  busy: number;
+  total: number;
+  pct: number;
 }
 
-function readStats(): SystemStats {
-  const total = Number(sysctl("hw.memsize"));
-  const level = Number(sysctl("kern.memorystatus_vm_pressure_level"));
-  const swap = parseSize(/used = ([\d.]+M)/.exec(sysctl("vm.swapusage"))?.[1] ?? "0");
-  const cores = Number(sysctl("hw.ncpu"));
-  const load = Number(/\{ ([\d.]+)/.exec(sysctl("vm.loadavg"))?.[1] ?? 0);
-  const bootAt = Number(/sec = (\d+)/.exec(sysctl("kern.boottime"))?.[1] ?? 0);
-  const [, size, , avail] = run("/bin/df", ["-k", "/System/Volumes/Data"]).trim().split("\n").pop()?.split(/\s+/) ?? [];
+const CPU_FILE = join(DATA, "cpu.json");
+const CPU_MIN_WINDOW = 1000; // a younger reading is reused: too short a window is noise
+const CPU_MAX_WINDOW = 10 * 60_000; // an older one says nothing about "now"
 
-  // Two top samples one second apart: the second gives a real CPU figure. MEM is the process's
-  // footprint, which (unlike RSS) includes GPU memory, e.g. a local image model.
-  const top = run("/usr/bin/top", ["-l", "2", "-s", "1", "-n", "2000", "-stats", "pid,mem"]);
-  const last = top.slice(top.lastIndexOf("CPU usage:"));
-  const idle = Number(/([\d.]+)% idle/.exec(last)?.[1] ?? 100);
+function cpuTicks(): Omit<CpuReading, "pct"> {
+  let busy = 0;
+  let idle = 0;
+  for (const { times } of cpus()) {
+    busy += times.user + times.nice + times.sys + times.irq;
+    idle += times.idle;
+  }
+  return { at: Date.now(), busy, total: busy + idle };
+}
+
+/** CPU % between two readings; undefined when they cannot be compared (reboot, no time passed). */
+export function cpuBetween(prev: Pick<CpuReading, "busy" | "total">, cur: Pick<CpuReading, "busy" | "total">): number | undefined {
+  const total = cur.total - prev.total;
+  if (total <= 0 || cur.busy < prev.busy) return undefined;
+  return Math.round((100 * (cur.busy - prev.busy)) / total);
+}
+
+/**
+ * CPU % since the previous reading: the last 5 s while the phone is watching, the last 5 min
+ * between two ticks. Without a usable previous reading, one 100 ms sample is taken instead.
+ */
+function cpuPct(): number {
+  let prev: CpuReading | undefined;
+  try {
+    prev = JSON.parse(readFileSync(CPU_FILE, "utf8")) as CpuReading;
+  } catch {
+    // first reading, or the file is being rewritten
+  }
+  let cur = cpuTicks();
+  const age = prev ? cur.at - prev.at : Number.POSITIVE_INFINITY;
+  if (prev && age >= 0 && age < CPU_MIN_WINDOW) return prev.pct;
+  let pct = prev && age >= 0 && age <= CPU_MAX_WINDOW ? cpuBetween(prev, cur) : undefined;
+  if (pct === undefined) {
+    const start = cur;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); // sleep 100 ms
+    cur = cpuTicks();
+    pct = cpuBetween(start, cur) ?? 0;
+  }
+  try {
+    writeAtomic(CPU_FILE, JSON.stringify({ ...cur, pct }));
+  } catch {
+    // another acr process wrote it at the same moment: its reading is as good
+  }
+  return pct;
+}
+
+// --- quick stats ------------------------------------------------------------------------------
+
+export type QuickStats = Pick<SystemStats, "mem" | "cpu" | "disk" | "bootAt">;
+
+export function quickStats(): QuickStats {
+  // One line per key, in this order.
+  const [level, swapLine, bootLine] = run("/usr/sbin/sysctl", [
+    "-n",
+    "kern.memorystatus_vm_pressure_level",
+    "vm.swapusage",
+    "kern.boottime",
+  ])
+    .trim()
+    .split("\n");
+  const swap = parseSize(/used = ([\d.]+M)/.exec(swapLine)?.[1] ?? "0");
+  const disk = statfsSync("/System/Volumes/Data"); // what `df` prints: size, and space free for the user
+  return {
+    mem: {
+      total: totalmem(),
+      used: memUsed(run("/usr/bin/vm_stat", [])),
+      pressure: Number(level) >= 4 ? "critical" : Number(level) >= 2 ? "warn" : "normal",
+      swap: Math.round(swap),
+    },
+    cpu: { pct: cpuPct(), cores: cpus().length, load: Math.round(loadavg()[0] * 100) / 100 },
+    disk: { total: disk.blocks * disk.bsize, free: disk.bavail * disk.bsize },
+    bootAt: Number(/sec = (\d+)/.exec(bootLine)?.[1] ?? 0),
+  };
+}
+
+// --- memory per app ---------------------------------------------------------------------------
+
+export type AppMemory = Pick<SystemStats, "claudeProcs" | "apps">;
+
+// One top sample. MEM is the process's footprint, which (unlike RSS) includes GPU memory, e.g. a
+// local image model. ps gives pid -> executable path (comm only: no arguments).
+export const TOP: [string, string[]] = ["/usr/bin/top", ["-l", "1", "-n", "5000", "-stats", "pid,mem"]];
+export const PS: [string, string[]] = ["/bin/ps", ["-axo", "pid=,comm="]];
+
+export const readAppMemory = (): AppMemory => appMemory(run(...TOP), run(...PS));
+
+/** Group the footprints `top` printed under app names, using the paths `ps` printed. */
+export function appMemory(top: string, ps: string): AppMemory {
   const footprint = new Map<number, number>();
-  for (const line of last.slice(last.indexOf("PID")).split("\n").slice(1)) {
+  for (const line of top.slice(top.lastIndexOf("\nPID")).split("\n").slice(2)) {
     const [pid, mem] = line.trim().split(/\s+/);
     if (pid && mem) footprint.set(Number(pid), parseSize(mem));
   }
-
-  // pid -> executable path (comm only: no arguments).
   const groups = new Map<string, { bytes: number; procs: number }>();
   let claudeProcs = 0;
-  for (const line of run("/bin/ps", ["-axo", "pid=,comm="]).split("\n")) {
+  for (const line of ps.split("\n")) {
     const m = /^\s*(\d+)\s+(.+)$/.exec(line);
     if (!m) continue;
     if (m[2] === "claude") claudeProcs++;
@@ -91,18 +178,10 @@ function readStats(): SystemStats {
   const rest = sorted.slice(8);
   if (rest.length)
     apps.push({ name: "Autres", bytes: rest.reduce((s, a) => s + a.bytes, 0), procs: rest.reduce((s, a) => s + a.procs, 0) });
+  return { claudeProcs, apps: apps.map((a) => ({ ...a, bytes: Math.round(a.bytes) })) };
+}
 
-  return {
-    mem: {
-      total,
-      used: memUsed(run("/usr/bin/vm_stat", [])),
-      pressure: level >= 4 ? "critical" : level >= 2 ? "warn" : "normal",
-      swap: Math.round(swap),
-    },
-    cpu: { pct: Math.round(100 - idle), cores, load },
-    disk: { total: Number(size) * 1024, free: Number(avail) * 1024 },
-    bootAt,
-    claudeProcs,
-    apps: apps.map((a) => ({ ...a, bytes: Math.round(a.bytes) })),
-  };
+/** Everything. Pass the app memory when it is already known, or it is read now (~0.5 s). */
+export function systemStats(apps: AppMemory = readAppMemory()): SystemStats {
+  return { ...quickStats(), claudeProcs: apps.claudeProcs, apps: apps.apps };
 }
