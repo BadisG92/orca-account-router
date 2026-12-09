@@ -42,6 +42,11 @@ export function factsAction(ageMs: number): "use" | "refresh" | "wait" {
   return ageMs < FRESH_MS ? "use" : "refresh";
 }
 
+/** The live terminals of the last reading, if any (no Orca call). */
+export function knownTerminals(): string[] | undefined {
+  return load()?.terminals;
+}
+
 function load(): Facts | undefined {
   try {
     return JSON.parse(readFileSync(FILE, "utf8")) as Facts;

@@ -18,9 +18,10 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
-import { applyAnswer, sendMission } from "./actions.ts";
+import { missionTerminal } from "./actions.ts";
 import { type ApnsConfig, apnsJwt, lineToPem, pemToLine, sendApns } from "./apns.ts";
-import { loadApprovals, pendingApprovals } from "./approvals.ts";
+import { answerApproval, answerText, loadApprovals, oneLine, pendingApprovals, updateApprovals } from "./approvals.ts";
+import { knownTerminals } from "./facts.ts";
 import {
   APNS_TOPIC,
   apnsDisposition,
@@ -44,7 +45,7 @@ import {
   upsertDevice,
 } from "./hub.ts";
 import { type AgentDetail, createHubServer, type Journal } from "./hub-server.ts";
-import { logHud, readHudLog } from "./hud.ts";
+import { logHud, missionText, readHudLog } from "./hud.ts";
 import { APNS_SERVICE, keychainGet, keychainHas, keychainSet, TOKEN_SERVICE } from "./keychain.ts";
 import { isIdle, liveTerminals, orca } from "./launch.ts";
 import { loadOrchestrators, saveOrchestrators } from "./orchestrator.ts";
@@ -258,13 +259,37 @@ async function journal(): Promise<Journal> {
 
 // --- actions ---------------------------------------------------------------------------------
 
+// Typing into a terminal goes through Orca, which can take 15 s when it is busy: the answer is
+// recorded and the phone told at once, the text is typed behind (one queue per terminal, in order).
+const typing = new Map<string, Promise<unknown>>();
+
+function typeBehind(terminal: string, text: string, what: string): void {
+  const prev = typing.get(terminal) ?? Promise.resolve();
+  const next = prev
+    .then(() =>
+      run("orca", ["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter", "--json"], { timeout: 60_000 }),
+    )
+    .then(
+      () => log(`${what}: typed`),
+      (e) => log(`${what}: not typed: ${(e as Error).message.split("\n")[0]}`),
+    );
+  typing.set(terminal, next);
+  void next.finally(() => {
+    if (typing.get(terminal) === next) typing.delete(terminal);
+  });
+}
+
 function answer(id: string, text: string): string {
   checkAnswerable(loadApprovals(), id);
+  let a: ReturnType<typeof answerApproval>;
   try {
-    return applyAnswer(id, text, "badis");
+    a = updateApprovals((list) => answerApproval(list, id, text, "badis", Math.floor(Date.now() / 1000)));
   } catch (e) {
     throw new HubError(409, (e as Error).message); // answered in the meantime, or invalid text
   }
+  if (!a.terminal) return `réponse enregistrée ; ${a.project} la lira avec acr approvals`;
+  typeBehind(a.terminal, answerText(a), `answer ${id}`);
+  return `réponse transmise à ${a.project}`;
 }
 
 /** Store an image from the app (0600, in a 0700 folder) and drop those older than UPLOAD_KEEP. */
@@ -286,12 +311,12 @@ function uploadPath(id: string): string | undefined {
 }
 
 function mission(target: string, text: string): string {
-  try {
-    return sendMission(target, text);
-  } catch (e) {
-    const msg = (e as Error).message;
-    throw new HubError(msg.includes("inconnu") ? 404 : 409, msg);
-  }
+  const { known, terminal } = missionTerminal(target);
+  if (!known) throw new HubError(404, `orchestrateur ${target} inconnu`);
+  const live = knownTerminals();
+  if (!terminal || (live?.length && !live.includes(terminal))) throw new HubError(409, `${target} n'est pas lancé : mission non transmise`);
+  typeBehind(terminal, missionText(text), `mission ${target}`);
+  return `mission transmise à ${target}`;
 }
 
 /** The Orca terminal of an orchestrator (`orch:<name>`) or of a session. */
