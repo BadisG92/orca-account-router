@@ -360,16 +360,35 @@ async function journal(): Promise<Journal> {
 // recorded and the phone told at once, the text is typed behind (one queue per terminal, in order).
 const typing = new Map<string, Promise<unknown>>();
 
+// While Orca is down or restarting, nothing reaches a terminal: keep the text and try again, up to 30 minutes.
+// Only on "runtime unavailable" (nothing was typed); a timeout may have typed it, so it is not retried.
+const RETRY_DELAYS_S = [10, 20, 30, 60, 60, 120, 120, 300, 300, 300, 300, 300];
+
+function orcaWasDown(e: unknown): boolean {
+  const out = String((e as { stdout?: string }).stdout ?? "");
+  return /"code"\s*:\s*"runtime_(unavailable|open_timeout)"/.test(out);
+}
+
 function typeBehind(terminal: string, text: string, what: string): void {
   const prev = typing.get(terminal) ?? Promise.resolve();
+  const send = () =>
+    run("orca", ["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter", "--json"], { timeout: 60_000 });
   const next = prev
-    .then(() =>
-      run("orca", ["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter", "--json"], { timeout: 60_000 }),
-    )
-    .then(
-      () => log(`${what}: typed`),
-      (e) => log(`${what}: not typed: ${(e as Error).message.split("\n")[0]}`),
-    );
+    .then(async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await send();
+          log(`${what}: typed${attempt ? ` after ${attempt} retries` : ""}`);
+          return;
+        } catch (e) {
+          const delay = RETRY_DELAYS_S[attempt];
+          if (!orcaWasDown(e) || delay === undefined) throw e;
+          if (attempt === 0) log(`${what}: Orca unavailable, retrying for up to 30 min`);
+          await new Promise((r) => setTimeout(r, delay * 1000));
+        }
+      }
+    })
+    .catch((e) => log(`${what}: not typed: ${(e as Error).message.split("\n")[0]}`));
   typing.set(terminal, next);
   void next.finally(() => {
     if (typing.get(terminal) === next) typing.delete(terminal);
