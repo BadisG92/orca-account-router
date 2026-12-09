@@ -33,8 +33,8 @@ export function newSessionId(): string {
 }
 
 /** Run Orca's CLI and return the parsed `result` of its JSON output. */
-export function orca(args: string[]): any {
-  const out = execFileSync("orca", [...args, "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+export function orca(args: string[], timeoutMs?: number): any {
+  const out = execFileSync("orca", [...args, "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
   const parsed = JSON.parse(out);
   if (parsed.ok === false) throw new Error(`orca ${args[0]} ${args[1] ?? ""}: ${JSON.stringify(parsed.error ?? parsed)}`);
   return parsed.result;
@@ -199,11 +199,16 @@ export function runHeadless(opts: {
 
 /** Handles of the Orca terminals that still exist (to tell running sessions from finished ones). */
 export function liveTerminals(): Set<string> {
+  return readLiveTerminals() ?? new Set();
+}
+
+/** The live terminals, or undefined when Orca did not answer within 8 s (busy or not running). */
+export function readLiveTerminals(): Set<string> | undefined {
   try {
-    const r = orca(["terminal", "list"]);
+    const r = orca(["terminal", "list"], 8000);
     return new Set((r.terminals ?? []).map((t: { handle: string }) => t.handle));
   } catch {
-    return new Set();
+    return undefined;
   }
 }
 

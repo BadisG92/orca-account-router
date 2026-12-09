@@ -4,7 +4,11 @@
 //
 //   younger than 3 s    used as it is
 //   3 s to 60 s         used, and a detached `acr refresh-facts` rereads it for the next snapshot
-//   older, or missing   reread first (the only slow case: the first snapshot after a quiet time)
+//   older               reread first, but waited for at most 4 s: past that the old reading is used
+//   missing             reread first (the only case that waits for Orca, up to 30 s)
+//
+// When Orca does not answer (busy), a refresh keeps the previous list of terminals rather than
+// reporting every session as closed.
 //
 // While the phone is watching, Le Hub asks for a snapshot every 5 s, so each one is fast and
 // shows facts at most a few seconds old.
@@ -13,7 +17,7 @@ import { execFile, spawn } from "node:child_process";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { liveTerminals } from "./launch.ts";
+import { readLiveTerminals } from "./launch.ts";
 import { DATA, writeAtomic } from "./store.ts";
 import { type AppMemory, appMemory, PS, TOP } from "./system.ts";
 
@@ -30,6 +34,7 @@ const run = promisify(execFile);
 
 const FRESH_MS = 3000;
 const MAX_STALE_MS = 60_000;
+const OLD_WAIT_MS = 4000;
 
 /** What to do with a reading of that age: use it, use it and refresh behind, or wait for a new one. */
 export function factsAction(ageMs: number): "use" | "refresh" | "wait" {
@@ -48,7 +53,7 @@ function load(): Facts | undefined {
 /** Read both facts now (top runs while Orca answers) and store them. Runs as `acr refresh-facts`. */
 export async function refreshFacts(): Promise<void> {
   const top = run(...TOP, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined);
-  const terminals = [...liveTerminals()];
+  const terminals = [...(readLiveTerminals() ?? load()?.terminals ?? [])];
   const ps = await run(...PS, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined);
   const topOut = await top;
   const memory = topOut && ps ? appMemory(topOut.stdout, ps.stdout) : null;
@@ -83,9 +88,15 @@ export async function facts(): Promise<Facts> {
     refreshBehind();
     return known;
   }
-  waiting ??= run(process.execPath, refreshArgs, { timeout: 30_000 }).finally(() => {
-    waiting = undefined;
-  });
+  waiting ??= run(process.execPath, refreshArgs, { timeout: 30_000 })
+    .catch(() => undefined)
+    .finally(() => {
+      waiting = undefined;
+    });
+  if (known) {
+    await Promise.race([waiting, new Promise((r) => setTimeout(r, OLD_WAIT_MS))]);
+    return load() ?? known;
+  }
   await waiting;
   const fresh = load();
   if (!fresh) throw new Error(`acr refresh-facts wrote no ${FILE}`);
