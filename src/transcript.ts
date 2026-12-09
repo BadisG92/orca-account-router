@@ -203,16 +203,23 @@ export function lastMessages(file: string, limit = 30): TextMessage[] {
 /** One line on what the session is doing: its last assistant text, or the tool it is running. */
 export function activityLine(file: string): string | null {
   const entries = tailLines(file, 256 * 1024);
+  // A bare « Lance une commande » says less than what the agent last wrote in the same turn.
+  let vague: string | undefined;
   for (let i = entries.length - 1; i >= 0; i--) {
     const t = entryText(entries[i]);
     if (!t) continue;
-    if (t.role === "user") return t.text ? `Message : ${firstLine(t.text)}` : null;
+    if (t.role === "user") return vague ?? (t.text ? `Message : ${firstLine(t.text)}` : null);
     if (t.text) return firstLine(t.text);
     const call = t.calls[t.calls.length - 1];
-    if (call) return firstLine(toolPhrase(call));
+    if (!call || vague) continue;
+    const phrase = firstLine(toolPhrase(call));
+    if (!VAGUE.has(phrase)) return phrase;
+    vague = phrase;
   }
-  return null;
+  return vague ?? null;
 }
+
+const VAGUE = new Set(["Lance une commande", "Lit un fichier", "Modifie un fichier", "Cherche dans le code", "Prépare un outil"]);
 
 function firstLine(s: string): string {
   const line =

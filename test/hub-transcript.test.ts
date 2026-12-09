@@ -72,6 +72,14 @@ test("transcript: tool calls said in words, never the command", () => {
   assert.equal(toolPhrase({ name: "Frobnicate", input: {} }), "Utilise Frobnicate");
 });
 
+test("transcript: a vague tool call gives way to the agent's last words in the turn", () => {
+  const { file } = transcript();
+  writeFileSync(file, line(asst([{ type: "tool_use", name: "Bash", input: { command: "ls" } }])), { flag: "a" });
+  assert.equal(activityLine(file), "Je lance les tests.");
+  writeFileSync(file, line(user("Mission : autre chose")) + line(asst([{ type: "tool_use", name: "Bash", input: {} }])), { flag: "a" });
+  assert.equal(activityLine(file), "Lance une commande");
+});
+
 test("transcript: found by session id or by the launch prompt", () => {
   const { dir, file } = transcript();
   assert.equal(findBySessionId(dir, "0d34b5ba-f5f1-4503-a4f6-688aa7f4b2a1"), file);
