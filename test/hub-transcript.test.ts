@@ -63,6 +63,16 @@ test("transcript: text messages only, no tool payloads", () => {
   assert.equal(lastMessages(file, 1).length, 1);
 });
 
+test("transcript: a message typed while the session was busy is part of the conversation", () => {
+  const { file } = transcript();
+  const queued = (prompt: unknown) =>
+    `${JSON.stringify({ type: "attachment", isSidechain: false, timestamp: "2026-12-09T15:39:35.087Z", attachment: { type: "queued_command", prompt } })}\n`;
+  writeFileSync(file, queued("[HUD] Mission de Badis : remplis l'accueil") + queued("<system-reminder>x</system-reminder>"), { flag: "a" });
+  const msgs = lastMessages(file);
+  assert.deepEqual(msgs.at(-1), { role: "user", text: "[HUD] Mission de Badis : remplis l'accueil", at: 1796830775 });
+  assert.equal(activityLine(file), "Modifie hub.ts", "the turn is still the agent's");
+});
+
 test("transcript: tool calls said in words, never the command", () => {
   assert.equal(
     toolPhrase({ name: "Bash", input: { command: "cat ~/.env", description: "Vérifie la config" } }),

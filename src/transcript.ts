@@ -217,7 +217,7 @@ export function lastMessages(file: string, limit = 30): TextMessage[] {
         at: epoch(e.timestamp),
         images: sent.paths,
       });
-    const t = entryText(e);
+    const t = entryText(e) ?? queuedText(e);
     if (!t?.text) continue;
     out.push({
       role: t.role,
@@ -226,6 +226,29 @@ export function lastMessages(file: string, limit = 30): TextMessage[] {
     });
   }
   return out.slice(-limit);
+}
+
+/**
+ * A message typed while the session was busy: Claude Code keeps it as a « queued_command » attachment
+ * where it delivers it in the turn, not as a user entry. Only for the conversation (not for activity
+ * or pending dialogs, where the turn is still the agent's).
+ */
+export function queuedText(e: Record<string, unknown>): { role: "user"; text: string } | undefined {
+  if (e.type !== "attachment" || e.isSidechain) return undefined;
+  const a = e.attachment as { type?: unknown; prompt?: unknown } | undefined;
+  if (a?.type !== "queued_command") return undefined;
+  const parts = typeof a.prompt === "string" ? [a.prompt] : Array.isArray(a.prompt) ? a.prompt : [];
+  const text = parts
+    .map((p) =>
+      typeof p === "string"
+        ? p
+        : p && typeof p === "object" && (p as { type?: unknown }).type === "text"
+          ? String((p as { text?: unknown }).text ?? "")
+          : "",
+    )
+    .join("\n")
+    .trim();
+  return text && !isNoise(text) ? { role: "user", text } : undefined;
 }
 
 /** A dialog open in the session's terminal: a permission prompt, or a question asked with AskUserQuestion. */
