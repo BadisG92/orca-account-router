@@ -214,14 +214,23 @@ async function countFable(accounts: { id: string; sevenReset: number | null }[])
   const now = Date.now() / 1000;
   const week = 7 * 86400;
   const weekStart = new Map(accounts.map((a) => [a.id, a.sevenReset ? a.sevenReset - week : now - week]));
-  const { seen, since } = readSeen(loadConfig().accounts);
+  const { seen } = readSeen(loadConfig().accounts); // orchestrators and acr agents below cover the time before the marks
   // Orchestrators record their session and account: their Fable counts from before the status line marks.
   for (const o of loadOrchestrators()) {
     if (o.account && o.sessionId)
       seen.set(o.sessionId, [...(seen.get(o.sessionId) ?? []), { account: o.account, first: o.startedAt, last: now }]);
   }
   const from = Math.min(...weekStart.values());
-  return tallyFable(await fableReplies(projectsDir(), from), seen, weekStart, since);
+  // So do the agents acr launched: their transcript is found from their brief.
+  for (const x of readSessions()) {
+    if (x.ts < from || x.mode !== "terminal") continue;
+    const f = safe(() => agentTranscript(x), undefined);
+    if (!f) continue;
+    const sid = basename(f, ".jsonl");
+    const last = safe(() => statSync(f).mtimeMs / 1000, now);
+    seen.set(sid, [...(seen.get(sid) ?? []), { account: x.account, first: x.ts, last }]);
+  }
+  return tallyFable(await fableReplies(projectsDir(), from), seen, weekStart, new Map());
 }
 
 async function buildSnapshot(): Promise<HubSnapshot> {
