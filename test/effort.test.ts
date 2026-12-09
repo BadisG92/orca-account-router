@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { EFFORTS, effortFlag, headlessArgs, parseEffort, terminalCommand } from "../src/launch.ts";
+import { CHILD_LANGUAGE, EFFORTS, effortFlag, headlessArgs, parseEffort, shq, terminalCommand } from "../src/launch.ts";
 import { orchestratorCommand } from "../src/orchestrator.ts";
 import type { Effort } from "../src/types.ts";
 
@@ -28,11 +28,11 @@ test("effortFlag: nothing when omitted, refuses a value that is not a level", ()
 test("terminal command: --effort only when given", () => {
   assert.equal(
     terminalCommand(account, "sonnet", "/p.md"),
-    `JARVIS_CHILD=1 ACR_ROLE=worker CLAUDE_CONFIG_DIR='/c' claude --model 'sonnet' "$(cat '/p.md')"`,
+    `JARVIS_CHILD=1 ACR_ROLE=worker CLAUDE_CONFIG_DIR='/c' claude --model 'sonnet' --append-system-prompt ${shq(CHILD_LANGUAGE)} "$(cat '/p.md')"`,
   );
   assert.equal(
     terminalCommand(account, "sonnet", "/p.md", "high"),
-    `JARVIS_CHILD=1 ACR_ROLE=worker CLAUDE_CONFIG_DIR='/c' claude --model 'sonnet' --effort 'high' "$(cat '/p.md')"`,
+    `JARVIS_CHILD=1 ACR_ROLE=worker CLAUDE_CONFIG_DIR='/c' claude --model 'sonnet' --effort 'high' --append-system-prompt ${shq(CHILD_LANGUAGE)} "$(cat '/p.md')"`,
   );
 });
 

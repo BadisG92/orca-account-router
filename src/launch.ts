@@ -50,8 +50,13 @@ const CHILD_ENV = "JARVIS_CHILD=1 ACR_ROLE=worker";
  * user text is needed, and an explicit CLAUDE_CONFIG_DIR wins over Orca's selected account.
  */
 export function terminalCommand(a: Account, model: string, promptFile: string, effort?: Effort): string {
-  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)}${effortFlag(effort)} "$(cat ${shq(promptFile)})"`;
+  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)}${effortFlag(effort)} --append-system-prompt ${shq(CHILD_LANGUAGE)} "$(cat ${shq(promptFile)})"`;
 }
+
+// What an agent writes between tool calls shows on Badis's phone (Le Hub's feed and conversations): French,
+// whatever language its brief, the code or its own thinking are in.
+export const CHILD_LANGUAGE =
+  "Badis reads your messages on his phone: write every message to him, including the short progress lines between tool calls, in plain French. Code, commits and files stay in English.";
 
 export function savePrompt(id: string, prompt: string): string {
   ensureData();
