@@ -207,8 +207,19 @@ function epoch(ts: unknown): number | null {
 
 /** Last `limit` text messages, oldest first, each at most 4000 characters. */
 export function lastMessages(file: string, limit = 30): TextMessage[] {
+  // Tool results (pictures, long outputs) can fill the last megabytes: read further back until there are enough.
+  const size = statSync(file).size;
+  for (let bytes = TAIL_BYTES; ; bytes *= 4) {
+    const found = messagesIn(tailLines(file, bytes));
+    if (found.length >= limit || bytes >= size || bytes >= MAX_HISTORY_BYTES) return found.slice(-limit);
+  }
+}
+
+const MAX_HISTORY_BYTES = 128 * 1024 * 1024;
+
+function messagesIn(entries: Record<string, unknown>[]): TextMessage[] {
   const out: TextMessage[] = [];
-  for (const e of tailLines(file)) {
+  for (const e of entries) {
     const sent = sentImages(e);
     if (sent)
       out.push({
@@ -225,7 +236,7 @@ export function lastMessages(file: string, limit = 30): TextMessage[] {
       at: epoch(e.timestamp),
     });
   }
-  return out.slice(-limit);
+  return out;
 }
 
 /**
