@@ -87,6 +87,7 @@ const { positionals, values: v } = parseArgs({
     pending: { type: "boolean", default: false },
     "extra-args": { type: "string" },
     env: { type: "string", multiple: true },
+    image: { type: "string", multiple: true },
     host: { type: "string" },
     port: { type: "string" },
     "key-id": { type: "string" },
@@ -506,6 +507,11 @@ function cmdAsk(): void {
         options: parseOptions(v.options),
         critical: v.critical as boolean,
         forBadis: v.badis as boolean,
+        images: (v.image ?? []).map((p) => {
+          const abs = resolve(p);
+          if (!existsSync(abs)) fail(`no such image: ${p}`);
+          return realpathSync(abs);
+        }),
         project: projectOf(cwd, loadOrchestrators()),
         terminal,
       },

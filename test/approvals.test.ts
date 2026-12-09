@@ -70,6 +70,15 @@ test("a question asked to Badis skips Jarvis and only Badis answers it", () => {
   assert.equal(answerApproval(list, a.id, "oui", "badis", 2).answer, "oui");
 });
 
+test("a question carries at most 4 absolute PNG/JPEG pictures", () => {
+  const base = { question: "Laquelle ?", forBadis: true, project: "ink-slayer", terminal: "t" };
+  assert.deepEqual(newApproval({ ...base, images: ["/p/a.png", "/p/b.JPG"] }, [], 1).images, ["/p/a.png", "/p/b.JPG"]);
+  assert.equal(newApproval(base, [], 1).images, undefined);
+  assert.throws(() => newApproval({ ...base, images: ["a.png"] }, [], 1), /absolute/);
+  assert.throws(() => newApproval({ ...base, images: ["/p/a.gif"] }, [], 1), /PNG/);
+  assert.throws(() => newApproval({ ...base, images: ["/1.png", "/2.png", "/3.png", "/4.png", "/5.png"] }, [], 1), /at most 4/);
+});
+
 test("project name from the asker's folder", () => {
   const orch = [{ project: "/h/Projects/ryze", name: "ryze" }];
   assert.equal(projectOf("/h/Projects/ryze/ios", orch, "/h"), "ryze");

@@ -134,24 +134,31 @@ export function createHubServer(deps: HubDeps): Server {
   const inFlight = new Set<string>(); // mission requestIds being applied
   const sentImages = new Map<string, string>(); // image id -> path, filled when a conversation is read
 
+  /** An opaque id the app can fetch a picture by (GET /v1/images/{id}). */
+  function imageRef(path: string): { id: string; name: string } {
+    const id = createHash("sha256").update(path).digest("hex").slice(0, 32);
+    sentImages.delete(id);
+    sentImages.set(id, path);
+    if (sentImages.size > 500) sentImages.delete(sentImages.keys().next().value as string);
+    return { id, name: path.split("/").pop() ?? "image" };
+  }
+
   /** Replace the paths of the pictures an agent sent by opaque ids the app can fetch. */
   function withImageIds(a: AgentDetail) {
     return {
       ...a,
-      messages: a.messages.map(({ images, ...m }) => {
-        if (!images?.length) return m;
-        return {
-          ...m,
-          images: images.map((path) => {
-            const id = createHash("sha256").update(path).digest("hex").slice(0, 32);
-            sentImages.delete(id);
-            sentImages.set(id, path);
-            if (sentImages.size > 500) sentImages.delete(sentImages.keys().next().value as string);
-            return { id, name: path.split("/").pop() ?? "image" };
-          }),
-        };
-      }),
+      messages: a.messages.map(({ images, ...m }) => (images?.length ? { ...m, images: images.map(imageRef) } : m)),
     };
+  }
+
+  /** The snapshot as the app gets it: the pictures of a question are ids, not paths on the Mac. */
+  async function appSnapshot() {
+    const s = await deps.snapshot();
+    const snap = {
+      ...s,
+      approvals: s.approvals.map(({ images, ...a }) => (images?.length ? { ...a, images: images.map(imageRef) } : a)),
+    };
+    return { key: changeKey(s), snap };
   }
   let lastKey = "";
   let timers: NodeJS.Timeout[] = [];
@@ -176,8 +183,7 @@ export function createHubServer(deps: HubDeps): Server {
   // --- SSE ---
   async function broadcast(force = false): Promise<void> {
     if (!clients.size) return;
-    const snap = await deps.snapshot();
-    const key = changeKey(snap);
+    const { key, snap } = await appSnapshot();
     if (!force && key === lastKey) return;
     lastKey = key;
     const frame = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`;
@@ -201,10 +207,10 @@ export function createHubServer(deps: HubDeps): Server {
 
   async function events(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (clients.size >= MAX_SSE_CLIENTS) throw new HubError(409, "trop de connexions ouvertes");
-    const snap = await deps.snapshot();
+    const { key, snap } = await appSnapshot();
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive" });
     res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
-    lastKey = changeKey(snap);
+    lastKey = key;
     clients.add(res);
     startTimers();
     req.on("close", () => {
@@ -235,7 +241,7 @@ export function createHubServer(deps: HubDeps): Server {
 
     if (method === "GET") {
       if (path === "/v1/health") return send(res, 200, { ok: true, version: API_VERSION });
-      if (path === "/v1/snapshot") return send(res, 200, await deps.snapshot());
+      if (path === "/v1/snapshot") return send(res, 200, (await appSnapshot()).snap);
       if (path === "/v1/events") return events(req, res);
       if (path === "/v1/journal") return send(res, 200, await deps.journal());
       const img = /^\/v1\/images\/([0-9a-f]{32})$/.exec(path);

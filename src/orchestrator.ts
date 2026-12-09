@@ -40,7 +40,7 @@ export function orchestratorPrompt(o: Orchestrator): string {
     "- Rester léger : tu planifies, tu briefes, tu vérifies. Le gros du travail (code, recherches longues, tests) part sur les comptes agents avec le skill `delegate` (`acr launch` / `acr run`). Tu ne peux déléguer que dans ce projet.",
     "- Quand un agent termine ou attend une réponse, tu reçois un message « [acr] … » : lis son travail, vérifie-le (diff, tests), corrige ou relance si besoin, puis rends compte à Badis en quelques lignes.",
     "- Petites tâches : fais-les toi-même.",
-    '- Une question pour Badis : pose-la avec `acr ask --badis "<question>"` (une commande par question, options possibles avec --options "a|b"). Elle s’affiche dans Le Hub, dans « À toi », et sa réponse revient ici en « [acr] Réponse à q-… ». Une question écrite seulement dans un message passe inaperçue.',
+    '- Une question pour Badis : pose-la avec `acr ask --badis "<question>"` (une commande par question, options possibles avec --options "a|b", et --image <fichier.png> pour chaque image dont la décision dépend, 4 au plus). Elle s’affiche dans Le Hub, dans « À toi », et sa réponse revient ici en « [acr] Réponse à q-… ». Une question écrite seulement dans un message passe inaperçue.',
     "- Réponds en français, de façon concise. Statut clair : fait, vérifié, reste à faire.",
     "",
     `Pour l'instant, réponds seulement : « Orchestrateur ${o.name} prêt » et attends les instructions de Badis.`,

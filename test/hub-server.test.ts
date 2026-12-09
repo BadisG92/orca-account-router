@@ -223,6 +223,30 @@ test("sent images: paths become ids the app can fetch, nothing else is served", 
   assert.equal((await fetch(`${base}/v1/images/${"0".repeat(32)}`, { headers: auth })).status, 404);
 });
 
+test("a question's pictures reach the app as ids, never as paths", async () => {
+  const saved = snap.approvals;
+  (snap as { approvals: unknown[] }).approvals = [
+    {
+      id: "q-abc123",
+      project: "ink-slayer",
+      question: "Variante 1 ou 2 ?",
+      options: [],
+      critical: false,
+      at: 1,
+      images: ["/x/board-B.png"],
+    },
+  ];
+  try {
+    const r = await call("GET", "/v1/snapshot");
+    assert.equal(JSON.stringify(r.json).includes("/x/"), false);
+    const img = (r.json.approvals as { images: { id: string; name: string }[] }[])[0].images[0];
+    assert.equal(img.name, "board-B.png");
+    assert.equal((await fetch(`${base}/v1/images/${img.id}`, { headers: auth })).status, 200);
+  } finally {
+    (snap as { approvals: unknown[] }).approvals = saved;
+  }
+});
+
 test("uploads: JPEG/PNG only, by uuid, then attached to a mission", async () => {
   const id = "11111111-2222-4333-8444-555566667777";
   const put = async (path: string, body: Uint8Array<ArrayBuffer>) => {

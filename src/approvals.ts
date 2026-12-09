@@ -31,6 +31,7 @@ export interface Approval {
   options: string[];
   critical: boolean;
   forBadis?: boolean; // asked straight to Badis (on the phone), not delivered to Jarvis or Friday
+  images?: string[]; // absolute paths of PNG/JPEG pictures the question is about (shown with it on the phone)
   status: "pending" | "answered";
   answer?: string;
   by?: Answerer;
@@ -70,7 +71,15 @@ export function projectOf(cwd: string, orchestrators: { project: string; name: s
 }
 
 export function newApproval(
-  input: { question: string; options?: string[]; critical?: boolean; forBadis?: boolean; project: string; terminal: string },
+  input: {
+    question: string;
+    options?: string[];
+    critical?: boolean;
+    forBadis?: boolean;
+    images?: string[];
+    project: string;
+    terminal: string;
+  },
   existing: Approval[],
   now: number,
 ): Approval {
@@ -79,6 +88,9 @@ export function newApproval(
   if (question.length > MAX_TEXT) throw new Error(`the question is longer than ${MAX_TEXT} characters`);
   const options = input.options ?? [];
   if (options.length > 10) throw new Error("at most 10 options");
+  const images = input.images ?? [];
+  if (images.length > 4) throw new Error("at most 4 images");
+  for (const p of images) if (!/^\/.+\.(png|jpe?g)$/i.test(p)) throw new Error(`not an absolute PNG/JPEG path: ${p}`);
   let id: string;
   do id = `q-${randomBytes(3).toString("hex")}`;
   while (existing.some((a) => a.id === id));
@@ -91,6 +103,7 @@ export function newApproval(
     options,
     critical: !!input.critical,
     ...(input.forBadis ? { forBadis: true } : {}),
+    ...(images.length ? { images } : {}),
     status: "pending",
     delivered: !!input.forBadis,
   };
