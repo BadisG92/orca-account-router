@@ -155,12 +155,47 @@ export function checkChoice(p: Pending, choice: number): void {
 
 /** The dialog is on the terminal's screen: Claude Code's permission prompt, or the question with its first option. */
 export function dialogOnScreen(p: Pending, screen: string[]): boolean {
+  return dialogKeys(p, screen, 0) !== null;
+}
+
+/**
+ * The keys that pick `choice` in the dialog on screen (one terminal send each), or null when that
+ * dialog is not displayed. 0 is always Esc. A permission is answered with its « Yes » line: by its
+ * number when the lines are numbered (Bash, Edit…), else with the arrows from the cursor and Enter
+ * (MCP tools show « ❯ No / Yes », No first).
+ */
+export function dialogKeys(p: Pending, screen: string[], choice: number): string[] | null {
   const lines = screen.slice(-40);
-  const squash = (t: string) => t.replace(/\s+/g, "");
-  const all = squash(lines.join(""));
-  const first = lines.some((l) => /^\s*(❯\s*)?1\.\s/.test(l));
-  if (p.kind === "permission") return first && lines.some((l) => /Do you want to /.test(l));
-  return first && all.includes(squash(p.question).slice(0, 40)) && all.includes(squash(p.options[0]?.label ?? "").slice(0, 30));
+  if (p.kind === "question") {
+    const squash = (t: string) => t.replace(/\s+/g, "");
+    const all = squash(lines.join(""));
+    const first = lines.some((l) => /^\s*(❯\s*)?1\.\s/.test(l));
+    const shown = first && all.includes(squash(p.question).slice(0, 40)) && all.includes(squash(p.options[0]?.label ?? "").slice(0, 30));
+    return shown ? [choice === 0 ? "\x1b" : String(choice)] : null;
+  }
+  let ask = -1;
+  lines.forEach((l, i) => {
+    if (/Do you want to /.test(l)) ask = i;
+  });
+  if (ask < 0) return null;
+  const opts: { cursor: boolean; n?: string; label: string }[] = [];
+  for (const l of lines.slice(ask + 1)) {
+    if (/Esc to cancel|Tab to amend|ctrl\+/.test(l)) break;
+    const m = /^\s*(❯)?\s*(?:(\d+)\.\s+)?(\S.*?)\s*$/.exec(l);
+    if (m) opts.push({ cursor: !!m[1], n: m[2], label: m[3] });
+  }
+  const yes = opts.findIndex((o) => /^Yes\b/.test(o.label));
+  if (yes < 0) return null;
+  if (choice === 0) return ["\x1b"];
+  const o = opts[yes];
+  if (o.n) return [o.n];
+  const diff =
+    yes -
+    Math.max(
+      0,
+      opts.findIndex((x) => x.cursor),
+    );
+  return [...Array<string>(Math.abs(diff)).fill(diff > 0 ? "\x1b[B" : "\x1b[A"), "\r"];
 }
 
 export function parseMissionBody(body: unknown): { requestId: string; target: string; text: string; attachments: string[] } {

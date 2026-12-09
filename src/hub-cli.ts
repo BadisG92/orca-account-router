@@ -28,7 +28,7 @@ import {
   checkAnswerable,
   DEFAULT_ALLOWED,
   type Device,
-  dialogOnScreen,
+  dialogKeys,
   HUB_PORT,
   HubError,
   type HubSnapshot,
@@ -351,8 +351,9 @@ function choose(id: string, pending: Pending, choice: number): string {
   const h = terminalOf(id);
   if (!h || !liveTerminals().has(h)) throw new HubError(409, "le terminal de cette session est fermé");
   const screen = safe(() => (orca(["terminal", "read", "--terminal", h, "--screen"])?.terminal?.tail ?? []) as string[], []);
-  if (!dialogOnScreen(pending, screen)) throw new HubError(409, "la demande n'est plus affichée dans le terminal : relis la conversation");
-  orca(["terminal", "send", "--terminal", h, "--text", choice === 0 ? "\x1b" : String(choice)]);
+  const keys = dialogKeys(pending, screen, choice);
+  if (!keys) throw new HubError(409, "la demande n'est plus affichée dans le terminal : relis la conversation");
+  for (const k of keys) orca(["terminal", "send", "--terminal", h, "--text", k]);
   changed();
   if (pending.kind === "permission") return choice === 1 ? `autorisé : ${pending.what}` : `refusé : ${pending.what}`;
   return choice === 0 ? "question fermée" : `répondu : ${pending.options[choice - 1].label}`;

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { apnsJwt, lineToPem, pemToLine } from "../src/apns.ts";
-import { dialogOnScreen } from "../src/hub.ts";
+import { dialogKeys, dialogOnScreen } from "../src/hub.ts";
 import { activityLine, findByPrompt, findBySessionId, lastMessages, pendingDialog, toolPhrase, turnEnd } from "../src/transcript.ts";
 
 const line = (o: unknown) => `${JSON.stringify(o)}\n`;
@@ -82,7 +82,7 @@ test("transcript: tool calls said in words, never the command", () => {
   assert.equal(toolPhrase({ name: "Read", input: { file_path: "/etc/x" } }), "Lit x");
   assert.equal(toolPhrase({ name: "Agent", input: { description: "Review the diff" } }), "Confie à un sous-agent : Review the diff");
   assert.equal(toolPhrase({ name: "WebSearch", input: { query: "swiftui sheet" } }), "Cherche sur le web : swiftui sheet");
-  assert.equal(toolPhrase({ name: "mcp__claude_ai_Google_Drive__search_files", input: {} }), "Utilise Google Drive");
+  assert.equal(toolPhrase({ name: "mcp__claude_ai_Google_Drive__search_files", input: {} }), "Utilise Google Drive : search files");
   assert.equal(toolPhrase({ name: "Frobnicate", input: {} }), "Utilise Frobnicate");
 });
 
@@ -147,6 +147,19 @@ test("pending: an open AskUserQuestion, or an open call while Orca says waiting"
   const perm = { kind: "permission" as const, id: "x", at: null, what: "", detail: "" };
   assert.equal(dialogOnScreen(perm, [" Bash command", " Do you want to proceed?", " ❯ 1. Yes", "   4. No"]), true);
   assert.equal(dialogOnScreen(perm, screen), false);
+  const bash = [" Bash command", " Do you want to proceed?", " ❯ 1. Yes", "   2. Yes, and don't ask again", "   4. No", " Esc to cancel"];
+  assert.deepEqual(dialogKeys(perm, bash, 1), ["1"]);
+  assert.deepEqual(dialogKeys(perm, bash, 0), ["\x1b"]);
+  const mcp = [
+    " Tool use",
+    " Claude Artifacts — Delete this artifact Tool: (MCP)",
+    " Do you want to proceed?",
+    " ❯ No",
+    "   Yes",
+    " Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel",
+  ];
+  assert.deepEqual(dialogKeys(perm, mcp, 1), ["\x1b[B", "\r"], "No first: one arrow down, then Enter");
+  assert.deepEqual(dialogKeys(perm, mcp, 0), ["\x1b"]);
 });
 
 test("transcript: found by session id or by the launch prompt", () => {

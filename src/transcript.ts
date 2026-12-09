@@ -173,8 +173,10 @@ export function toolPhrase({ name, input }: ToolCall): string {
     case "ListAgents":
       return "Regarde quelles sessions tournent";
     default: {
-      const mcp = /^mcp__(.+?)__/.exec(name);
-      return mcp ? `Utilise ${mcp[1].replace(/^claude_ai_/, "").replace(/[_-]/g, " ")}` : `Utilise ${name}`;
+      const mcp = /^mcp__(.+?)__(.*)$/.exec(name);
+      if (!mcp) return `Utilise ${name}`;
+      const words = (t: string) => t.replace(/^claude_ai_/, "").replace(/[_-]/g, " ");
+      return mcp[2] ? `Utilise ${words(mcp[1])} : ${words(mcp[2])}` : `Utilise ${words(mcp[1])}`;
     }
   }
 }
@@ -264,7 +266,10 @@ const callDetail = ({ input }: ToolCall) =>
     str(input.notebook_path) ||
     str(input.url) ||
     str(input.pattern) ||
-    str(input.query)
+    str(input.query) ||
+    str(input.artifact_title) ||
+    str(input.title) ||
+    str(input.slug)
   ).slice(0, 600);
 
 /**
