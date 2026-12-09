@@ -169,7 +169,26 @@ function checkedState(state: string, transcript: string | undefined): string {
 }
 
 // Built in this process: the slow readings (top, Orca) come from facts.ts, the rest takes ~20 ms.
-async function snapshot(): Promise<HubSnapshot> {
+// The phone, the widgets and the event stream ask for it at once, and each build reads every
+// orchestrator's transcript: one build serves the callers of the next 1.5 s, and an action starts a new one.
+const SNAPSHOT_REUSE_MS = 1500;
+let lastBuild: { at: number; snap: Promise<HubSnapshot> } | undefined;
+
+function snapshot(): Promise<HubSnapshot> {
+  if (lastBuild && Date.now() - lastBuild.at < SNAPSHOT_REUSE_MS) return lastBuild.snap;
+  const snap = buildSnapshot();
+  lastBuild = { at: Date.now(), snap };
+  snap.catch(() => {
+    if (lastBuild?.snap === snap) lastBuild = undefined;
+  });
+  return snap;
+}
+
+const changed = () => {
+  lastBuild = undefined;
+};
+
+async function buildSnapshot(): Promise<HubSnapshot> {
   const s = await currentSnapshot();
   const sessions = new Map(readSessions().map((x) => [x.id, x]));
   return {
@@ -287,6 +306,7 @@ function answer(id: string, text: string): string {
   } catch (e) {
     throw new HubError(409, (e as Error).message); // answered in the meantime, or invalid text
   }
+  changed();
   if (!a.terminal) return `réponse enregistrée ; ${a.project} la lira avec acr approvals`;
   typeBehind(a.terminal, answerText(a), `answer ${id}`);
   return `réponse transmise à ${a.project}`;
@@ -315,6 +335,7 @@ function mission(target: string, text: string): string {
   if (!known) throw new HubError(404, `orchestrateur ${target} inconnu`);
   const live = knownTerminals();
   if (!terminal || (live?.length && !live.includes(terminal))) throw new HubError(409, `${target} n'est pas lancé : mission non transmise`);
+  changed();
   typeBehind(terminal, missionText(text), `mission ${target}`);
   return `mission transmise à ${target}`;
 }
@@ -332,6 +353,7 @@ function choose(id: string, pending: Pending, choice: number): string {
   const screen = safe(() => (orca(["terminal", "read", "--terminal", h, "--screen"])?.terminal?.tail ?? []) as string[], []);
   if (!dialogOnScreen(pending, screen)) throw new HubError(409, "la demande n'est plus affichée dans le terminal : relis la conversation");
   orca(["terminal", "send", "--terminal", h, "--text", choice === 0 ? "\x1b" : String(choice)]);
+  changed();
   if (pending.kind === "permission") return choice === 1 ? `autorisé : ${pending.what}` : `refusé : ${pending.what}`;
   return choice === 0 ? "question fermée" : `répondu : ${pending.options[choice - 1].label}`;
 }
