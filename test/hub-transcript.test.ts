@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { apnsJwt, lineToPem, pemToLine } from "../src/apns.ts";
-import { activityLine, findByPrompt, findBySessionId, lastMessages } from "../src/transcript.ts";
+import { activityLine, findByPrompt, findBySessionId, lastMessages, turnEnd } from "../src/transcript.ts";
 
 const line = (o: unknown) => `${JSON.stringify(o)}\n`;
 const user = (content: unknown, ts = "2026-12-08T10:00:00.000Z", extra = {}) => ({
@@ -85,4 +85,20 @@ test("apns: ES256 provider token verifies with the key", () => {
   const ok = verify("sha256", Buffer.from(`${h}.${c}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(s, "base64url"));
   assert.equal(ok, true);
   assert.throws(() => pemToLine("not a key"));
+});
+
+test("turnEnd: a closed turn is done, an API error is blocked, a running turn is unknown", () => {
+  const { file } = transcript();
+  assert.equal(turnEnd(file), null); // last entry is a tool call: the turn is running
+  writeFileSync(file, line({ type: "system", subtype: "turn_duration" }) + line({ type: "cost-state" }), { flag: "a" });
+  assert.equal(turnEnd(file), "done");
+  writeFileSync(file, line(user("Nouvelle mission")), { flag: "a" });
+  assert.equal(turnEnd(file), null);
+  writeFileSync(
+    file,
+    line({ ...asst([{ type: "text", text: "You've hit your 5-hour limit" }]), isApiErrorMessage: true, error: "rate_limit" }) +
+      line({ type: "api-request-route" }),
+    { flag: "a" },
+  );
+  assert.equal(turnEnd(file), "blocked");
 });

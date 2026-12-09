@@ -49,7 +49,7 @@ import { isIdle, liveTerminals, orca } from "./launch.ts";
 import { loadOrchestrators, saveOrchestrators } from "./orchestrator.ts";
 import { currentSnapshot } from "./snapshot.ts";
 import { DATA, ensureData, HOME, loadConfig, readSessions, writeAtomic } from "./store.ts";
-import { activityLine, findByPrompt, findBySessionId, lastMessages } from "./transcript.ts";
+import { activityLine, findByPrompt, findBySessionId, lastMessages, turnEnd } from "./transcript.ts";
 
 const run = promisify(execFile);
 const HUB_FILE = join(DATA, "hub.json");
@@ -160,21 +160,26 @@ const safe = <T>(fn: () => T, fallback: T): T => {
 
 const LIVE_STATES = ["working", "waiting", "blocked", "done", "running"];
 
+/** Orca's "working" is not trusted alone: the transcript says when the turn ended or hit an API error. */
+function checkedState(state: string, transcript: string | undefined): string {
+  if (state !== "working" || !transcript) return state;
+  return safe(() => turnEnd(transcript), null) ?? state;
+}
+
 // Built in this process: the slow readings (top, Orca) come from facts.ts, the rest takes ~20 ms.
 async function snapshot(): Promise<HubSnapshot> {
   const s = await currentSnapshot();
   const sessions = new Map(readSessions().map((x) => [x.id, x]));
   return {
     ...s,
-    orchestrators: s.orchestrators.map((o) => ({
-      ...o,
-      id: `orch:${o.project}`,
-      activity: o.running ? safe(() => ((f) => (f ? activityLine(f) : null))(orchTranscript(o.project)), null) : null,
-    })),
+    orchestrators: s.orchestrators.map((o) => {
+      const f = o.running ? safe(() => orchTranscript(o.project), undefined) : undefined;
+      return { ...o, id: `orch:${o.project}`, state: checkedState(o.state, f), activity: f ? safe(() => activityLine(f), null) : null };
+    }),
     agents: s.agents.map((a) => {
       const sess = sessions.get(a.id);
       const f = sess && LIVE_STATES.includes(a.state) ? safe(() => agentTranscript(sess), undefined) : undefined;
-      return { ...a, activity: f ? safe(() => activityLine(f), null) : null };
+      return { ...a, state: checkedState(a.state, f), activity: f ? safe(() => activityLine(f), null) : null };
     }),
   };
 }

@@ -112,6 +112,23 @@ function firstLine(s: string): string {
   return line.length > 160 ? `${line.slice(0, 159)}…` : line;
 }
 
+/**
+ * How the last turn ended, read from the transcript: "done" when Claude Code closed the turn,
+ * "blocked" when it stopped on an API error (usage limit, overload…), null while a turn is running
+ * or when the end is unclear. Orca's status can stay at "working" in both cases.
+ */
+export function turnEnd(file: string): "done" | "blocked" | null {
+  const entries = tailLines(file, 256 * 1024);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.isSidechain) continue;
+    if (e.type === "system" && (e.subtype === "turn_duration" || e.subtype === "stop_hook_summary")) return "done";
+    if (e.type === "assistant") return e.isApiErrorMessage === true ? "blocked" : null;
+    if (e.type === "user") return null;
+  }
+  return null;
+}
+
 /** First user text of a transcript (to match it with the prompt acr launched it with). */
 export function firstUserText(file: string): string | undefined {
   const lines = readRange(file, 0, HEAD_BYTES).split("\n");
