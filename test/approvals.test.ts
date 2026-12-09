@@ -61,6 +61,15 @@ test("Jarvis never answers a critical question", () => {
   assert.equal(answerApproval(list, list[0].id, "non", "badis", 2).by, "badis");
 });
 
+test("a question asked to Badis skips Jarvis and only Badis answers it", () => {
+  const a = newApproval({ question: "Je continue ?", forBadis: true, project: "jarvis", terminal: "term_j" }, [], 1);
+  assert.equal(a.forBadis, true);
+  assert.equal(a.delivered, true, "nothing to deliver to Jarvis or Friday");
+  const list = [a];
+  assert.throws(() => answerApproval(list, a.id, "oui", "jarvis", 2), /only he/);
+  assert.equal(answerApproval(list, a.id, "oui", "badis", 2).answer, "oui");
+});
+
 test("project name from the asker's folder", () => {
   const orch = [{ project: "/h/Projects/ryze", name: "ryze" }];
   assert.equal(projectOf("/h/Projects/ryze/ios", orch, "/h"), "ryze");

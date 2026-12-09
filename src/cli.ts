@@ -20,6 +20,7 @@
 //   acr publish [--force]             push the snapshot to the phone dashboard artifact if it changed
 //   acr publish --slug <artifact>     set the dashboard artifact (once)
 //   acr ask "<question>" [--options "a|b|c"] [--critical] [--terminal ID]   queue a question, print its id
+//   acr ask --badis "<question>"     ask Badis himself: shown in Le Hub's « À toi », his answer is typed back here
 //   acr answer <id> "<answer>" [--by jarvis|badis]                           answer it (typed into the asker)
 //   acr approvals [--pending] [--json]
 //   acr roles [set jarvis|friday [terminal]]   where questions go (default: this terminal)
@@ -126,6 +127,7 @@ const { positionals, values: v } = parseArgs({
     json: { type: "boolean", default: false },
     options: { type: "string" },
     critical: { type: "boolean", default: false },
+    badis: { type: "boolean", default: false },
     by: { type: "string" },
     pending: { type: "boolean", default: false },
     "extra-args": { type: "string" },
@@ -618,6 +620,7 @@ function cmdAsk(): void {
         question,
         options: parseOptions(v.options),
         critical: v.critical as boolean,
+        forBadis: v.badis as boolean,
         project: projectOf(cwd, loadOrchestrators()),
         terminal,
       },
@@ -627,6 +630,12 @@ function cmdAsk(): void {
     list.push(x);
     return x;
   });
+  if (a.forBadis) {
+    if (!terminal) console.error("acr: no ORCA_TERMINAL_HANDLE: Badis's answer can only be read with acr approvals");
+    publishSoon();
+    console.log(a.id);
+    return;
+  }
   const role = roleFor(a);
   if (!terminal) console.error("acr: no ORCA_TERMINAL_HANDLE: the answer can only be read with acr approvals");
   if (!deliver(a)) {

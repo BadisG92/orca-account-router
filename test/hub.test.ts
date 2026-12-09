@@ -175,12 +175,17 @@ test("push payload: APPROVAL with a clear yes/no, else QUESTION", () => {
 });
 
 test("push: once per new pending critical approval; unregistered tokens dropped", () => {
-  const list = [approval(), approval({ id: "q-111111", critical: false }), approval({ id: "q-222222", status: "answered" })];
+  const list = [
+    approval(),
+    approval({ id: "q-111111", critical: false }),
+    approval({ id: "q-222222", status: "answered" }),
+    approval({ id: "q-333333", critical: false, forBadis: true }),
+  ];
   assert.deepEqual(
     toPush(list, []).map((a) => a.id),
-    ["q-abc123"],
+    ["q-abc123", "q-333333"],
   );
-  assert.deepEqual(toPush(list, ["q-abc123"]), []);
+  assert.deepEqual(toPush(list, ["q-abc123", "q-333333"]), []);
   assert.equal(apnsDisposition(200, undefined), "ok");
   assert.equal(apnsDisposition(410, "Unregistered"), "drop");
   assert.equal(apnsDisposition(400, "BadDeviceToken"), "drop");

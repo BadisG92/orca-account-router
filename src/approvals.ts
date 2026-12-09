@@ -30,6 +30,7 @@ export interface Approval {
   question: string;
   options: string[];
   critical: boolean;
+  forBadis?: boolean; // asked straight to Badis (on the phone), not delivered to Jarvis or Friday
   status: "pending" | "answered";
   answer?: string;
   by?: Answerer;
@@ -69,7 +70,7 @@ export function projectOf(cwd: string, orchestrators: { project: string; name: s
 }
 
 export function newApproval(
-  input: { question: string; options?: string[]; critical?: boolean; project: string; terminal: string },
+  input: { question: string; options?: string[]; critical?: boolean; forBadis?: boolean; project: string; terminal: string },
   existing: Approval[],
   now: number,
 ): Approval {
@@ -89,8 +90,9 @@ export function newApproval(
     question,
     options,
     critical: !!input.critical,
+    ...(input.forBadis ? { forBadis: true } : {}),
     status: "pending",
-    delivered: false,
+    delivered: !!input.forBadis,
   };
 }
 
@@ -101,6 +103,7 @@ export function answerApproval(list: Approval[], id: string, answer: string, by:
   if (a.status === "answered") throw new Error(`${id} was already answered by ${a.by}: ${a.answer}`);
   if (by !== "jarvis" && by !== "badis") throw new Error('--by must be "jarvis" or "badis"');
   if (a.critical && by !== "badis") throw new Error(`${id} is critical: only Badis may answer it (--by badis)`);
+  if (a.forBadis && by !== "badis") throw new Error(`${id} was asked to Badis: only he may answer it (--by badis)`);
   const text = oneLine(answer);
   if (!text) throw new Error("the answer is empty");
   if (text.length > MAX_TEXT) throw new Error(`the answer is longer than ${MAX_TEXT} characters`);

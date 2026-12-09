@@ -267,9 +267,9 @@ export function pushPayload(a: Pick<Approval, "id" | "project" | "question" | "o
   return payload;
 }
 
-/** Pending critical approvals not pushed yet. */
+/** Pending approvals for Badis (critical ones, questions asked to him) not pushed yet. */
 export function toPush(pending: Approval[], pushed: string[]): Approval[] {
-  return pending.filter((a) => a.status === "pending" && a.critical && !pushed.includes(a.id));
+  return pending.filter((a) => a.status === "pending" && (a.critical || a.forBadis) && !pushed.includes(a.id));
 }
 
 /** What to do with a device after APNs answered: keep it, or drop a token APNs no longer knows. */
