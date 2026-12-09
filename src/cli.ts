@@ -93,6 +93,7 @@ import {
 import { launchAllowed } from "./roles.ts";
 import { buildSnapshot, currentSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
+import { findByPrompt, findBySessionId, turnEnd } from "./transcript.ts";
 import type { Effort, PickRequest, Session, Size } from "./types.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
@@ -417,25 +418,77 @@ function logNotify(entry: Record<string, unknown>): void {
 }
 
 function cmdNotify(): void {
+  const outcome = notifyAgentParent();
+  if (outcome) logNotify({ state: v.state, pane: v.pane, terminal: v.terminal, claudeSession: v.session, ...outcome });
+}
+
+/** The notify work itself; returns what to log about this event. */
+function notifyAgentParent(): Record<string, unknown> {
   const state = v.state as string;
   const session = readSessions()
     .reverse()
     .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
-  logNotify({ state, pane: v.pane, terminal: v.terminal, claudeSession: v.session, matched: session?.id });
+  const event = { matched: session?.id };
   if (session)
     writeAgentState(session.id, state, now()); // shown on the phone dashboard
   else recordOrchestratorState(state);
-  if (state !== "done" && state !== "waiting" && state !== "blocked") return;
-  if (!session?.parent || !session.terminal) return;
-  if (!liveTerminals().has(session.parent)) return;
-  // One message per agent and state change: Orca can repeat a status.
+  if (state !== "done" && state !== "waiting" && state !== "blocked") return event;
+  if (!session?.parent || !session.terminal) return event;
+  // Orca reports "done" for a new agent as soon as Claude Code starts, before its first turn,
+  // and can report it while a turn is still running: only a turn the transcript shows as closed
+  // is reported as done (an API error such as a usage limit is reported as blocked).
+  let told = state;
+  if (state === "done") {
+    const end = confirmedTurnEnd(session, v.session as string | undefined);
+    if (!end) return { ...event, outcome: "skipped: turn not closed in the transcript" };
+    told = end;
+  }
+  if (!liveTerminals().has(session.parent)) return { ...event, outcome: "skipped: parent gone" };
+  // One message per agent and state change: Orca can repeat a status. Under a lock: concurrent
+  // acr notify would each read, change and write the marks, and lose one another's.
   const file = join(DATA, "notified.json");
-  const seen: Record<string, string> = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-  const key = state === "done" ? "done" : "waiting";
-  if (seen[session.id] === key) return;
-  seen[session.id] = key;
-  writeAtomic(file, JSON.stringify(seen));
-  orca(["terminal", "send", "--terminal", session.parent, "--text", notificationText(session, state), "--enter"]);
+  const key = told === "done" ? "done" : "waiting";
+  const fresh = withLock(file, () => {
+    const seen = readNotified(file);
+    if (seen[session.id] === key) return false;
+    seen[session.id] = key;
+    writeAtomic(file, JSON.stringify(seen));
+    return true;
+  });
+  if (!fresh) return { ...event, outcome: "skipped: already told" };
+  orca(["terminal", "send", "--terminal", session.parent, "--text", notificationText(session, told), "--enter"]);
+  return { ...event, outcome: `told ${told}` };
+}
+
+function readNotified(file: string): Record<string, string> {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return {}; // missing or unreadable: at worst one message is repeated
+  }
+}
+
+/**
+ * How the agent's last turn ended according to its transcript ("done" or "blocked"), or undefined
+ * while no turn has closed. Claude Code may write the end of the turn just after Orca's event:
+ * waits up to ~3 s for it. Without a transcript (not found), falls back to the terminal being idle
+ * once the agent is over a minute old.
+ */
+function confirmedTurnEnd(s: Session, claudeSession: string | undefined): "done" | "blocked" | undefined {
+  const projects = join(loadConfig().accounts[0]?.configDir ?? join(HOME, ".claude"), "projects");
+  const promptFile = join(DATA, "prompts", `${s.id}.md`);
+  const find = () =>
+    (claudeSession && findBySessionId(projects, claudeSession)) ||
+    (existsSync(promptFile) ? findByPrompt(projects, s.ts, readFileSync(promptFile, "utf8")) : undefined);
+  for (let i = 0; i < 7; i++) {
+    const f = find();
+    if (!f) break;
+    const end = turnEnd(f);
+    if (end) return end;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  }
+  if (find()) return undefined;
+  return now() - s.ts > 60 && s.terminal && isIdle(s.terminal) ? "done" : undefined;
 }
 
 /** Status of an orchestrator's own terminal (not a delegated agent), for the phone dashboard. */
@@ -461,11 +514,13 @@ function cmdNotifyWorking(): void {
     .reverse()
     .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
   if (!session) return;
-  const seen: Record<string, string> = JSON.parse(readFileSync(file, "utf8"));
-  if (seen[session.id]) {
-    delete seen[session.id];
-    writeAtomic(file, JSON.stringify(seen));
-  }
+  withLock(file, () => {
+    const seen = readNotified(file);
+    if (seen[session.id]) {
+      delete seen[session.id];
+      writeAtomic(file, JSON.stringify(seen));
+    }
+  });
 }
 
 /** Push the snapshot to the phone dashboard when it changed (see publish.ts), then apply the HUD inbox. */
