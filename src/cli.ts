@@ -1,40 +1,7 @@
-// acr — orca-account-router command line.
-//   acr init                          discover Orca's managed Claude accounts into ~/.acr/accounts.json
-//   acr status [--json]               accounts, usage, running agents
-//   acr pick   --project P [--model M] [--effort E] [--size s|m|l] [--account A] [--json]
-//   acr launch --project P --task T (--prompt X | --prompt-file F) [--model M] [--effort E] [--size s|m|l] [--account A] [--worktree SEL] [--json]
-//   acr run    --project P --task T (--prompt X | --prompt-file F) [--model M] [--effort E] [--size s|m|l] [--account A] [--budget USD]
-//                                     --effort low|medium|high|xhigh|max is passed to claude; omitted = Claude
-//                                     Code's default (pick only checks and echoes it: it starts nothing)
-//   acr route  --project P [--model M]    (used by the Orca plugin) pick, record, print {configDir} as JSON
-//                                     (no --effort: Orca builds that command line, acr only picks the account)
-//   acr dashboard                     rewrite ~/.acr/DASHBOARD.md and dashboard.json
-//   acr orchestrator start|stop <project> [--model M] [--effort E] [--extra-args "..."] [--env NAME=VALUE]...
-//                                     long-lived project orchestrator (Remote Control); effort, extra Claude
-//                                     CLI args and env (VALUE "keychain:<service>" = read from the keychain
-//                                     at each start) are kept for restarts; start again with a new --effort
-//                                     to change it (--effort "" = back to Claude Code's default)
-//   acr orchestrator list
-//   acr notify --terminal ID --pane KEY --state S       (Orca plugin) tell an agent's orchestrator
-//   acr snapshot                      JSON of what the phone dashboard shows
-//   acr publish [--force]             push the snapshot to the phone dashboard artifact if it changed
-//   acr publish --slug <artifact>     set the dashboard artifact (once)
-//   acr ask "<question>" [--options "a|b|c"] [--critical] [--terminal ID]   queue a question, print its id
-//   acr ask --badis "<question>"     ask Badis himself: shown in Le Hub's « À toi », his answer is typed back here
-//   acr answer <id> "<answer>" [--by jarvis|badis]                           answer it (typed into the asker)
-//   acr approvals [--pending] [--json]
-//   acr roles [set jarvis|friday [terminal]]   where questions go (default: this terminal)
-//   acr apply-inbox [file...]         apply what the phone HUD sent (default: ~/.acr/hud-inbox/*.json)
-//   acr hub serve|pair|status|install|uninstall|push-test   Le Hub iPhone server (see src/hub-cli.ts)
-//   acr hub apns install <file.p8> --key-id X --team T
-//   acr tick                          (launchd, every 5 min) restart orchestrators, refresh dashboard,
-//                                     deliver questions, apply the HUD inbox, push the snapshot
-
-import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { applyAnswer, sendMission, typeInto } from "./actions.ts";
+import { applyAnswer, typeInto } from "./actions.ts";
 import {
   type Answerer,
   type Approval,
@@ -53,7 +20,6 @@ import {
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
 import { hubCommand } from "./hub-cli.ts";
-import { applyItems, INBOX_DIR, logHud, parseInbox, readHudLog } from "./hud.ts";
 import {
   answerStartupScreens,
   discoverAccounts,
@@ -80,19 +46,8 @@ import {
   startTerminal,
 } from "./orchestrator.ts";
 import { effectivePct, pick } from "./pick.ts";
-import {
-  hookAnswer,
-  loadPublisher,
-  PUBLISHER_VERSION,
-  publisherDecision,
-  savePublisher,
-  sendPush,
-  shouldPush,
-  significantHash,
-  startPublisher,
-} from "./publish.ts";
 import { launchAllowed } from "./roles.ts";
-import { buildSnapshot, currentSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
+import { currentSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import { findByPrompt, findBySessionId, turnEnd } from "./transcript.ts";
 import type { Effort, PickRequest, Session, Size } from "./types.ts";
@@ -525,68 +480,6 @@ function cmdNotifyWorking(): void {
   });
 }
 
-/** Push the snapshot to the phone dashboard when it changed (see publish.ts), then apply the HUD inbox. */
-function cmdPublish(): void {
-  const st = loadPublisher() ?? (v.slug ? { slug: v.slug as string } : undefined);
-  if (!st) fail("no dashboard artifact yet: acr publish --slug <artifact slug>");
-  if (!st) return;
-  // One publish at a time (tick, a question just asked, a manual run): skip if one is running.
-  const ran = withLock(
-    join(DATA, "publisher.json"),
-    () => {
-      publishOnce(st);
-      return true;
-    },
-    { wait: false },
-  );
-  if (ran === undefined) console.error("acr: a publish is already running");
-}
-
-function publishOnce(st: NonNullable<ReturnType<typeof loadPublisher>>): void {
-  if (v.slug) st.slug = v.slug as string;
-  const cfg = loadConfig();
-  const sessions = readSessions();
-  const live = liveTerminals();
-  if (!live.size) return; // Orca not reachable
-  const t = now();
-  const snap = buildSnapshot(accountStates(cfg, sessions), sessions, loadOrchestrators(), live, t);
-  const hash = significantHash(snap);
-  if (!shouldPush(hash, st, t, (v.force as boolean) || !!st.followUp, snap.approvals.length)) return;
-  // A publisher started by an older acr, or from another checkout, has other permissions or a
-  // hook path that may vanish: replace it once it is idle.
-  const acrBin = join(realpathSync(join(import.meta.dirname, "..")), "bin", "acr");
-  const stale = st.version !== PUBLISHER_VERSION || st.cli !== acrBin;
-  if (st.terminal && live.has(st.terminal) && stale && isIdle(st.terminal)) {
-    orca(["terminal", "close", "--terminal", st.terminal]);
-    live.delete(st.terminal);
-  }
-  if (!st.terminal || !live.has(st.terminal)) {
-    st.terminal = startPublisher(orchestratorAccount(cfg), join(HOME, "Projects/orca-account-router"), acrBin);
-    st.version = PUBLISHER_VERSION;
-    st.cli = acrBin;
-    savePublisher(st);
-    if (st.terminal) answerStartupScreens(st.terminal, true);
-  }
-  const drop = join(INBOX_DIR, `${t}.json`);
-  if (st.terminal && sendPush(st.terminal, st.slug, snap, drop)) {
-    st.lastHash = hash;
-    st.lastPush = t;
-    st.followUp = false;
-    savePublisher(st);
-    // The publisher writes the inbox file as its 4th step (~30 s): wait for it, then apply.
-    const deadline = Date.now() + 150_000;
-    while (!existsSync(drop) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
-    if (existsSync(drop)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); // let the write finish
-    // The page shows the results (and answered questions leave the list) only after a push.
-    if (applyInbox() > 0) {
-      st.followUp = true;
-      savePublisher(st);
-    }
-    return;
-  }
-  savePublisher(st);
-}
-
 // --- approvals ---------------------------------------------------------------------------
 
 /** Deliver a question to Jarvis (or Friday when critical). Returns false if that terminal is not up. */
@@ -598,16 +491,6 @@ function deliver(a: Approval, live = liveTerminals()): boolean {
     if (x) x.delivered = true;
   });
   return true;
-}
-
-/** Start a publish in the background (it may wait for the publisher), so the caller is not held. */
-function publishSoon(): void {
-  if (!loadPublisher()) return;
-  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", process.argv[1], "publish"], {
-    detached: true,
-    stdio: "ignore",
-  });
-  child.unref();
 }
 
 function cmdAsk(): void {
@@ -634,7 +517,6 @@ function cmdAsk(): void {
   });
   if (a.forBadis) {
     if (!terminal) console.error("acr: no ORCA_TERMINAL_HANDLE: Badis's answer can only be read with acr approvals");
-    publishSoon();
     console.log(a.id);
     return;
   }
@@ -647,7 +529,6 @@ function cmdAsk(): void {
         (a.critical ? "; it also shows on the phone HUD" : ""),
     );
   }
-  publishSoon();
   console.log(a.id);
 }
 
@@ -696,60 +577,11 @@ function redeliver(): void {
   for (const a of pendingApprovals(loadApprovals())) if (!a.delivered) deliver(a, live);
 }
 
-/** Apply the HUD inbox files the publisher wrote (see hud.ts), or the given files. Returns how many items were handled. */
-function applyInbox(files?: string[]): number {
-  const list = files?.length
-    ? files
-    : existsSync(INBOX_DIR)
-      ? readdirSync(INBOX_DIR)
-          .filter((f) => f.endsWith(".json"))
-          .sort()
-          .map((f) => join(INBOX_DIR, f))
-      : [];
-  if (!list.length) return 0;
-  let handled = 0;
-  const seen = new Set(readHudLog().map((r) => r.id));
-  const live = liveTerminals();
-  const effects = {
-    answer: (id: string, text: string) => applyAnswer(id, text, "badis"),
-    mission: (target: string, text: string) => sendMission(target, text, live),
-  };
-  for (const file of list) {
-    const { items, rejected } = parseInbox(readFileSync(file, "utf8"));
-    const t = now();
-    for (const r of applyItems(items, seen, effects, t)) {
-      handled++;
-      logHud(r);
-      console.log(`${r.ok ? "applied" : "refused"} ${r.kind} ${r.id} -> ${r.target}: ${r.note}`);
-    }
-    for (const r of rejected) {
-      if (seen.has(r.id)) continue;
-      logHud({ id: r.id, at: t, kind: "?", target: "", ok: false, note: r.why });
-      console.log(`rejected ${r.id}: ${r.why}`);
-    }
-    // A transfer file of the publisher's: its content is now in hud-log.jsonl.
-    if (!files?.length) unlinkSync(file);
-  }
-  return handled;
-}
-
 const commands: Record<string, () => void> = {
-  publish: cmdPublish,
   ask: cmdAsk,
   answer: cmdAnswer,
   approvals: cmdApprovals,
   roles: cmdRoles,
-  "apply-inbox": () => void applyInbox(positionals.slice(1)),
-  // PermissionRequest hook of the publisher session: reads Claude Code's request on stdin.
-  "publisher-permission": () => {
-    let req: { tool_name?: string; tool_input?: Record<string, unknown> } = {};
-    try {
-      req = JSON.parse(readFileSync(0, "utf8"));
-    } catch {
-      // unreadable request: refused below
-    }
-    console.log(hookAnswer(publisherDecision(req.tool_name ?? "?", req.tool_input ?? {})));
-  },
   orchestrator: cmdOrchestrator,
   hub: () =>
     void hubCommand(positionals.slice(1), { host: v.host, port: v.port, keyId: v["key-id"], team: v.team }).catch((e) =>
@@ -774,12 +606,6 @@ const commands: Record<string, () => void> = {
       const steps = [
         () => recordSample(accountStates(loadConfig()), now()),
         redeliver, // questions Jarvis or Friday could not receive yet
-        () => {
-          // left over from a push whose file came late
-          const st = loadPublisher();
-          if (applyInbox() > 0 && st) savePublisher({ ...st, followUp: true });
-        },
-        () => loadPublisher() && cmdPublish(),
       ];
       for (const step of steps) {
         try {
