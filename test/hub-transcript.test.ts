@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { apnsJwt, lineToPem, pemToLine } from "../src/apns.ts";
-import { activityLine, findByPrompt, findBySessionId, lastMessages, turnEnd } from "../src/transcript.ts";
+import { activityLine, findByPrompt, findBySessionId, lastMessages, toolPhrase, turnEnd } from "../src/transcript.ts";
 
 const line = (o: unknown) => `${JSON.stringify(o)}\n`;
 const user = (content: unknown, ts = "2026-12-08T10:00:00.000Z", extra = {}) => ({
@@ -41,7 +41,7 @@ function transcript(): { dir: string; file: string } {
           { type: "tool_use", name: "Read", input: { file_path: "/etc/x" } },
         ]),
       ),
-      line(asst([{ type: "tool_use", name: "Edit", input: {} }])),
+      line(asst([{ type: "tool_use", name: "Edit", input: { file_path: "/Users/x/proj/src/hub.ts" } }])),
     ].join(""),
   );
   return { dir, file };
@@ -56,10 +56,20 @@ test("transcript: text messages only, no tool payloads", () => {
   ]);
   const all = JSON.stringify(msgs);
   for (const leak of ["API_KEY", ".env", "/etc/x", "secret thoughts", "noise"]) assert.equal(all.includes(leak), false, leak);
-  assert.equal(activityLine(file), "Outil : Edit");
+  assert.equal(activityLine(file), "Modifie hub.ts");
   writeFileSync(file, line(asst([{ type: "text", text: `  \n${"a".repeat(300)}\nsuite` }])), { flag: "a" });
   assert.equal(activityLine(file)?.length, 160);
   assert.equal(lastMessages(file, 1).length, 1);
+});
+
+test("transcript: tool calls said in words, never the command", () => {
+  assert.equal(toolPhrase({ name: "Bash", input: { command: "cat ~/.env", description: "Run the tests" } }), "Commande : Run the tests");
+  assert.equal(toolPhrase({ name: "Bash", input: { command: "cat ~/.env" } }), "Lance une commande");
+  assert.equal(toolPhrase({ name: "Read", input: { file_path: "/etc/x" } }), "Lit x");
+  assert.equal(toolPhrase({ name: "Agent", input: { description: "Review the diff" } }), "Confie à un sous-agent : Review the diff");
+  assert.equal(toolPhrase({ name: "WebSearch", input: { query: "swiftui sheet" } }), "Cherche sur le web : swiftui sheet");
+  assert.equal(toolPhrase({ name: "mcp__claude_ai_Google_Drive__search_files", input: {} }), "Utilise Google Drive");
+  assert.equal(toolPhrase({ name: "Frobnicate", input: {} }), "Utilise Frobnicate");
 });
 
 test("transcript: found by session id or by the launch prompt", () => {

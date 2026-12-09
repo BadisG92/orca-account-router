@@ -23,7 +23,11 @@ function sentImages(e: Record<string, unknown>): { paths: string[]; caption: str
   const cwd = typeof e.cwd === "string" ? e.cwd : undefined;
   const paths: string[] = [];
   let caption = "";
-  for (const p of content as { type?: string; name?: unknown; input?: { files?: unknown; caption?: unknown } }[]) {
+  for (const p of content as {
+    type?: string;
+    name?: unknown;
+    input?: { files?: unknown; caption?: unknown };
+  }[]) {
     if (p?.type !== "tool_use" || p.name !== "SendUserFile" || !Array.isArray(p.input?.files)) continue;
     for (const f of p.input.files) {
       if (typeof f !== "string" || !IMAGE_FILE.test(f)) continue;
@@ -76,17 +80,36 @@ function parseLines(lines: string[]): Record<string, unknown>[] {
 const isNoise = (t: string) => t.startsWith("<") || t.startsWith("Caveat:") || t === "[Request interrupted by user]";
 
 /** The text of one transcript entry, or undefined when it holds none (tool call, tool result, meta). */
-export function entryText(e: Record<string, unknown>): { role: "user" | "assistant"; text: string; tools: string[] } | undefined {
+export function entryText(e: Record<string, unknown>):
+  | {
+      role: "user" | "assistant";
+      text: string;
+      tools: string[];
+      calls: ToolCall[];
+    }
+  | undefined {
   if ((e.type !== "user" && e.type !== "assistant") || e.isMeta || e.isSidechain) return undefined;
   const msg = e.message as { content?: unknown } | undefined;
   const content = msg?.content;
   const texts: string[] = [];
   const tools: string[] = [];
+  const calls: ToolCall[] = [];
   if (typeof content === "string") texts.push(content);
   else if (Array.isArray(content)) {
-    for (const p of content as { type?: string; text?: unknown; name?: unknown }[]) {
+    for (const p of content as {
+      type?: string;
+      text?: unknown;
+      name?: unknown;
+      input?: unknown;
+    }[]) {
       if (p?.type === "text" && typeof p.text === "string") texts.push(p.text);
-      if (p?.type === "tool_use" && typeof p.name === "string") tools.push(p.name);
+      if (p?.type === "tool_use" && typeof p.name === "string") {
+        tools.push(p.name);
+        calls.push({
+          name: p.name,
+          input: (p.input && typeof p.input === "object" ? p.input : {}) as Record<string, unknown>,
+        });
+      }
     }
   }
   const text = texts
@@ -94,7 +117,59 @@ export function entryText(e: Record<string, unknown>): { role: "user" | "assista
     .filter((t) => t && !isNoise(t))
     .join("\n\n");
   if (!text && !tools.length) return undefined;
-  return { role: e.type as "user" | "assistant", text, tools };
+  return { role: e.type as "user" | "assistant", text, tools, calls };
+}
+
+export type ToolCall = { name: string; input: Record<string, unknown> };
+
+const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+const base = (v: unknown) => str(v).split("/").filter(Boolean).pop() ?? "";
+
+/**
+ * What a tool call does, in words Badis reads on his phone. Never the command or the file contents:
+ * only the description the agent wrote, a file name, a search query.
+ */
+export function toolPhrase({ name, input }: ToolCall): string {
+  const file = base(input.file_path ?? input.notebook_path);
+  const desc = str(input.description);
+  switch (name) {
+    case "Bash":
+      return desc ? `Commande : ${desc}` : "Lance une commande";
+    case "Read":
+      return file ? `Lit ${file}` : "Lit un fichier";
+    case "Edit":
+    case "MultiEdit":
+    case "NotebookEdit":
+      return file ? `Modifie ${file}` : "Modifie un fichier";
+    case "Write":
+      return file ? `Écrit ${file}` : "Écrit un fichier";
+    case "Grep":
+    case "Glob":
+      return "Cherche dans le code";
+    case "WebSearch":
+      return str(input.query) ? `Cherche sur le web : ${str(input.query)}` : "Cherche sur le web";
+    case "WebFetch":
+      return "Lit une page web";
+    case "Agent":
+    case "Task":
+      return desc ? `Confie à un sous-agent : ${desc}` : "Confie une tâche à un sous-agent";
+    case "TodoWrite":
+    case "TaskCreate":
+    case "TaskUpdate":
+      return "Met à jour sa liste de tâches";
+    case "SendUserFile":
+      return "T'envoie un fichier";
+    case "AskUserQuestion":
+      return "Te pose une question";
+    case "Skill":
+      return str(input.skill) ? `Suit la méthode ${str(input.skill)}` : "Suit une méthode";
+    case "ToolSearch":
+      return "Prépare un outil";
+    default: {
+      const mcp = /^mcp__(.+?)__/.exec(name);
+      return mcp ? `Utilise ${mcp[1].replace(/^claude_ai_/, "").replace(/[_-]/g, " ")}` : `Utilise ${name}`;
+    }
+  }
 }
 
 function epoch(ts: unknown): number | null {
@@ -107,10 +182,20 @@ export function lastMessages(file: string, limit = 30): TextMessage[] {
   const out: TextMessage[] = [];
   for (const e of tailLines(file)) {
     const sent = sentImages(e);
-    if (sent) out.push({ role: "assistant", text: sent.caption.slice(0, MAX_TEXT), at: epoch(e.timestamp), images: sent.paths });
+    if (sent)
+      out.push({
+        role: "assistant",
+        text: sent.caption.slice(0, MAX_TEXT),
+        at: epoch(e.timestamp),
+        images: sent.paths,
+      });
     const t = entryText(e);
     if (!t?.text) continue;
-    out.push({ role: t.role, text: t.text.length > MAX_TEXT ? `${t.text.slice(0, MAX_TEXT - 1)}…` : t.text, at: epoch(e.timestamp) });
+    out.push({
+      role: t.role,
+      text: t.text.length > MAX_TEXT ? `${t.text.slice(0, MAX_TEXT - 1)}…` : t.text,
+      at: epoch(e.timestamp),
+    });
   }
   return out.slice(-limit);
 }
@@ -123,7 +208,8 @@ export function activityLine(file: string): string | null {
     if (!t) continue;
     if (t.role === "user") return t.text ? `Message : ${firstLine(t.text)}` : null;
     if (t.text) return firstLine(t.text);
-    if (t.tools.length) return `Outil : ${t.tools[t.tools.length - 1]}`;
+    const call = t.calls[t.calls.length - 1];
+    if (call) return firstLine(toolPhrase(call));
   }
   return null;
 }
