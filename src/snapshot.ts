@@ -95,6 +95,7 @@ export interface Snapshot {
     agents: number;
     fable?: FableWeek | null; // added by the hub: Fable used this week (null until first counted)
     limits?: ScopedLimit[] | null; // added by the hub: per-model weekly limits the plan reports (Fable…)
+    limitsAt?: number | null; // when those limits were read (before a Fable launch, at most hourly)
   }[];
   // state: last status Orca reported for its terminal (working | waiting | done), "stopped" when
   // the terminal is gone, "running" when no status was seen yet.

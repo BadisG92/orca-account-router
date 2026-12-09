@@ -110,7 +110,7 @@ export function fetchLimits(configDir: string, timeoutMs = 30_000): Promise<Scop
 // --- read before a launch (Badis's choice, 2026-12-09) ------------------------------------------
 // Badis does not want acr to load Anthropic's servers: the plan's per-model limits are asked only
 // right before acr launches an agent on a model that has one (Fable), at most once an hour per
-// account, and kept in ~/.acr/limits.json. Le Hub's 10-minute reading stays off (limits.enabled).
+// account, and kept in ~/.acr/limits.json. Le Hub only shows the last readings.
 
 export const LIMITS_FILE = join(DATA, "limits.json");
 export const LIMITS_TTL = 3600; // seconds: one reading per account and hour at most
@@ -140,7 +140,8 @@ export function cacheFresh(c: CachedLimits | undefined, now: number): c is Cache
   return !c.limits.some((l) => l.resetsAt !== null && l.resetsAt <= now && l.resetsAt > c.at);
 }
 
-function readCache(): Record<string, CachedLimits> {
+/** The last readings, by account (Le Hub shows them, never starts one). */
+export function readCache(): Record<string, CachedLimits> {
   try {
     return JSON.parse(readFileSync(LIMITS_FILE, "utf8"));
   } catch {

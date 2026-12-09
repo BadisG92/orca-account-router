@@ -49,7 +49,7 @@ import { type AgentDetail, createHubServer, type Journal } from "./hub-server.ts
 import { logHud, missionText, readHudLog } from "./hud.ts";
 import { APNS_SERVICE, keychainGet, keychainHas, keychainSet, TOKEN_SERVICE } from "./keychain.ts";
 import { isIdle, liveTerminals, orca } from "./launch.ts";
-import { fetchLimits, type ScopedLimit } from "./limits.ts";
+import { readCache as readLimitsCache } from "./limits.ts";
 import { loadOrchestrators, saveOrchestrators } from "./orchestrator.ts";
 import { currentSnapshot } from "./snapshot.ts";
 import { DATA, ensureData, HOME, loadConfig, readSessions, writeAtomic } from "./store.ts";
@@ -235,42 +235,19 @@ async function countFable(accounts: { id: string; sevenReset: number | null }[])
   return tallyFable(await fableReplies(projectsDir(), from), seen, weekStart, new Map());
 }
 
-// Per-model weekly limits: asked of each account's Claude Code every 10 minutes (~3 s each, one at a time).
-const LIMITS_EVERY_MS = 10 * 60_000;
-const limitsOf = new Map<string, ScopedLimit[]>();
-let limitsAt = 0;
-let limitsBusy = false;
-
-function scopedLimits(): Map<string, ScopedLimit[]> {
-  // Claude Code calls Anthropic with the account's token for this: off until Badis allows it (touch ~/.acr/limits.enabled).
-  if (!existsSync(join(DATA, "limits.enabled"))) return limitsOf;
-  if (!limitsBusy && Date.now() - limitsAt > LIMITS_EVERY_MS) {
-    limitsBusy = true;
-    (async () => {
-      for (const a of loadConfig().accounts) {
-        try {
-          limitsOf.set(a.id, await fetchLimits(a.configDir));
-        } catch (e) {
-          log(`limits of ${a.id} not read: ${e instanceof Error ? e.message : e}`);
-        }
-      }
-      limitsAt = Date.now();
-      changed();
-    })().finally(() => {
-      limitsBusy = false;
-    });
-  }
-  return limitsOf;
-}
-
 async function buildSnapshot(): Promise<HubSnapshot> {
   const s = await currentSnapshot();
   const sessions = new Map(readSessions().map((x) => [x.id, x]));
   const weeks = fableWeeks(s.accounts);
-  const limits = scopedLimits();
+  const limits = readLimitsCache(); // read before Fable launches only (AGENTS.md): shown with their time
   return {
     ...s,
-    accounts: s.accounts.map((a) => ({ ...a, fable: weeks?.get(a.id) ?? null, limits: limits.get(a.id) ?? null })),
+    accounts: s.accounts.map((a) => ({
+      ...a,
+      fable: weeks?.get(a.id) ?? null,
+      limits: limits[a.id]?.limits ?? null,
+      limitsAt: limits[a.id]?.at ?? null,
+    })),
     orchestrators: s.orchestrators.map((o) => {
       const f = o.running ? safe(() => orchTranscript(o.project), undefined) : undefined;
       return {
