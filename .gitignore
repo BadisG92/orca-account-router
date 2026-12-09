@@ -25,3 +25,4 @@ DerivedData/
 *.xcuserstate
 .orca/
 node_modules/
+plugin/.orca
