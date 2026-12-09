@@ -1,9 +1,8 @@
 // Local state: config, usage snapshots, Keychain presence check and the session log.
 // Everything lives in ~/.acr (override with ACR_HOME). No secret is ever read or written.
 
-import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
