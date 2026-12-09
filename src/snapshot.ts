@@ -134,7 +134,8 @@ export function buildSnapshot(
   const agents = recent.map((s) => ({
     id: s.id,
     ts: s.ts,
-    project: s.project.split("/").pop() ?? s.project,
+    // The orchestrator owning exactly that folder names it (agents started from ~ are Jarvis's, not « badis »).
+    project: orchestrators.find((o) => o.project === s.project)?.name ?? s.project.split("/").pop() ?? s.project,
     account: s.account,
     task: s.task,
     model: s.model,
