@@ -8,6 +8,7 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadApprovals, loadRoles, pendingApprovals, withLock } from "./approvals.ts";
+import type { FableWeek } from "./fable.ts";
 import { facts } from "./facts.ts";
 import { readHudLog } from "./hud.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
@@ -91,6 +92,7 @@ export interface Snapshot {
     sevenReset: number | null;
     seenAt: number | null;
     agents: number;
+    fable?: FableWeek | null; // added by the hub: Fable used this week (null until first counted)
   }[];
   // state: last status Orca reported for its terminal (working | waiting | done), "stopped" when
   // the terminal is gone, "running" when no status was seen yet.

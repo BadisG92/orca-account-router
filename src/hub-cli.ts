@@ -21,6 +21,7 @@ import { promisify } from "node:util";
 import { missionTerminal } from "./actions.ts";
 import { type ApnsConfig, apnsJwt, lineToPem, pemToLine, sendApns } from "./apns.ts";
 import { answerApproval, answerText, loadApprovals, oneLine, pendingApprovals, updateApprovals } from "./approvals.ts";
+import { type FableWeek, fableReplies, readSeen, tallyFable } from "./fable.ts";
 import { knownTerminals } from "./facts.ts";
 import {
   APNS_TOPIC,
@@ -188,11 +189,48 @@ const changed = () => {
   lastBuild = undefined;
 };
 
+// Fable per account: rg over a week of transcripts (~1 s), recounted in the background every 5 minutes.
+const FABLE_EVERY_MS = 5 * 60_000;
+let fable: { at: number; weeks: Map<string, FableWeek> } | undefined;
+let fableBusy = false;
+
+function fableWeeks(accounts: { id: string; sevenReset: number | null }[]): Map<string, FableWeek> | undefined {
+  if (!fableBusy && (!fable || Date.now() - fable.at > FABLE_EVERY_MS)) {
+    fableBusy = true;
+    countFable(accounts)
+      .then((weeks) => {
+        fable = { at: Date.now(), weeks };
+        changed();
+      })
+      .catch((e) => log(`fable count failed: ${e instanceof Error ? e.message : e}`))
+      .finally(() => {
+        fableBusy = false;
+      });
+  }
+  return fable?.weeks;
+}
+
+async function countFable(accounts: { id: string; sevenReset: number | null }[]): Promise<Map<string, FableWeek>> {
+  const now = Date.now() / 1000;
+  const week = 7 * 86400;
+  const weekStart = new Map(accounts.map((a) => [a.id, a.sevenReset ? a.sevenReset - week : now - week]));
+  const { seen, since } = readSeen(loadConfig().accounts);
+  // Orchestrators record their session and account: their Fable counts from before the status line marks.
+  for (const o of loadOrchestrators()) {
+    if (o.account && o.sessionId)
+      seen.set(o.sessionId, [...(seen.get(o.sessionId) ?? []), { account: o.account, first: o.startedAt, last: now }]);
+  }
+  const from = Math.min(...weekStart.values());
+  return tallyFable(await fableReplies(projectsDir(), from), seen, weekStart, since);
+}
+
 async function buildSnapshot(): Promise<HubSnapshot> {
   const s = await currentSnapshot();
   const sessions = new Map(readSessions().map((x) => [x.id, x]));
+  const weeks = fableWeeks(s.accounts);
   return {
     ...s,
+    accounts: s.accounts.map((a) => ({ ...a, fable: weeks?.get(a.id) ?? null })),
     orchestrators: s.orchestrators.map((o) => {
       const f = o.running ? safe(() => orchTranscript(o.project), undefined) : undefined;
       return {
