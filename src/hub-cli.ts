@@ -242,6 +242,8 @@ let limitsAt = 0;
 let limitsBusy = false;
 
 function scopedLimits(): Map<string, ScopedLimit[]> {
+  // Claude Code calls Anthropic with the account's token for this: off until Badis allows it (touch ~/.acr/limits.enabled).
+  if (!existsSync(join(DATA, "limits.enabled"))) return limitsOf;
   if (!limitsBusy && Date.now() - limitsAt > LIMITS_EVERY_MS) {
     limitsBusy = true;
     (async () => {
