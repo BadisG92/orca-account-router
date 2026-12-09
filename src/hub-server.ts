@@ -2,7 +2,7 @@
 // real ones (Orca, files, keychain), tests pass fakes. Contract: ~/Projects/le-hub/docs/api.md.
 // Never logged: headers, the bearer token, request bodies.
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
   AGENT_RE,
@@ -63,6 +63,7 @@ export interface HubDeps {
   // Uploaded images: kept as files on the Mac, the agent gets their paths.
   saveUpload: (id: string, ext: "jpg" | "png", data: Buffer) => void;
   uploadPath: (id: string) => string | undefined;
+  readFile: (path: string) => Buffer | undefined; // a picture an agent sent to Badis
   hudLog: () => HudResult[];
   logHud: (r: HudResult) => void;
   log: (line: string) => void;
@@ -127,6 +128,27 @@ export function createHubServer(deps: HubDeps): Server {
   const pingMs = deps.pingMs ?? 15_000;
   const clients = new Set<ServerResponse>();
   const inFlight = new Set<string>(); // mission requestIds being applied
+  const sentImages = new Map<string, string>(); // image id -> path, filled when a conversation is read
+
+  /** Replace the paths of the pictures an agent sent by opaque ids the app can fetch. */
+  function withImageIds(a: AgentDetail) {
+    return {
+      ...a,
+      messages: a.messages.map(({ images, ...m }) => {
+        if (!images?.length) return m;
+        return {
+          ...m,
+          images: images.map((path) => {
+            const id = createHash("sha256").update(path).digest("hex").slice(0, 32);
+            sentImages.delete(id);
+            sentImages.set(id, path);
+            if (sentImages.size > 500) sentImages.delete(sentImages.keys().next().value as string);
+            return { id, name: path.split("/").pop() ?? "image" };
+          }),
+        };
+      }),
+    };
+  }
   let lastKey = "";
   let timers: NodeJS.Timeout[] = [];
 
@@ -212,6 +234,19 @@ export function createHubServer(deps: HubDeps): Server {
       if (path === "/v1/snapshot") return send(res, 200, await deps.snapshot());
       if (path === "/v1/events") return events(req, res);
       if (path === "/v1/journal") return send(res, 200, await deps.journal());
+      const img = /^\/v1\/images\/([0-9a-f]{32})$/.exec(path);
+      if (img) {
+        const file = sentImages.get(img[1]);
+        const data = file ? deps.readFile(file) : undefined;
+        const ext = data ? imageExtension(data) : undefined;
+        if (!data || !ext) throw new HubError(404, "image introuvable : rouvre la conversation");
+        res.writeHead(200, {
+          "content-type": ext === "png" ? "image/png" : "image/jpeg",
+          "content-length": data.length,
+          "cache-control": "private, max-age=86400",
+        });
+        return void res.end(data);
+      }
       const m = /^\/v1\/agents\/([^/]+)$/.exec(path);
       if (m) {
         let id: string;
@@ -223,7 +258,7 @@ export function createHubServer(deps: HubDeps): Server {
         if (!AGENT_RE.test(id)) throw new HubError(400, "identifiant invalide");
         const a = await deps.agent(id);
         if (!a) throw new HubError(404, `agent ${id} inconnu`);
-        return send(res, 200, a);
+        return send(res, 200, withImageIds(a));
       }
       throw new HubError(404, "route inconnue");
     }

@@ -438,6 +438,7 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     addDevice: (d) => saveDevices(upsertDevice(loadDevices(), d)),
     saveUpload,
     uploadPath,
+    readFile: (p) => safe(() => (statSync(p).size <= 20 * 1024 * 1024 ? readFileSync(p) : undefined), undefined),
     hudLog: () => readHudLog(),
     logHud,
     log,

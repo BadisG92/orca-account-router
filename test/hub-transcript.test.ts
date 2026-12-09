@@ -102,3 +102,19 @@ test("turnEnd: a closed turn is done, an API error is blocked, a running turn is
   );
   assert.equal(turnEnd(file), "blocked");
 });
+
+test("transcript: pictures sent with SendUserFile, images only, resolved against cwd", () => {
+  const { file } = transcript();
+  writeFileSync(
+    file,
+    line({
+      ...asst([
+        { type: "tool_use", name: "SendUserFile", input: { files: ["/a/board.png", "rel/cast.JPG", "/a/notes.md"], caption: "Planches" } },
+      ]),
+      cwd: "/proj",
+    }),
+    { flag: "a" },
+  );
+  const last = lastMessages(file).at(-1);
+  assert.deepEqual(last, { role: "assistant", text: "Planches", at: 1796724001, images: ["/a/board.png", "/proj/rel/cast.JPG"] });
+});

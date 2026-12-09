@@ -4,12 +4,35 @@
 // printed by a command) are never returned; a tool call shows only as its tool name.
 
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 export interface TextMessage {
   role: "user" | "assistant";
   text: string;
   at: number | null; // epoch seconds
+  images?: string[]; // absolute paths of the pictures the agent sent to Badis (SendUserFile)
+}
+
+const IMAGE_FILE = /\.(png|jpe?g)$/i;
+
+/** Pictures an assistant entry sent to Badis with SendUserFile (absolute paths), and its caption. */
+function sentImages(e: Record<string, unknown>): { paths: string[]; caption: string } | undefined {
+  if (e.type !== "assistant" || e.isSidechain) return undefined;
+  const content = (e.message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return undefined;
+  const cwd = typeof e.cwd === "string" ? e.cwd : undefined;
+  const paths: string[] = [];
+  let caption = "";
+  for (const p of content as { type?: string; name?: unknown; input?: { files?: unknown; caption?: unknown } }[]) {
+    if (p?.type !== "tool_use" || p.name !== "SendUserFile" || !Array.isArray(p.input?.files)) continue;
+    for (const f of p.input.files) {
+      if (typeof f !== "string" || !IMAGE_FILE.test(f)) continue;
+      if (isAbsolute(f)) paths.push(f);
+      else if (cwd) paths.push(resolve(cwd, f));
+    }
+    if (typeof p.input.caption === "string") caption = p.input.caption;
+  }
+  return paths.length ? { paths, caption } : undefined;
 }
 
 const MAX_TEXT = 4000;
@@ -83,6 +106,8 @@ function epoch(ts: unknown): number | null {
 export function lastMessages(file: string, limit = 30): TextMessage[] {
   const out: TextMessage[] = [];
   for (const e of tailLines(file)) {
+    const sent = sentImages(e);
+    if (sent) out.push({ role: "assistant", text: sent.caption.slice(0, MAX_TEXT), at: epoch(e.timestamp), images: sent.paths });
     const t = entryText(e);
     if (!t?.text) continue;
     out.push({ role: t.role, text: t.text.length > MAX_TEXT ? `${t.text.slice(0, MAX_TEXT - 1)}…` : t.text, at: epoch(e.timestamp) });

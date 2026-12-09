@@ -43,7 +43,15 @@ const server = createHubServer({
   snapshot: async () => snap,
   agent: async (id) =>
     id === "orch:ryze"
-      ? { id, title: "Orchestrateur ryze", project: "ryze", account: "perso", model: "opus", state: "waiting", messages: [] }
+      ? {
+          id,
+          title: "Orchestrateur ryze",
+          project: "ryze",
+          account: "perso",
+          model: "opus",
+          state: "waiting",
+          messages: [{ role: "assistant" as const, text: "Les planches", at: 1, images: ["/x/board-B.png", "/x/gone.png"] }],
+        }
       : undefined,
   journal: async () => ({ actions: [], entries: [], proposals: [] }),
   answer: (id) => {
@@ -64,6 +72,7 @@ const server = createHubServer({
     return `${name} ${action}`;
   },
   addDevice: (d) => void devices.push(d),
+  readFile: (p) => (p === "/x/board-B.png" ? Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]) : undefined),
   saveUpload: (id, ext, data) => void uploads.set(id, { ext, size: data.length }),
   uploadPath: (id) => (uploads.has(id) ? `/up/${id}.${uploads.get(id)?.ext}` : undefined),
   hudLog: () => hud,
@@ -178,6 +187,23 @@ test("missions: a repeated requestId is applied once", async () => {
     (await call("POST", "/v1/missions", { ...body, requestId: "0e0f2b3c-1111-4222-8333-000000000000", target: "nobody" })).status,
     404,
   );
+});
+
+test("sent images: paths become ids the app can fetch, nothing else is served", async () => {
+  const a = await call("GET", "/v1/agents/orch%3Aryze");
+  const msg = (a.json.messages as { text: string; images: { id: string; name: string }[] }[])[0];
+  assert.equal(JSON.stringify(a.json).includes("/x/"), false);
+  assert.deepEqual(
+    msg.images.map((i) => i.name),
+    ["board-B.png", "gone.png"],
+  );
+  const r = await fetch(`${base}/v1/images/${msg.images[0].id}`, { headers: auth });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("content-type"), "image/png");
+  assert.equal((await r.arrayBuffer()).byteLength, 9);
+  assert.equal((await fetch(`${base}/v1/images/${msg.images[0].id}`)).status, 401);
+  assert.equal((await fetch(`${base}/v1/images/${msg.images[1].id}`, { headers: auth })).status, 404);
+  assert.equal((await fetch(`${base}/v1/images/${"0".repeat(32)}`, { headers: auth })).status, 404);
 });
 
 test("uploads: JPEG/PNG only, by uuid, then attached to a mission", async () => {
