@@ -80,6 +80,8 @@ export interface PickRequest {
   model: string; // alias
   size: Size;
   account?: string; // forced by the caller (orchestrator or user)
+  // Accounts whose own weekly limit for `model` is full (Fable…), read just before the launch.
+  modelFull?: Record<string, string>; // account id -> why, e.g. "Fable 100 %"
 }
 
 export interface AccountState {

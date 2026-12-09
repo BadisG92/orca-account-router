@@ -34,6 +34,7 @@ import {
   runHeadless,
   terminalPlace,
 } from "./launch.ts";
+import { hasModelLimit, limitsFor, modelLimitFull } from "./limits.ts";
 import {
   desiredAccount,
   fallbackModel,
@@ -49,12 +50,12 @@ import {
   splitArgs,
   startTerminal,
 } from "./orchestrator.ts";
-import { effectivePct, pick } from "./pick.ts";
+import { effectivePct, eligible, pick } from "./pick.ts";
 import { launchAllowed } from "./roles.ts";
 import { currentSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import { findByPrompt, findBySessionId, lastApiError, modelLimit, turnEnd } from "./transcript.ts";
-import type { Effort, PickRequest, Session, Size } from "./types.ts";
+import type { AccountState, Effort, PickRequest, Session, Size } from "./types.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
 // parseArgs: rewrite "--extra-args V" as "--extra-args=V".
@@ -138,9 +139,29 @@ function refresh(): void {
   }
 }
 
-function choose(req: PickRequest) {
+/**
+ * Choose the account. With `readModelLimits` (acr launch/run/pick, not Orca's launch hook), a model
+ * with its own weekly limit (Fable) first gets each eligible account's reading (cached an hour), so
+ * an account whose Fable is full is not chosen for it.
+ */
+function choose(req: PickRequest, readModelLimits = false) {
   const cfg = loadConfig();
-  return pick(cfg, accountStates(cfg), req, now(), HOME);
+  const states = accountStates(cfg);
+  if (readModelLimits && !req.account && hasModelLimit(req.model)) req = { ...req, modelFull: modelFullFor(states, req) };
+  const r = pick(cfg, states, req, now(), HOME);
+  const skipped = Object.entries(req.modelFull ?? {}).map(([id, why]) => `${id} ${why}`);
+  return r.ok && skipped.length ? { ...r, reason: `${r.reason}; skipped, ${req.model} limit full: ${skipped.join(", ")}` } : r;
+}
+
+/** Eligible signed-in accounts whose own limit for the requested model is full, with why ("Fable 100 %"). */
+function modelFullFor(states: AccountState[], req: PickRequest): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const s of states) {
+    if (!s.loggedIn || !eligible(s.account, req, HOME)) continue;
+    const full = modelLimitFull(limitsFor(s.account.id, s.account.configDir, now()).limits, req.model, now());
+    if (full) out[s.account.id] = `${full.name} ${Math.round(full.pct)} %`;
+  }
+  return out;
 }
 
 function cmdInit(): void {
@@ -167,7 +188,7 @@ function cmdStatus(): void {
 
 function cmdPick(): void {
   const effort = effortOption();
-  const r = choose(request());
+  const r = choose(request(), true);
   if (v.json) {
     console.log(JSON.stringify(r.ok ? { ok: true, account: r.account.id, configDir: r.account.configDir, reason: r.reason, effort } : r));
   } else console.log(r.ok ? `${r.account.id}: ${r.reason}${effort ? ` (effort ${effort})` : ""}` : `refused: ${r.reason}`);
@@ -181,7 +202,7 @@ function cmdLaunch(headless: boolean): void {
   if (!allowed.ok) fail(allowed.reason);
   const task = (v.task as string) ?? fail("--task is required (a short title)");
   const prompt = promptText();
-  const r = choose(req);
+  const r = choose(req, true);
   if (!r.ok) fail(`refused: ${r.reason}`);
   if (!r.ok) return;
   const id = newSessionId();

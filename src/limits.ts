@@ -2,10 +2,11 @@
 // 5-hour and 7-day windows; Claude Code's own `get_usage` control request also returns the scoped
 // rows. acr asks each account's Claude Code (no model call, no hook, nothing saved), never its token.
 
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { DATA, HOME } from "./store.ts";
+import { withLock } from "./approvals.ts";
+import { DATA, HOME, writeAtomic } from "./store.ts";
 
 export interface ScopedLimit {
   name: string; // the server's label: "Fable", or a surface
@@ -104,4 +105,82 @@ export function fetchLimits(configDir: string, timeoutMs = 30_000): Promise<Scop
     });
     child.stdin.write(`${JSON.stringify({ type: "control_request", request_id: "usage", request: { subtype: "get_usage" } })}\n`);
   });
+}
+
+// --- read before a launch (Badis's choice, 2026-12-09) ------------------------------------------
+// Badis does not want acr to load Anthropic's servers: the plan's per-model limits are asked only
+// right before acr launches an agent on a model that has one (Fable), at most once an hour per
+// account, and kept in ~/.acr/limits.json. Le Hub's 10-minute reading stays off (limits.enabled).
+
+export const LIMITS_FILE = join(DATA, "limits.json");
+export const LIMITS_TTL = 3600; // seconds: one reading per account and hour at most
+export const FULL_PCT = 95; // a model's weekly limit this used counts as full: the new agent would stop soon
+
+export interface CachedLimits {
+  at: number; // epoch seconds of the reading (or of the failed attempt: not retried for an hour either)
+  limits: ScopedLimit[];
+  error?: string;
+}
+
+/** Models that have their own weekly limit on the plan: only launches on these read the limits. */
+export function hasModelLimit(model: string): boolean {
+  return /fable/i.test(model);
+}
+
+/** Is `model`'s own weekly limit full in these readings (reset not passed yet)? */
+export function modelLimitFull(limits: ScopedLimit[], model: string, now: number): ScopedLimit | undefined {
+  return limits.find(
+    (l) => model.toLowerCase().includes(l.name.toLowerCase()) && l.pct >= FULL_PCT && (l.resetsAt === null || l.resetsAt > now),
+  );
+}
+
+/** Is a cached reading still good: under an hour old and no limit has reset since? */
+export function cacheFresh(c: CachedLimits | undefined, now: number): c is CachedLimits {
+  if (!c || now - c.at >= LIMITS_TTL) return false;
+  return !c.limits.some((l) => l.resetsAt !== null && l.resetsAt <= now && l.resetsAt > c.at);
+}
+
+function readCache(): Record<string, CachedLimits> {
+  try {
+    return JSON.parse(readFileSync(LIMITS_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Per-model limits of an account, from the cache when fresh, else read once (~3 s) through a child
+ * `node limits.ts <configDir>` (fetchLimits is asynchronous, the launch path is not). Never throws:
+ * a failed reading is cached as empty (unknown, so not full) with its error.
+ */
+export function limitsFor(accountId: string, configDir: string, now: number): CachedLimits {
+  const hit = readCache()[accountId];
+  if (cacheFresh(hit, now)) return hit;
+  let fresh: CachedLimits;
+  try {
+    const out = execFileSync(process.execPath, [import.meta.filename, configDir], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 40_000,
+    });
+    fresh = { at: now, limits: JSON.parse(out) as ScopedLimit[] };
+  } catch (e) {
+    fresh = { at: now, limits: [], error: (e as Error).message.split("\n")[0].slice(0, 200) };
+  }
+  withLock(LIMITS_FILE, () => {
+    const all = readCache();
+    all[accountId] = fresh;
+    writeAtomic(LIMITS_FILE, `${JSON.stringify(all, null, 2)}\n`);
+  });
+  return fresh;
+}
+
+// `node src/limits.ts <configDir>`: one reading, printed as JSON (used by limitsFor).
+if (import.meta.main) {
+  fetchLimits(process.argv[2] ?? "")
+    .then((l) => console.log(JSON.stringify(l)))
+    .catch((e) => {
+      console.error((e as Error).message);
+      process.exit(1);
+    });
 }

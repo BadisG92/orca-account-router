@@ -11,7 +11,7 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - Official Claude Code, unmodified. The plugin only chooses the account (CLAUDE_CONFIG_DIR / Orca managed account) **before** launch.
 - Never switch accounts in an active session; only at agent launch or on an idle session.
 - No proxy, no relay, no token pooling behind one endpoint.
-- Usage read from local files only (Claude Code status line `rate_limits` snapshots). Never call Anthropic servers with the user's tokens.
+- Usage read from local files only (Claude Code status line `rate_limits` snapshots). Never call Anthropic servers with the user's tokens. One exception, chosen by the owner (2026-12-09) to keep the load minimal: per-model weekly limits (Fable) are asked of the account's own Claude Code (`get_usage`, `src/limits.ts`, acr never reads the token) only right before `acr launch|run|pick --model fable`, at most once an hour per account (`~/.acr/limits.json`); an account at 95 % or more of its Fable limit is skipped. Le Hub's periodic reading stays off (`~/.acr/limits.enabled` absent).
 - Credentials only in the macOS Keychain; never in clear text in a file, log or message.
 - No third-party network calls, no telemetry, minimal dependencies. Two exceptions, both requested by the owner: Tailscale (Le Hub's link to the iPhone; the server binds only the Mac's Tailscale IPv4), and outbound HTTPS/2 to Apple Push Notification service (`api.push.apple.com` / `api.sandbox.push.apple.com`) from `acr hub serve`, to notify the iPhone of critical approvals. Nothing else leaves the Mac.
 - Readable, commented code: the owner reviews everything.

@@ -86,7 +86,8 @@ function allowsModel(a: Account, model: string): boolean {
   return model === "any" || a.models.includes("*") || a.models.includes(model);
 }
 
-function eligible(a: Account, req: PickRequest, home: string): boolean {
+/** May this account serve this project with this model (explicit config)? */
+export function eligible(a: Account, req: PickRequest, home: string): boolean {
   return a.projects.some((g) => matchesProject(g, req.project, home)) && allowsModel(a, req.model);
 }
 
@@ -131,6 +132,8 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
     const h = headroom(s, cfg, req.size, now, req.model);
     if (h.five < 0 || h.seven < 0)
       return { ok: false, reason: `pinned account "${pinned}" has no room (${describe(h)})${resetHint(s, now)}` };
+    const full = req.modelFull?.[pinned];
+    if (full) return { ok: false, reason: `pinned account "${pinned}" has hit its ${full} limit: launch with another --model (opus)` };
     return { ok: true, account: s.account, reason: `pinned to this project (${describe(h)})` };
   }
 
@@ -138,7 +141,7 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
   const workers = candidates.filter((s) => s.account.role === "worker");
   const usable = (list: AccountState[]) =>
     list
-      .filter((s) => s.loggedIn)
+      .filter((s) => s.loggedIn && !req.modelFull?.[s.account.id])
       .map((s) => ({ s, h: headroom(s, cfg, req.size, now, req.model) }))
       .filter(({ h }) => h.five >= 0 && h.seven >= 0)
       .sort((a, b) => b.h.five - a.h.five || b.h.seven - a.h.seven);
@@ -165,5 +168,7 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
     .filter((r) => r > now)
     .sort((a, b) => a - b)[0];
   const when = soonest ? ` (next 5h reset at ${new Date(soonest * 1000).toTimeString().slice(0, 5)})` : "";
+  const modelFull = candidates.filter((s) => req.modelFull?.[s.account.id]).map((s) => `${s.account.id} ${req.modelFull?.[s.account.id]}`);
+  if (modelFull.length) return { ok: false, reason: `model limit reached (${modelFull.join(", ")}): launch with another --model (opus)` };
   return { ok: false, reason: `every eligible account is full or signed out${when}` };
 }

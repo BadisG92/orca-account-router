@@ -145,3 +145,24 @@ test("fable counts double: a large fable task needs twice the 5h room", () => {
   assert.ok(pick(cfg([a]), [state(a, 45)], { ...req, size: "l" }, NOW, HOME).ok);
   assert.ok(!pick(cfg([a]), [state(a, 55)], fable, NOW, HOME).ok);
 });
+
+test("an account whose Fable limit is full is not chosen for Fable (read just before the launch)", () => {
+  const [o, a, b] = [acct("perso", "orchestrator"), acct("support"), acct("badis")];
+  const fable = { ...req, model: "fable", size: "s" as const };
+  // support would win on its week resetting first, but its Fable is full
+  const states = [state(o, 0), state(a, 10, 60), state(b, 10, 20)];
+  const r = pick(cfg([o, a, b]), states, { ...fable, modelFull: { support: "Fable 100 %" } }, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "badis");
+  const all = pick(cfg([a, b]), states.slice(1), { ...fable, modelFull: { support: "Fable 100 %", badis: "Fable 97 %" } }, NOW, HOME);
+  assert.ok(!all.ok);
+  assert.match(all.reason, /model limit reached \(support Fable 100 %, badis Fable 97 %\): launch with another --model \(opus\)/);
+  const pinned = pick(
+    { ...cfg([a, b]), pins: { [`${HOME}/Projects/app`]: "support" } },
+    states.slice(1),
+    { ...fable, modelFull: { support: "Fable 100 %" } },
+    NOW,
+    HOME,
+  );
+  assert.ok(!pinned.ok);
+  assert.match(pinned.reason, /pinned account "support" has hit its Fable 100 % limit/);
+});
