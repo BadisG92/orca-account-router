@@ -11,6 +11,7 @@ import { loadApprovals, loadRoles, pendingApprovals, withLock } from "./approval
 import type { FableWeek } from "./fable.ts";
 import { facts } from "./facts.ts";
 import { readHudLog } from "./hud.ts";
+import type { ScopedLimit } from "./limits.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
 import { effectivePct } from "./pick.ts";
 import { accountStates, DATA, loadConfig, readJsonl, readSessions, writeAtomic } from "./store.ts";
@@ -93,6 +94,7 @@ export interface Snapshot {
     seenAt: number | null;
     agents: number;
     fable?: FableWeek | null; // added by the hub: Fable used this week (null until first counted)
+    limits?: ScopedLimit[] | null; // added by the hub: per-model weekly limits the plan reports (Fable…)
   }[];
   // state: last status Orca reported for its terminal (working | waiting | done), "stopped" when
   // the terminal is gone, "running" when no status was seen yet.
