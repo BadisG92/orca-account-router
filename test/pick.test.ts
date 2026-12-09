@@ -112,3 +112,36 @@ test("globs and pins match path boundaries", () => {
   assert.equal(pinFor(c, `${HOME}/Projects/app2`, HOME), "x");
   assert.equal(pinFor(c, "/elsewhere", HOME), undefined);
 });
+
+function withWeeklyReset(s: AccountState, days: number): AccountState {
+  const usage = s.usage;
+  if (usage?.sevenDay) usage.sevenDay.resetsAt = NOW + days * 86400;
+  return s;
+}
+
+test("the week that resets first wins: its unused quota would be lost", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const r = pick(cfg([a, b]), [withWeeklyReset(state(a, 0, 4), 6), withWeeklyReset(state(b, 10, 5), 1.8)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "b");
+  assert.match(r.reason, /week resets soonest/);
+});
+
+test("comparable weeks fall back to the most 5h room", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const r = pick(cfg([a, b]), [withWeeklyReset(state(a, 50, 0), 5), withWeeklyReset(state(b, 0, 10), 5.5)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "b");
+  assert.match(r.reason, /most room/);
+});
+
+test("a soon reset does not override a full 5h window", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const r = pick(cfg([a, b]), [withWeeklyReset(state(a, 85, 0), 0.5), withWeeklyReset(state(b, 0, 0), 6)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "b");
+});
+
+test("fable counts double: a large fable task needs twice the 5h room", () => {
+  const a = acct("a");
+  const fable = { ...req, model: "fable", size: "l" as const };
+  assert.ok(pick(cfg([a]), [state(a, 45)], { ...req, size: "l" }, NOW, HOME).ok);
+  assert.ok(!pick(cfg([a]), [state(a, 55)], fable, NOW, HOME).ok);
+});

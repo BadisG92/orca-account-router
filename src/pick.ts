@@ -9,6 +9,16 @@ import type { Account, AccountState, Config, PickRequest, PickResult, Size, Wind
 export const COST_5H: Record<Size, number> = { s: 3, m: 8, l: 20 };
 export const COST_7D: Record<Size, number> = { s: 0.5, m: 1.5, l: 4 };
 
+// How much faster than the base cost a model drains the quota (Fable draws down usage faster than
+// Opus; Haiku far slower). Unknown models count as 1.
+export const MODEL_WEIGHT: Record<string, number> = { fable: 2, haiku: 0.5 };
+
+// Weekly quota is use-it-or-lose-it: whatever is left at the weekly reset is gone. Among workers
+// with room, acr therefore prefers the one that must spend the most per day to use its week
+// (weekly room / days until its weekly reset). Accounts within this share of the best are
+// considered equal, and the most 5-hour room wins among them.
+export const URGENCY_TIE = 0.8;
+
 /** Usage of a window right now: once its reset time has passed, the window is back to 0 %. */
 export function effectivePct(w: Window | undefined, now: number): number {
   if (!w) return 0; // never used on this Mac: assume a fresh window
@@ -46,17 +56,29 @@ interface Headroom {
   sevenUsed: number;
 }
 
-export function headroom(s: AccountState, cfg: Config, size: Size, now: number): Headroom {
+export function headroom(s: AccountState, cfg: Config, size: Size, now: number, model = "any"): Headroom {
+  const w = MODEL_WEIGHT[model] ?? 1;
   const pending5 = s.inFlight.reduce((sum, z) => sum + COST_5H[z], 0);
   const pending7 = s.inFlight.reduce((sum, z) => sum + COST_7D[z], 0);
   const fiveUsed = effectivePct(s.usage?.fiveHour, now) + pending5;
   const sevenUsed = effectivePct(s.usage?.sevenDay, now) + pending7;
   return {
-    five: cfg.thresholds.fiveHourMax - fiveUsed - COST_5H[size],
-    seven: cfg.thresholds.sevenDayMax - sevenUsed - COST_7D[size],
+    five: cfg.thresholds.fiveHourMax - fiveUsed - COST_5H[size] * w,
+    seven: cfg.thresholds.sevenDayMax - sevenUsed - COST_7D[size] * w,
     fiveUsed,
     sevenUsed,
   };
+}
+
+/** Days until the weekly window resets (7 when unknown: a fresh week). */
+export function daysToWeeklyReset(s: AccountState, now: number): number {
+  const r = s.usage?.sevenDay?.resetsAt;
+  return r && r > now ? (r - now) / 86400 : 7;
+}
+
+/** Weekly room the account must spend per day so that none of it is lost at the reset. */
+export function weeklyUrgency(s: AccountState, h: Headroom, now: number): number {
+  return Math.max(h.seven, 0) / Math.max(daysToWeeklyReset(s, now), 0.25);
 }
 
 function allowsModel(a: Account, model: string): boolean {
@@ -84,8 +106,9 @@ function resetHint(s: AccountState, now: number): string {
  * 1. A forced account (caller's choice) is used if it exists, is logged in and may serve the project.
  * 2. A pinned account for the project (mission account) is used, or the launch is refused: work is
  *    never silently moved to another account.
- * 3. Otherwise, among eligible logged-in workers with room in both windows, the one with the most
- *    5-hour room wins (ties: most 7-day room).
+ * 3. Otherwise, among eligible logged-in workers with room in both windows, the one whose weekly
+ *    quota would be lost first wins (weekly room per day left before its reset, see URGENCY_TIE);
+ *    among comparable ones, the most 5-hour room.
  * 4. The orchestrator account is a backup only when no worker can take the task.
  */
 export function pick(cfg: Config, states: AccountState[], req: PickRequest, now: number, home: string): PickResult {
@@ -97,7 +120,7 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
     if (!s.loggedIn) return { ok: false, reason: `account "${req.account}" is not logged in` };
     if (!s.account.projects.some((g) => matchesProject(g, req.project, home)))
       return { ok: false, reason: `account "${req.account}" may not serve ${req.project}` };
-    return { ok: true, account: s.account, reason: `forced by caller (${describe(headroom(s, cfg, req.size, now))})` };
+    return { ok: true, account: s.account, reason: `forced by caller (${describe(headroom(s, cfg, req.size, now, req.model))})` };
   }
 
   const pinned = pinFor(cfg, req.project, home);
@@ -105,7 +128,7 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
     const s = byId.get(pinned);
     if (!s) return { ok: false, reason: `project is pinned to unknown account "${pinned}"` };
     if (!s.loggedIn) return { ok: false, reason: `pinned account "${pinned}" is not logged in` };
-    const h = headroom(s, cfg, req.size, now);
+    const h = headroom(s, cfg, req.size, now, req.model);
     if (h.five < 0 || h.seven < 0)
       return { ok: false, reason: `pinned account "${pinned}" has no room (${describe(h)})${resetHint(s, now)}` };
     return { ok: true, account: s.account, reason: `pinned to this project (${describe(h)})` };
@@ -116,12 +139,19 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
   const usable = (list: AccountState[]) =>
     list
       .filter((s) => s.loggedIn)
-      .map((s) => ({ s, h: headroom(s, cfg, req.size, now) }))
+      .map((s) => ({ s, h: headroom(s, cfg, req.size, now, req.model) }))
       .filter(({ h }) => h.five >= 0 && h.seven >= 0)
       .sort((a, b) => b.h.five - a.h.five || b.h.seven - a.h.seven);
 
-  const best = usable(workers)[0];
-  if (best) return { ok: true, account: best.s.account, reason: `most room among workers (${describe(best.h)})` };
+  const ok = usable(workers).map((x) => ({ ...x, u: weeklyUrgency(x.s, x.h, now) }));
+  if (ok.length) {
+    const top = Math.max(...ok.map((x) => x.u));
+    const best = ok.filter((x) => x.u >= top * URGENCY_TIE)[0]; // already sorted by 5h room
+    const soonest = ok.length > 1 && best.u > Math.max(...ok.filter((x) => x !== best).map((x) => x.u)) / URGENCY_TIE;
+    const days = daysToWeeklyReset(best.s, now);
+    const why = soonest ? `week resets soonest with room (in ${days.toFixed(1)} d)` : "most room among workers";
+    return { ok: true, account: best.s.account, reason: `${why} (${describe(best.h)})` };
+  }
 
   const backup = usable(candidates.filter((s) => s.account.role === "orchestrator"))[0];
   if (backup) {
