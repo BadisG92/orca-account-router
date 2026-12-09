@@ -15,7 +15,7 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { applyAnswer, sendMission } from "./actions.ts";
@@ -39,6 +39,7 @@ import {
   pushPayload,
   resolveBind,
   toPush,
+  UPLOAD_KEEP,
   upsertDevice,
 } from "./hub.ts";
 import { type AgentDetail, createHubServer, type Journal } from "./hub-server.ts";
@@ -54,6 +55,7 @@ const run = promisify(execFile);
 const HUB_FILE = join(DATA, "hub.json");
 const DEVICES_FILE = join(DATA, "hub-devices.json");
 const LOG_FILE = join(DATA, "hub.log");
+const UPLOADS = join(DATA, "hub-uploads");
 const LABEL = "com.user.acr-hub";
 const PLIST = join(HOME, "Library/LaunchAgents", `${LABEL}.plist`);
 const BRAIN = process.env.ACR_BRAIN ?? join(HOME, "Brain");
@@ -246,6 +248,24 @@ function answer(id: string, text: string): string {
   }
 }
 
+/** Store an image from the app (0600, in a 0700 folder) and drop those older than UPLOAD_KEEP. */
+function saveUpload(id: string, ext: "jpg" | "png", data: Buffer): void {
+  mkdirSync(UPLOADS, { recursive: true, mode: 0o700 });
+  chmodSync(UPLOADS, 0o700);
+  const cutoff = Date.now() - UPLOAD_KEEP * 1000;
+  for (const f of readdirSync(UPLOADS)) {
+    const p = join(UPLOADS, f);
+    if (statSync(p).mtimeMs < cutoff) unlinkSync(p);
+  }
+  const tmp = join(UPLOADS, `.${id}.${randomBytes(4).toString("hex")}.tmp`);
+  writeFileSync(tmp, data, { mode: 0o600 });
+  renameSync(tmp, join(UPLOADS, `${id}.${ext}`));
+}
+
+function uploadPath(id: string): string | undefined {
+  return ["jpg", "png"].map((ext) => join(UPLOADS, `${id}.${ext}`)).find((p) => existsSync(p));
+}
+
 function mission(target: string, text: string): string {
   try {
     return sendMission(target, text);
@@ -411,6 +431,8 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     mission,
     orchestrator,
     addDevice: (d) => saveDevices(upsertDevice(loadDevices(), d)),
+    saveUpload,
+    uploadPath,
     hudLog: () => readHudLog(),
     logHud,
     log,

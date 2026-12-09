@@ -13,6 +13,7 @@ let peer: Peer | undefined;
 let pairing: PairState = { claimed: false, allowed: ["iphone-13-pro"] };
 const hud: HudResult[] = [];
 const typed: string[] = [];
+const uploads = new Map<string, { ext: string; size: number }>();
 const devices: unknown[] = [];
 const orchState: Record<string, { running: boolean; idle: boolean }> = {
   busy: { running: true, idle: false },
@@ -63,6 +64,8 @@ const server = createHubServer({
     return `${name} ${action}`;
   },
   addDevice: (d) => void devices.push(d),
+  saveUpload: (id, ext, data) => void uploads.set(id, { ext, size: data.length }),
+  uploadPath: (id) => (uploads.has(id) ? `/up/${id}.${uploads.get(id)?.ext}` : undefined),
   hudLog: () => hud,
   logHud: (r) => void hud.push(r),
   log: () => {},
@@ -175,6 +178,33 @@ test("missions: a repeated requestId is applied once", async () => {
     (await call("POST", "/v1/missions", { ...body, requestId: "0e0f2b3c-1111-4222-8333-000000000000", target: "nobody" })).status,
     404,
   );
+});
+
+test("uploads: JPEG/PNG only, by uuid, then attached to a mission", async () => {
+  const id = "11111111-2222-4333-8444-555566667777";
+  const put = async (path: string, body: Uint8Array<ArrayBuffer>) => {
+    const r = await fetch(base + path, { method: "PUT", headers: auth, body });
+    return { status: r.status, json: (await r.json()) as Record<string, unknown> };
+  };
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  assert.equal((await fetch(`${base}/v1/uploads/${id}`, { method: "PUT", body: jpeg })).status, 401);
+  assert.equal((await put("/v1/uploads/not-a-uuid", jpeg)).status, 400);
+  assert.equal((await put(`/v1/uploads/${id}`, new TextEncoder().encode("GIF89a"))).status, 415);
+  assert.deepEqual((await put(`/v1/uploads/${id.toUpperCase()}`, jpeg)).json, { ok: true, id });
+  assert.deepEqual(uploads.get(id), { ext: "jpg", size: 7 });
+  assert.equal((await put(`/v1/uploads/${id}`, new Uint8Array(10 * 1024 * 1024 + 1))).status, 413);
+
+  const body = { requestId: "0e0f2b3c-1111-4222-8333-aaaaaaaaaaaa", target: "ryze", text: "Regarde", attachments: [id] };
+  assert.equal((await call("POST", "/v1/missions", body)).status, 200);
+  assert.equal(typed.at(-1), `ryze: Regarde [Images jointes : /up/${id}.jpg]`);
+  const photoOnly = { requestId: "0e0f2b3c-1111-4222-8333-bbbbbbbbbbbb", target: "ryze", attachments: [id] };
+  assert.equal((await call("POST", "/v1/missions", photoOnly)).status, 200);
+  assert.equal(typed.at(-1), `ryze: [Images jointes : /up/${id}.jpg]`);
+  const unknown = { ...body, requestId: "0e0f2b3c-1111-4222-8333-cccccccccccc", attachments: ["99999999-2222-4333-8444-555566667777"] };
+  assert.equal((await call("POST", "/v1/missions", unknown)).status, 400);
+  const tooMany = { ...body, requestId: "0e0f2b3c-1111-4222-8333-dddddddddddd", attachments: Array(5).fill(id) };
+  assert.equal((await call("POST", "/v1/missions", tooMany)).status, 400);
+  assert.equal((await call("POST", "/v1/missions", { ...photoOnly, attachments: [] })).status, 400);
 });
 
 test("orchestrators: stop/restart only when idle (restart also when stopped)", async () => {

@@ -12,8 +12,11 @@ import {
   type Device,
   HubError,
   type HubSnapshot,
+  imageExtension,
   type JournalEntry,
   MAX_BODY,
+  MAX_UPLOAD,
+  missionWithImages,
   NAME_RE,
   type PairState,
   type Peer,
@@ -22,6 +25,7 @@ import {
   parseDeviceBody,
   parseMissionBody,
   tokenMatches,
+  UUID_RE,
 } from "./hub.ts";
 import type { HudResult } from "./hud.ts";
 import type { TextMessage } from "./transcript.ts";
@@ -56,6 +60,9 @@ export interface HubDeps {
   mission: (target: string, text: string) => string;
   orchestrator: (name: string, action: "stop" | "restart") => string;
   addDevice: (d: Device) => void;
+  // Uploaded images: kept as files on the Mac, the agent gets their paths.
+  saveUpload: (id: string, ext: "jpg" | "png", data: Buffer) => void;
+  uploadPath: (id: string) => string | undefined;
   hudLog: () => HudResult[];
   logHud: (r: HudResult) => void;
   log: (line: string) => void;
@@ -76,17 +83,20 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(data);
 }
 
-/** Read a JSON body of at most MAX_BODY bytes. Empty body -> undefined. */
-function readBody(req: IncomingMessage): Promise<unknown> {
+/** Read a body of at most `max` bytes. */
+function readRaw(req: IncomingMessage, max: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers["content-length"] ?? 0);
-    if (declared > MAX_BODY) return reject(new HubError(413, "requête trop grande"));
+    if (declared > max) {
+      req.resume();
+      return reject(new HubError(413, "requête trop grande"));
+    }
     const chunks: Buffer[] = [];
     let size = 0;
     let failed = false;
     req.on("data", (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY && !failed) {
+      if (size > max && !failed) {
         failed = true;
         reject(new HubError(413, "requête trop grande"));
         req.resume();
@@ -95,17 +105,21 @@ function readBody(req: IncomingMessage): Promise<unknown> {
       if (!failed) chunks.push(c);
     });
     req.on("end", () => {
-      if (failed) return;
-      const raw = Buffer.concat(chunks).toString("utf8");
-      if (!raw.trim()) return resolve(undefined);
-      try {
-        resolve(JSON.parse(raw));
-      } catch {
-        reject(new HubError(400, "JSON invalide"));
-      }
+      if (!failed) resolve(Buffer.concat(chunks));
     });
     req.on("error", reject);
   });
+}
+
+/** Read a JSON body of at most MAX_BODY bytes. Empty body -> undefined. */
+async function readBody(req: IncomingMessage): Promise<unknown> {
+  const raw = (await readRaw(req, MAX_BODY)).toString("utf8");
+  if (!raw.trim()) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HubError(400, "JSON invalide");
+  }
 }
 
 export function createHubServer(deps: HubDeps): Server {
@@ -214,6 +228,18 @@ export function createHubServer(deps: HubDeps): Server {
       throw new HubError(404, "route inconnue");
     }
 
+    if (method === "PUT") {
+      const up = /^\/v1\/uploads\/([^/]+)$/.exec(path);
+      if (!up) throw new HubError(404, "route inconnue");
+      if (!UUID_RE.test(up[1])) throw new HubError(400, "identifiant d'image invalide (UUID attendu)");
+      const id = up[1].toLowerCase();
+      const data = await readRaw(req, MAX_UPLOAD);
+      const ext = imageExtension(data);
+      if (!ext) throw new HubError(415, "image JPEG ou PNG attendue");
+      deps.saveUpload(id, ext, data);
+      return send(res, 200, { ok: true, id });
+    }
+
     if (method === "POST") {
       const ans = /^\/v1\/approvals\/([^/]+)\/answer$/.exec(path);
       if (ans) {
@@ -224,12 +250,18 @@ export function createHubServer(deps: HubDeps): Server {
       }
       if (path === "/v1/missions") {
         const m = parseMissionBody(await readBody(req));
+        const paths = m.attachments.map((id) => {
+          const p = deps.uploadPath(id);
+          if (!p) throw new HubError(400, "image introuvable sur le Mac : renvoie-la");
+          return p;
+        });
+        const line = missionWithImages(m.text, paths);
         const done = deps.hudLog().find((r) => r.id === m.requestId && r.ok);
         if (done) return send(res, 200, { ok: true, note: `déjà appliquée : ${done.note}` });
         if (inFlight.has(m.requestId)) throw new HubError(409, "mission déjà en cours d'envoi");
         inFlight.add(m.requestId);
         try {
-          return action(res, m.requestId, "mission", m.target, () => deps.mission(m.target, m.text));
+          return action(res, m.requestId, "mission", m.target, () => deps.mission(m.target, line));
         } finally {
           inFlight.delete(m.requestId);
         }
@@ -264,7 +296,7 @@ export function createHubServer(deps: HubDeps): Server {
     });
   });
   server.headersTimeout = 10_000;
-  server.requestTimeout = 15_000; // time to receive a request; SSE responses are not cut by it
+  server.requestTimeout = 60_000; // time to receive a request (an image over a slow link); SSE responses are not cut by it
   server.maxHeadersCount = 50;
   server.on("close", stopTimers);
   return server;

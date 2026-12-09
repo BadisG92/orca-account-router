@@ -82,7 +82,12 @@ test("validation: bodies", () => {
     );
   }
   const ok = { requestId: "6F9619FF-8B86-D011-B42D-00C04FC964FF", target: "ryze", text: "Lance\nles tests" };
-  assert.deepEqual(parseMissionBody(ok), { requestId: "6f9619ff-8b86-d011-b42d-00c04fc964ff", target: "ryze", text: "Lance\nles tests" });
+  assert.deepEqual(parseMissionBody(ok), {
+    requestId: "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+    target: "ryze",
+    text: "Lance\nles tests",
+    attachments: [],
+  });
   for (const b of [
     { ...ok, requestId: "1" },
     { ...ok, target: "../etc" },

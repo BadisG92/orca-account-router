@@ -9,6 +9,9 @@ import type { Snapshot } from "./snapshot.ts";
 export const HUB_PORT = 8787;
 export const API_VERSION = 1;
 export const MAX_BODY = 16 * 1024; // bytes; the largest legitimate body is a 4000-char mission
+export const MAX_UPLOAD = 10 * 1024 * 1024; // bytes; one image (the app sends JPEG, longest side 2048 px)
+export const MAX_ATTACHMENTS = 4;
+export const UPLOAD_KEEP = 30 * 24 * 3600; // seconds an uploaded image stays on the Mac
 export const DEFAULT_ALLOWED = ["iphone-13-pro"];
 export const PAIR_WINDOW = 15 * 60; // `acr hub pair` reopens pairing for 15 min
 export const APNS_TOPIC = "com.BadisG.LeHub";
@@ -113,7 +116,7 @@ export function pairingDecision(
 export const NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const APPROVAL_RE = /^q-[0-9a-f]{6}$/;
 export const AGENT_RE = /^(orch:[A-Za-z0-9._-]{1,64}|\d{8}-[0-9a-f]{6})$/;
-const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+export const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const APNS_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
 
 function obj(body: unknown): Record<string, unknown> {
@@ -131,13 +134,40 @@ export function parseAnswerBody(body: unknown): { answer: string } {
   return { answer: text(obj(body).answer, "answer", 2000) };
 }
 
-export function parseMissionBody(body: unknown): { requestId: string; target: string; text: string } {
+export function parseMissionBody(body: unknown): { requestId: string; target: string; text: string; attachments: string[] } {
   const b = obj(body);
   const requestId = text(b.requestId, "requestId", 64);
   if (!UUID_RE.test(requestId)) throw new HubError(400, "requestId invalide (UUID attendu)");
   const target = text(b.target, "target", 64);
   if (!NAME_RE.test(target)) throw new HubError(400, "target invalide");
-  return { requestId: requestId.toLowerCase(), target, text: text(b.text, "text", 4000) };
+  const attachments = parseAttachments(b.attachments);
+  const t = attachments.length && (b.text === undefined || b.text === "") ? "" : text(b.text, "text", 4000);
+  return { requestId: requestId.toLowerCase(), target, text: t, attachments };
+}
+
+function parseAttachments(v: unknown): string[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) throw new HubError(400, "attachments : liste attendue");
+  if (v.length > MAX_ATTACHMENTS) throw new HubError(400, `${MAX_ATTACHMENTS} images au plus`);
+  const ids = v.map((id) => {
+    if (typeof id !== "string" || !UUID_RE.test(id)) throw new HubError(400, "image invalide (UUID attendu)");
+    return id.toLowerCase();
+  });
+  return [...new Set(ids)];
+}
+
+/** The file extension of a JPEG or PNG, read from its first bytes; undefined for anything else. */
+export function imageExtension(b: Buffer): "jpg" | "png" | undefined {
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "jpg";
+  if (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "png";
+  return undefined;
+}
+
+/** The mission line typed into the agent's terminal: the text, then where the images are on the Mac. */
+export function missionWithImages(text: string, paths: string[]): string {
+  if (!paths.length) return text;
+  const list = `[Images jointes : ${paths.join(", ")}]`;
+  return text.trim() ? `${text} ${list}` : list;
 }
 
 export interface Device {
