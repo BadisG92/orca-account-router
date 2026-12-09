@@ -104,7 +104,7 @@ const { positionals, values: v } = parseArgs({
     task: { type: "string" },
     prompt: { type: "string" },
     "prompt-file": { type: "string" },
-    model: { type: "string", default: "sonnet" },
+    model: { type: "string", default: "opus" },
     size: { type: "string", default: "m" },
     account: { type: "string" },
     worktree: { type: "string" },
