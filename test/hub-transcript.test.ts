@@ -6,8 +6,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { apnsJwt, lineToPem, pemToLine } from "../src/apns.ts";
-import { dialogKeys, dialogOnScreen } from "../src/hub.ts";
-import { activityLine, findByPrompt, findBySessionId, lastMessages, pendingDialog, toolPhrase, turnEnd } from "../src/transcript.ts";
+import { dialogKeys, dialogOnScreen, lastTypedShows } from "../src/hub.ts";
+import {
+  activityLine,
+  findByPrompt,
+  findBySessionId,
+  lastApiError,
+  lastMessages,
+  modelLimit,
+  pendingDialog,
+  projectDirName,
+  toolPhrase,
+  turnEnd,
+} from "../src/transcript.ts";
 
 const line = (o: unknown) => `${JSON.stringify(o)}\n`;
 const user = (content: unknown, ts = "2026-12-08T10:00:00.000Z", extra = {}) => ({
@@ -183,6 +194,71 @@ test("transcript: found by session id or by the launch prompt", () => {
   assert.equal(findByPrompt(dir, now, "autre chose"), undefined);
 });
 
+test("transcript: briefs sharing a long header are told apart (regression: false « Bloqué » of 2026-12-09)", () => {
+  // Three agents launched in the same minute from one project: every brief starts with the same
+  // 300-character header. The oldest transcript (another agent, stopped on a Fable limit) used to
+  // be given to all three.
+  const dir = mkdtempSync(join(tmpdir(), "acr-hub-"));
+  const header = `## Sur le Mac (depuis le 9 décembre)\n${"Règles communes du projet. ".repeat(12)}\n\n`;
+  const make = (folder: string, name: string, brief: string, error?: string) => {
+    mkdirSync(join(dir, folder), { recursive: true });
+    const f = join(dir, folder, `${name}.jsonl`);
+    const end = error
+      ? { ...asst([{ type: "text", text: error }]), isApiErrorMessage: true, uuid: "err-1" }
+      : asst([{ type: "text", text: "ok" }]);
+    writeFileSync(f, line(user(brief)) + line(end));
+    return f;
+  };
+  const pilote = make(
+    projectDirName("/Users/b/ws/ink/pilote"),
+    "a",
+    `${header}Mission : pilote`,
+    "You've hit your Fable limit · resets 9pm (Europe/Paris). /model to switch models.",
+  );
+  const fauve = make(projectDirName("/Users/b/ws/ink/fauve"), "b", `${header}Mission : fauve`);
+  const bom = make(projectDirName("/Users/b/ws/ink/bom"), "c", `${header}Mission : bom`);
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal(findByPrompt(dir, now, `${header}Mission : fauve\n`), fauve, "whole prompt, not its first 200 characters");
+  assert.equal(findByPrompt(dir, now, `${header}Mission : bom`, { cwd: "/Users/b/ws/ink/bom" }), bom);
+  assert.equal(
+    findByPrompt(dir, now, `${header}Mission : fauve`, { cwd: "/Users/b/ws/ink/bom" }),
+    undefined,
+    "only the agent's own folder",
+  );
+  assert.equal(findByPrompt(dir, now, `${header}Mission : pilote`, { claimed: new Set([pilote]) }), undefined, "never twice");
+  assert.equal(turnEnd(fauve), null);
+  assert.equal(turnEnd(pilote), "blocked");
+  assert.equal(
+    projectDirName("/Users/badis/orca-workspaces/ink-slayer/fauve-dragon"),
+    "-Users-badis-orca-workspaces-ink-slayer-fauve-dragon",
+  );
+});
+
+test("model limit: a per-model limit names the model, the account's own limits do not", () => {
+  assert.equal(modelLimit("You've hit your Fable limit · resets 9pm (Europe/Paris). /model to switch models."), "Fable");
+  assert.equal(modelLimit("You've hit your Fable limit · resets Dec 10 at 9pm (Europe/Paris). /model to switch models."), "Fable");
+  assert.equal(modelLimit("You've hit your Opus limit · resets 3pm. /model to switch models."), "Opus");
+  assert.equal(modelLimit("You've hit your 5-hour limit · resets 8am (Europe/Paris)"), undefined);
+  assert.equal(modelLimit("You've hit your weekly limit · resets Dec 12. /model to switch models."), undefined);
+  assert.equal(modelLimit("You've hit your usage limit · /model to switch models"), undefined);
+  assert.equal(modelLimit("API Error: 529 overloaded"), undefined);
+
+  const { file } = transcript();
+  assert.equal(lastApiError(file), undefined);
+  writeFileSync(
+    file,
+    line({
+      ...asst([{ type: "text", text: "You've hit your Fable limit · resets 9pm. /model to switch models." }]),
+      isApiErrorMessage: true,
+      uuid: "u-9",
+    }) + line({ type: "api-request-route" }),
+    { flag: "a" },
+  );
+  assert.deepEqual(lastApiError(file), { text: "You've hit your Fable limit · resets 9pm. /model to switch models.", uuid: "u-9" });
+  writeFileSync(file, line(user("Limite Fable atteinte : tu es passé en Opus, reprends où tu en étais.")), { flag: "a" });
+  assert.equal(lastApiError(file), undefined, "an error followed by a new message is over");
+});
+
 test("apns: ES256 provider token verifies with the key", () => {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -227,4 +303,17 @@ test("transcript: pictures sent with SendUserFile, images only, resolved against
   );
   const last = lastMessages(file).at(-1);
   assert.deepEqual(last, { role: "assistant", text: "Planches", at: 1796724001, images: ["/a/board.png", "/proj/rel/cast.JPG"] });
+});
+
+test("screen: only the last typed line confirms /model and the resume line", () => {
+  const before = ["❯ /model opus", "  ⎿  Set model to Opus 5.5", "❯ Limite Fable atteinte : reprends", "⏺ REPRIS", "────", "❯ ", "────"];
+  assert.equal(lastTypedShows(before, "/model opus", "Set model to"), false, "an older confirmation does not count");
+  const typing = [...before.slice(0, 4), "❯ /model opus", "────", "❯ ", "────"];
+  assert.equal(lastTypedShows(typing, "/model opus", "Set model to"), false, "typed, not applied yet");
+  const applied = [...before.slice(0, 4), "❯ /model opus", "  ⎿  Set model to Opus 5.5 and saved", "────", "❯ ", "────"];
+  assert.equal(lastTypedShows(applied, "/model opus", "Set model to"), true);
+  assert.equal(
+    lastTypedShows([...applied.slice(0, 6), "❯ Limite Fable atteinte : tu es passé", "✶ Whisking…"], "Limite Fable atteinte"),
+    true,
+  );
 });

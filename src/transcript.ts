@@ -403,15 +403,60 @@ export function findBySessionId(projectsDir: string, sessionId: string): string 
 }
 
 /**
- * Transcript of an agent acr launched (its Claude session id is not known): a transcript created
- * after the launch (within 10 min) whose first user message starts like the agent's prompt.
+ * The text of the last API error that ended a turn (usage limit, overload…), with its entry id,
+ * or undefined when the last turn did not end on one.
  */
-export function findByPrompt(projectsDir: string, launchedAt: number, prompt: string): string | undefined {
+export function lastApiError(file: string): { text: string; uuid: string } | undefined {
+  const entries = tailLines(file, 256 * 1024);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.isSidechain) continue;
+    if (e.type === "user") return undefined;
+    if (e.type !== "assistant") continue;
+    if (e.isApiErrorMessage !== true) return undefined;
+    return { text: entryText(e)?.text ?? "", uuid: String(e.uuid ?? "") };
+  }
+  return undefined;
+}
+
+/**
+ * The model named by a per-model usage limit ("You've hit your Fable limit · resets 9pm. /model to
+ * switch models."), or undefined for any other error, including the account's own 5-hour or weekly
+ * limit, which no model switch gets around.
+ */
+export function modelLimit(errorText: string): string | undefined {
+  if (!errorText.includes("/model")) return undefined;
+  const m = /You've hit your ([A-Za-z][\w.]*(?: [\w.]+)?) limit/.exec(errorText);
+  if (!m || /hour|week|daily|usage|session/i.test(m[1])) return undefined;
+  return m[1];
+}
+
+/** Folder name Claude Code keeps a working directory's transcripts in (every non-alphanumeric is "-"). */
+export function projectDirName(cwd: string): string {
+  return cwd.replace(/[^a-zA-Z0-9]/g, "-");
+}
+
+/**
+ * Transcript of an agent acr launched (its Claude session id is not known): a transcript created
+ * after the launch (within 10 min) whose first user message is exactly the agent's prompt. Briefs
+ * of one project often share a long header, so a prefix is not enough. When the agent's working
+ * directory is known only its folder is searched. `claimed` holds transcripts already attributed to
+ * other agents: one transcript never belongs to two of them.
+ */
+export function findByPrompt(
+  projectsDir: string,
+  launchedAt: number,
+  prompt: string,
+  opts: { cwd?: string; claimed?: Set<string> } = {},
+): string | undefined {
   if (!existsSync(projectsDir)) return undefined;
-  const head = prompt.trim().slice(0, 200);
-  if (!head) return undefined;
+  const want = prompt.trim();
+  if (!want) return undefined;
+  const own = opts.cwd ? projectDirName(opts.cwd) : undefined;
+  // Very long paths are shortened by Claude Code: fall back to every folder when the guess is absent.
+  const dirs = own && existsSync(join(projectsDir, own)) ? [own] : readdirSync(projectsDir);
   const candidates: { file: string; born: number }[] = [];
-  for (const d of readdirSync(projectsDir)) {
+  for (const d of dirs) {
     const dir = join(projectsDir, d);
     let names: string[];
     try {
@@ -420,12 +465,12 @@ export function findByPrompt(projectsDir: string, launchedAt: number, prompt: st
       continue;
     }
     for (const n of names) {
-      if (!n.endsWith(".jsonl")) continue;
+      if (!n.endsWith(".jsonl") || opts.claimed?.has(join(dir, n))) continue;
       const st = statSync(join(dir, n));
       const born = st.birthtimeMs / 1000;
       if (born >= launchedAt - 10 && born <= launchedAt + 600) candidates.push({ file: join(dir, n), born });
     }
   }
   candidates.sort((a, b) => a.born - b.born);
-  return candidates.find((c) => firstUserText(c.file)?.startsWith(head))?.file;
+  return candidates.find((c) => firstUserText(c.file) === want)?.file;
 }

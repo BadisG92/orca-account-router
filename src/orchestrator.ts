@@ -182,6 +182,29 @@ export function desiredAccount(
   return recovered || !fallback ? orchId : current;
 }
 
+/**
+ * Model an agent moves to when its own model's usage limit is hit (the account is not full): Opus,
+ * or Sonnet when Opus itself is the limited one. Same account, same session: only `/model` changes.
+ */
+export function fallbackModel(limited: string): "opus" | "sonnet" {
+  return /opus/i.test(limited) ? "sonnet" : "opus";
+}
+
+const modelName = (m: string) => m.charAt(0).toUpperCase() + m.slice(1);
+
+/** Typed into the agent right after `/model <to>`, so it carries on with its task. */
+export function modelSwitchText(limited: string, to: string): string {
+  return `Limite ${limited} atteinte : tu es passé en ${modelName(to)}, reprends où tu en étais.`;
+}
+
+/** Typed into the orchestrator's session when acr switched one of its agents to another model. */
+export function modelSwitchNote(s: Session, limited: string, to: string): string {
+  return (
+    `[acr] L'agent « ${s.task} » (compte ${s.account}) a atteint sa limite ${limited} : ` +
+    `acr l'a passé en ${modelName(to)} (même compte, même session) et il reprend son travail. Rien à faire.`
+  );
+}
+
 /** Message typed into the orchestrator's session when one of its agents changes state. */
 export function notificationText(s: Session, state: string): string {
   const what = state === "done" ? "a terminé son tour" : "attend une réponse";

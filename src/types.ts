@@ -51,6 +51,7 @@ export interface Session {
   reason: string;
   terminal?: string; // Orca terminal handle, for terminal sessions
   paneKey?: string; // Orca pane key of that terminal (agent status events name panes this way)
+  cwd?: string; // that terminal's working directory (an Orca worktree): where its transcript is kept
   parent?: string; // Orca terminal handle of the orchestrator that launched it (gets notified)
 }
 

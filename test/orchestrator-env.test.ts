@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { envPrefix, followRoles, parseEnv } from "../src/orchestrator.ts";
+import { envPrefix, fallbackModel, followRoles, modelSwitchNote, modelSwitchText, parseEnv } from "../src/orchestrator.ts";
+import type { Session } from "../src/types.ts";
 
 test("envPrefix: plain values are quoted, keychain values are looked up at start", () => {
   assert.equal(envPrefix({}), "");
@@ -47,5 +48,16 @@ test("orchestrator command puts the env before claude, secret looked up, never i
   assert.match(
     cmd,
     /CLAUDE_CONFIG_DIR='\/c' TELEGRAM_STATE_DIR='\/h\/.config\/friday\/telegram' TELEGRAM_BOT_TOKEN="\$\(security find-generic-password -s 'friday-telegram' -w\)" claude /,
+  );
+});
+
+test("model limit: switch to Opus (Sonnet when Opus is the limited model), in French", () => {
+  assert.equal(fallbackModel("Fable"), "opus");
+  assert.equal(fallbackModel("Opus"), "sonnet");
+  assert.equal(modelSwitchText("Fable", "opus"), "Limite Fable atteinte : tu es passé en Opus, reprends où tu en étais.");
+  const s = { id: "x", task: "Fauve au dragon", account: "support" } as Session;
+  assert.match(
+    modelSwitchNote(s, "Fable", "opus"),
+    /« Fauve au dragon » \(compte support\) a atteint sa limite Fable : acr l'a passé en Opus \(même compte, même session\)/,
   );
 });

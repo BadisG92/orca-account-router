@@ -345,3 +345,19 @@ export function parseJournal(project: string, md: string, since: string): Journa
   }
   return out;
 }
+
+/**
+ * Does the last line typed into a Claude Code screen ("❯ text", not the empty input box) start with
+ * `typed`, followed later by a line holding `reply` when one is asked for?
+ */
+export function lastTypedShows(tail: string[], typed: string, reply?: string): boolean {
+  let at = -1;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (/^\s*❯\s+\S/.test(tail[i])) {
+      at = i;
+      break;
+    }
+  }
+  if (at < 0 || !tail[at].replace(/^\s*❯\s+/, "").startsWith(typed)) return false;
+  return !reply || tail.slice(at + 1).some((l) => l.includes(reply));
+}

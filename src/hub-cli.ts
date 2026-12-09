@@ -132,17 +132,18 @@ function projectsDir(): string {
   return join(cfg.accounts[0]?.configDir ?? join(HOME, ".claude"), "projects");
 }
 
-// Transcript of each acr agent, found once (a miss is retried after a minute).
+// Transcript of each acr agent, found once (a miss is retried after a minute). A transcript already
+// attributed to one agent is never given to another.
 const transcriptOf = new Map<string, string>();
 const missAt = new Map<string, number>();
 
-function agentTranscript(s: { id: string; ts: number }): string | undefined {
+function agentTranscript(s: { id: string; ts: number; cwd?: string }): string | undefined {
   const hit = transcriptOf.get(s.id);
   if (hit) return hit;
   if ((missAt.get(s.id) ?? 0) > now() - 60) return undefined;
   const promptFile = join(DATA, "prompts", `${s.id}.md`);
   const prompt = existsSync(promptFile) ? readFileSync(promptFile, "utf8") : "";
-  const f = prompt ? findByPrompt(projectsDir(), s.ts, prompt) : undefined;
+  const f = prompt ? findByPrompt(projectsDir(), s.ts, prompt, { cwd: s.cwd, claimed: new Set(transcriptOf.values()) }) : undefined;
   if (f) transcriptOf.set(s.id, f);
   else missAt.set(s.id, now());
   return f;

@@ -19,6 +19,7 @@ import {
 } from "./approvals.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
+import { lastTypedShows } from "./hub.ts";
 import { hubCommand } from "./hub-cli.ts";
 import {
   answerStartupScreens,
@@ -29,14 +30,17 @@ import {
   liveTerminals,
   newSessionId,
   orca,
-  paneKeyOf,
   parseEffort,
   runHeadless,
+  terminalPlace,
 } from "./launch.ts";
 import {
   desiredAccount,
+  fallbackModel,
   followRoles,
   loadOrchestrators,
+  modelSwitchNote,
+  modelSwitchText,
   newOrchestrator,
   notificationText,
   orchestratorAccount,
@@ -49,7 +53,7 @@ import { effectivePct, pick } from "./pick.ts";
 import { launchAllowed } from "./roles.ts";
 import { currentSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
-import { findByPrompt, findBySessionId, turnEnd } from "./transcript.ts";
+import { findByPrompt, findBySessionId, lastApiError, modelLimit, turnEnd } from "./transcript.ts";
 import type { Effort, PickRequest, Session, Size } from "./types.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
@@ -213,7 +217,7 @@ function cmdLaunch(headless: boolean): void {
     title: `[${r.account.id}] ${task}`.slice(0, 60),
     worktree: (v.worktree as string) ?? `path:${req.project}`,
   });
-  session.paneKey = session.terminal ? paneKeyOf(session.terminal) : undefined;
+  if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
   logSession(session);
   refresh();
   const trust = session.terminal ? answerStartupScreens(session.terminal, isTrusted(req.project, loadConfig().trustedRoots)) : "ready";
@@ -391,31 +395,102 @@ function notifyAgentParent(): Record<string, unknown> {
     writeAgentState(session.id, state, now()); // shown on the phone dashboard
   else recordOrchestratorState(state);
   if (state !== "done" && state !== "waiting" && state !== "blocked") return event;
-  if (!session?.parent || !session.terminal) return event;
+  if (!session?.terminal) return event;
   // Orca reports "done" for a new agent as soon as Claude Code starts, before its first turn,
   // and can report it while a turn is still running: only a turn the transcript shows as closed
   // is reported as done (an API error such as a usage limit is reported as blocked).
   let told = state;
+  let transcript: string | undefined;
   if (state === "done") {
     const end = confirmedTurnEnd(session, v.session as string | undefined);
     if (!end) return { ...event, outcome: "skipped: turn not closed in the transcript" };
-    told = end;
+    told = end.end;
+    transcript = end.file;
   }
+  if (told === "blocked") {
+    const switched = switchModelOnLimit(session, transcript ?? findTranscript(session, v.session as string | undefined));
+    // Switched (or already handled): nothing more to tell. A failed switch is reported as blocked.
+    if (switched && !String(switched.outcome).startsWith("failed")) return { ...event, ...switched };
+    if (switched) Object.assign(event, { switch: switched });
+  }
+  if (!session.parent) return event;
   if (!liveTerminals().has(session.parent)) return { ...event, outcome: "skipped: parent gone" };
   // One message per agent and state change: Orca can repeat a status. Under a lock: concurrent
   // acr notify would each read, change and write the marks, and lose one another's.
-  const file = join(DATA, "notified.json");
   const key = told === "done" ? "done" : "waiting";
-  const fresh = withLock(file, () => {
-    const seen = readNotified(file);
-    if (seen[session.id] === key) return false;
-    seen[session.id] = key;
-    writeAtomic(file, JSON.stringify(seen));
-    return true;
-  });
-  if (!fresh) return { ...event, outcome: "skipped: already told" };
+  if (!markOnce(session.id, key)) return { ...event, outcome: "skipped: already told" };
   orca(["terminal", "send", "--terminal", session.parent, "--text", notificationText(session, told), "--enter"]);
   return { ...event, outcome: `told ${told}` };
+}
+
+const NOTIFIED = join(DATA, "notified.json");
+
+/** Records `value` under `key` in notified.json; false when it was already there (told before) or the lock timed out. */
+function markOnce(key: string, value: string): boolean {
+  const fresh = withLock(NOTIFIED, () => {
+    const seen = readNotified(NOTIFIED);
+    if (seen[key] === value) return false;
+    seen[key] = value;
+    writeAtomic(NOTIFIED, JSON.stringify(seen));
+    return true;
+  });
+  return fresh === true;
+}
+
+/**
+ * When the agent stopped on its own model's usage limit ("You've hit your Fable limit … /model to
+ * switch models"), switch it to another model in place: `/model opus` typed into its session, then
+ * a line telling it to carry on. Same account and same session, so no account is switched in an
+ * active session. Once per error. The account's own 5-hour or weekly limit is left alone (the caller
+ * notifies, as for any blocked agent). Returns the outcome, or undefined when it does not apply.
+ */
+function switchModelOnLimit(s: Session, transcript: string | undefined): Record<string, unknown> | undefined {
+  const err = transcript ? lastApiError(transcript) : undefined;
+  const limited = err ? modelLimit(err.text) : undefined;
+  if (!err || !limited || !s.terminal) return undefined;
+  const to = fallbackModel(limited);
+  const switchedFrom = { limit: limited, to };
+  if (!markOnce(`${s.id}:model`, err.uuid || err.text))
+    return { ...switchedFrom, outcome: "skipped: model already switched for this error" };
+  const live = liveTerminals();
+  if (!live.has(s.terminal)) return { ...switchedFrom, outcome: "skipped: agent terminal gone" };
+  // Claude Code drops a line typed in the second or two after it handled a local command such as
+  // /model: each line is checked on screen and typed again when it did not land.
+  if (!typeAndConfirm(s.terminal, `/model ${to}`, "Set model to"))
+    return { ...switchedFrom, outcome: "failed: /model not confirmed on screen" };
+  const text = modelSwitchText(limited, to);
+  if (!typeAndConfirm(s.terminal, text)) return { ...switchedFrom, outcome: `failed: now ${to}, but the resume line did not land` };
+  const parentTold = !!s.parent && live.has(s.parent);
+  if (parentTold && s.parent) orca(["terminal", "send", "--terminal", s.parent, "--text", modelSwitchNote(s, limited, to), "--enter"]);
+  return { ...switchedFrom, outcome: `switched model: ${limited} limit, now ${to}`, parentTold };
+}
+
+/** Types `text` into the terminal, up to 3 times, until the screen shows it typed (and `reply` after it). */
+function typeAndConfirm(terminal: string, text: string, reply?: string): boolean {
+  for (let i = 0; i < 3; i++) {
+    orca(["terminal", "send", "--terminal", terminal, "--text", text, "--enter"]);
+    if (screenShows(terminal, text.slice(0, 40), 4000, reply)) return true;
+  }
+  return false;
+}
+
+/**
+ * Waits (polling every 300 ms, at most `timeoutMs`) until the last line typed into Claude Code
+ * ("❯ …" above the empty input box) starts with `typed` and, when given, a later line holds `reply`.
+ * Looking at the last typed line only, an older confirmation still on screen is not taken for a new one.
+ */
+function screenShows(terminal: string, typed: string, timeoutMs: number, reply?: string): boolean {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const tail: string[] = orca(["terminal", "read", "--terminal", terminal, "--screen"]).terminal?.tail ?? [];
+      if (lastTypedShows(tail, typed, reply)) return true;
+    } catch {
+      // terminal unreadable for a moment: try again until the deadline
+    }
+    if (Date.now() > deadline) return false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  }
 }
 
 function readNotified(file: string): Record<string, string> {
@@ -432,21 +507,26 @@ function readNotified(file: string): Record<string, string> {
  * waits up to ~3 s for it. Without a transcript (not found), falls back to the terminal being idle
  * once the agent is over a minute old.
  */
-function confirmedTurnEnd(s: Session, claudeSession: string | undefined): "done" | "blocked" | undefined {
-  const projects = join(loadConfig().accounts[0]?.configDir ?? join(HOME, ".claude"), "projects");
-  const promptFile = join(DATA, "prompts", `${s.id}.md`);
-  const find = () =>
-    (claudeSession && findBySessionId(projects, claudeSession)) ||
-    (existsSync(promptFile) ? findByPrompt(projects, s.ts, readFileSync(promptFile, "utf8")) : undefined);
+function confirmedTurnEnd(s: Session, claudeSession: string | undefined): { end: "done" | "blocked"; file?: string } | undefined {
   for (let i = 0; i < 7; i++) {
-    const f = find();
+    const f = findTranscript(s, claudeSession);
     if (!f) break;
     const end = turnEnd(f);
-    if (end) return end;
+    if (end) return { end, file: f };
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
   }
-  if (find()) return undefined;
-  return now() - s.ts > 60 && s.terminal && isIdle(s.terminal) ? "done" : undefined;
+  if (findTranscript(s, claudeSession)) return undefined;
+  return now() - s.ts > 60 && s.terminal && isIdle(s.terminal) ? { end: "done" } : undefined;
+}
+
+/** The agent's transcript: by its Claude session id when Orca gave it, else by its launch prompt. */
+function findTranscript(s: Session, claudeSession: string | undefined): string | undefined {
+  const projects = join(loadConfig().accounts[0]?.configDir ?? join(HOME, ".claude"), "projects");
+  const promptFile = join(DATA, "prompts", `${s.id}.md`);
+  return (
+    (claudeSession && findBySessionId(projects, claudeSession)) ||
+    (existsSync(promptFile) ? findByPrompt(projects, s.ts, readFileSync(promptFile, "utf8"), { cwd: s.cwd }) : undefined)
+  );
 }
 
 /** Status of an orchestrator's own terminal (not a delegated agent), for the phone dashboard. */

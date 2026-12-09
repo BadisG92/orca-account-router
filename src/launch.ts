@@ -90,13 +90,16 @@ export function launchTerminal(opts: {
   return result?.terminal?.handle ?? result?.handle ?? "";
 }
 
-/** Orca's pane key ("<tabId>:<leafId>") of a terminal handle, as agent status events name it. */
-export function paneKeyOf(handle: string): string | undefined {
+/**
+ * Where an Orca terminal lives: its pane key ("<tabId>:<leafId>", as agent status events name it)
+ * and its worktree folder (the agent's working directory, where its transcript is kept).
+ */
+export function terminalPlace(handle: string): { paneKey?: string; cwd?: string } {
   try {
     const t = (orca(["terminal", "list"]).terminals ?? []).find((x: { handle: string }) => x.handle === handle);
-    return t ? `${t.tabId}:${t.leafId}` : undefined;
+    return t ? { paneKey: `${t.tabId}:${t.leafId}`, cwd: t.worktreePath || undefined } : {};
   } catch {
-    return undefined;
+    return {};
   }
 }
 
