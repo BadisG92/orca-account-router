@@ -118,7 +118,8 @@ export const NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const APPROVAL_RE = /^q-[0-9a-f]{6}$/;
 export const AGENT_RE = /^(orch:[A-Za-z0-9._-]{1,64}|\d{8}-[0-9a-f]{6})$/;
 export const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-const APNS_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
+// Device tokens are 32 bytes; Live Activity tokens are longer (128 bytes seen on the simulator).
+const APNS_TOKEN_RE = /^[0-9a-fA-F]{64,512}$/;
 
 function obj(body: unknown): Record<string, unknown> {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new HubError(400, "corps JSON attendu");
