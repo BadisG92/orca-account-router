@@ -178,6 +178,15 @@ export function createHubServer(deps: HubDeps): Server {
   let lastSentAt = 0;
   let timers: NodeJS.Timeout[] = [];
 
+  /** Where the uploaded images are on the Mac; 400 when one is gone (the app uploads it again). */
+  function uploadPaths(ids: string[]): string[] {
+    return ids.map((id) => {
+      const p = deps.uploadPath(id);
+      if (!p) throw new HubError(400, "image introuvable sur le Mac : renvoie-la");
+      return p;
+    });
+  }
+
   const actionId = () => `hub-${randomBytes(4).toString("hex")}`;
 
   /** Run an action, log it in the HUD log (applied or refused), answer {ok, note}. */
@@ -311,17 +320,13 @@ export function createHubServer(deps: HubDeps): Server {
       if (ans) {
         const id = ans[1];
         if (!APPROVAL_RE.test(id)) throw new HubError(400, "identifiant de question invalide");
-        const { answer } = parseAnswerBody(await readBody(req));
+        const body = parseAnswerBody(await readBody(req));
+        const answer = missionWithImages(body.answer, uploadPaths(body.attachments));
         return action(res, actionId(), "answer", id, () => deps.answer(id, answer));
       }
       if (path === "/v1/missions") {
         const m = parseMissionBody(await readBody(req));
-        const paths = m.attachments.map((id) => {
-          const p = deps.uploadPath(id);
-          if (!p) throw new HubError(400, "image introuvable sur le Mac : renvoie-la");
-          return p;
-        });
-        const line = missionWithImages(m.text, paths);
+        const line = missionWithImages(m.text, uploadPaths(m.attachments));
         const done = deps.hudLog().find((r) => r.id === m.requestId && r.ok);
         if (done) return send(res, 200, { ok: true, note: `déjà appliquée : ${done.note}` });
         if (inFlight.has(m.requestId)) throw new HubError(409, "mission déjà en cours d'envoi");

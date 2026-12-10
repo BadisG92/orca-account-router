@@ -13,6 +13,7 @@ let peer: Peer | undefined;
 let pairing: PairState = { claimed: false, allowed: ["iphone-13-pro"] };
 const hud: HudResult[] = [];
 const typed: string[] = [];
+const answered: string[] = [];
 const uploads = new Map<string, { ext: string; size: number }>();
 const devices: unknown[] = [];
 const activityTokens: unknown[] = [];
@@ -68,9 +69,10 @@ const server = createHubServer({
         }
       : undefined,
   journal: async () => ({ actions: [], entries: [], proposals: [] }),
-  answer: (id) => {
+  answer: (id, text) => {
     if (id === "q-000000") throw new HubError(409, "déjà répondu");
     if (id !== "q-abc123") throw new HubError(404, "inconnue");
+    answered.push(`${id}: ${text}`);
     return "réponse transmise à ryze";
   },
   mission: (target, text) => {
@@ -294,6 +296,13 @@ test("uploads: JPEG/PNG only, by uuid, then attached to a mission", async () => 
   const tooMany = { ...body, requestId: "0e0f2b3c-1111-4222-8333-dddddddddddd", attachments: Array(5).fill(id) };
   assert.equal((await call("POST", "/v1/missions", tooMany)).status, 400);
   assert.equal((await call("POST", "/v1/missions", { ...photoOnly, attachments: [] })).status, 400);
+
+  // An answer carries photos the same way.
+  assert.equal((await call("POST", "/v1/approvals/q-abc123/answer", { answer: "Celle-ci", attachments: [id] })).status, 200);
+  assert.equal(answered.at(-1), `q-abc123: Celle-ci [Images jointes : /up/${id}.jpg]`);
+  assert.equal((await call("POST", "/v1/approvals/q-abc123/answer", { attachments: [id] })).status, 200);
+  assert.equal(answered.at(-1), `q-abc123: [Images jointes : /up/${id}.jpg]`);
+  assert.equal((await call("POST", "/v1/approvals/q-abc123/answer", { answer: "x", attachments: unknown.attachments })).status, 400);
 });
 
 test("orchestrators: stop/restart only when idle (restart also when stopped)", async () => {

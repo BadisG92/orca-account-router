@@ -132,8 +132,12 @@ function text(v: unknown, field: string, max: number): string {
   return v;
 }
 
-export function parseAnswerBody(body: unknown): { answer: string } {
-  return { answer: text(obj(body).answer, "answer", 2000) };
+/** An answer: its text, and the photos Badis joined to it (uploaded first, like a mission's). */
+export function parseAnswerBody(body: unknown): { answer: string; attachments: string[] } {
+  const b = obj(body);
+  const attachments = parseAttachments(b.attachments);
+  const answer = attachments.length && (b.answer === undefined || b.answer === "") ? "" : text(b.answer, "answer", 1500);
+  return { answer, attachments };
 }
 
 export function parseChooseBody(body: unknown): { pending: string; choice: number } {

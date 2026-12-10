@@ -77,8 +77,18 @@ test("pairing: allowed node of the same user, while open", () => {
 });
 
 test("validation: bodies", () => {
-  assert.deepEqual(parseAnswerBody({ answer: "oui" }), { answer: "oui" });
-  for (const b of [undefined, null, [], "oui", {}, { answer: "" }, { answer: 3 }, { answer: "x".repeat(2001) }]) {
+  assert.deepEqual(parseAnswerBody({ answer: "oui" }), { answer: "oui", attachments: [] });
+  for (const b of [
+    undefined,
+    null,
+    [],
+    "oui",
+    {},
+    { answer: "" },
+    { answer: 3 },
+    { answer: "x".repeat(1501) },
+    { answer: "", attachments: [] },
+  ]) {
     assert.equal(
       status(() => parseAnswerBody(b)),
       400,
