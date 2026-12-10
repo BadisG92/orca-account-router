@@ -330,6 +330,16 @@ export type HubSnapshot = Omit<Snapshot, "orchestrators" | "agents"> & {
 };
 
 /** What decides an SSE push: everything but the timestamp and the Mac's ever-moving numbers. */
+/** What the phone must hear at once: decisions, states, dialogs, actions; not activity lines or usage. */
+export function urgentKey(s: HubSnapshot): string {
+  const calm = (x: object) => {
+    const { activity: _a, last: _l, ...rest } = x as Record<string, unknown>;
+    return rest;
+  };
+  const urgent = { approvals: s.approvals, orchestrators: s.orchestrators.map(calm), agents: s.agents.map(calm), hud: s.hud };
+  return createHash("sha256").update(JSON.stringify(urgent)).digest("hex");
+}
+
 export function changeKey(s: HubSnapshot): string {
   const { ts: _ts, system, history: _h, ...rest } = s;
   const sys = system ? [Math.round((system.mem.used / system.mem.total) * 20), system.mem.pressure, Math.round(system.cpu.pct / 10)] : null;

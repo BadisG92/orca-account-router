@@ -3,8 +3,10 @@ import { test } from "node:test";
 import type { Approval } from "../src/approvals.ts";
 import {
   apnsDisposition,
+  changeKey,
   checkAnswerable,
   HubError,
+  type HubSnapshot,
   orchestratorGuard,
   PRIVATE_BODY,
   pairingDecision,
@@ -18,6 +20,7 @@ import {
   tokenMatches,
   toPush,
   upsertDevice,
+  urgentKey,
 } from "../src/hub.ts";
 
 const status = (fn: () => unknown) => {
@@ -207,4 +210,25 @@ test("journal: entries of the last days", () => {
   assert.deepEqual(parseJournal("p", md, "2026-12-02"), [
     { project: "p", date: "2026-12-08 14:24", markdown: "## 2026-12-08 14:24 — B\n- fait" },
   ]);
+});
+
+test("urgentKey: activity lines and times move nothing urgent; a state or a decision does", () => {
+  const base = {
+    ts: 1,
+    approvals: [],
+    orchestrators: [{ id: "orch:a", project: "a", state: "working", activity: "lit un fichier" }],
+    agents: [{ id: "x", project: "a", state: "working", activity: "compile", last: 10 }],
+    hud: [],
+  } as unknown as HubSnapshot;
+  const moved = structuredClone(base) as unknown as {
+    orchestrators: { activity: string; state: string }[];
+    agents: { activity: string; last: number }[];
+  };
+  moved.orchestrators[0].activity = "écrit un test";
+  moved.agents[0].activity = "teste";
+  moved.agents[0].last = 20;
+  assert.equal(urgentKey(moved as unknown as HubSnapshot), urgentKey(base));
+  assert.notEqual(changeKey(moved as unknown as HubSnapshot), changeKey(base));
+  moved.orchestrators[0].state = "waiting";
+  assert.notEqual(urgentKey(moved as unknown as HubSnapshot), urgentKey(base));
 });

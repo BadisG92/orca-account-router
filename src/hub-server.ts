@@ -4,6 +4,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { gzipSync } from "node:zlib";
 import {
   AGENT_RE,
   API_VERSION,
@@ -28,6 +29,7 @@ import {
   parseMissionBody,
   tokenMatches,
   UUID_RE,
+  urgentKey,
 } from "./hub.ts";
 import type { HudResult } from "./hud.ts";
 import type { Pending, TextMessage } from "./transcript.ts";
@@ -73,17 +75,22 @@ export interface HubDeps {
   log: (line: string) => void;
   now: () => number;
   pollMs?: number; // how often SSE checks for a new snapshot (default 5 s)
+  calmMs?: number; // least time between two frames that only move activity lines (default 20 s)
   pingMs?: number; // SSE keep-alive comment (default 15 s)
 }
 
 const MAX_SSE_CLIENTS = 8;
 
 function send(res: ServerResponse, status: number, body: unknown): void {
-  const data = JSON.stringify(body);
+  const json = JSON.stringify(body);
+  // A snapshot or a conversation is 15-45 KB of JSON: gzipped about a sixth, for the phone's battery and data.
+  const gzip = json.length >= 1024 && /\bgzip\b/.test(String(res.req?.headers["accept-encoding"] ?? ""));
+  const data = gzip ? gzipSync(json) : json;
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(data),
     "cache-control": "no-store",
+    ...(gzip ? { "content-encoding": "gzip", vary: "accept-encoding" } : {}),
   });
   res.end(data);
 }
@@ -130,6 +137,7 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
 export function createHubServer(deps: HubDeps): Server {
   const pollMs = deps.pollMs ?? 5000;
   const pingMs = deps.pingMs ?? 15_000;
+  const calmMs = deps.calmMs ?? 20_000;
   const clients = new Set<ServerResponse>();
   const inFlight = new Set<string>(); // mission requestIds being applied
   const sentImages = new Map<string, string>(); // image id -> path, filled when a conversation is read
@@ -158,9 +166,11 @@ export function createHubServer(deps: HubDeps): Server {
       ...s,
       approvals: s.approvals.map(({ images, ...a }) => (images?.length ? { ...a, images: images.map(imageRef) } : a)),
     };
-    return { key: changeKey(s), snap };
+    return { key: changeKey(s), urgent: urgentKey(s), snap };
   }
   let lastKey = "";
+  let lastUrgent = "";
+  let lastSentAt = 0;
   let timers: NodeJS.Timeout[] = [];
 
   const actionId = () => `hub-${randomBytes(4).toString("hex")}`;
@@ -183,9 +193,13 @@ export function createHubServer(deps: HubDeps): Server {
   // --- SSE ---
   async function broadcast(force = false): Promise<void> {
     if (!clients.size) return;
-    const { key, snap } = await appSnapshot();
+    const { key, urgent, snap } = await appSnapshot();
     if (!force && key === lastKey) return;
+    // Only activity lines moved: at most one frame per calmMs. A decision, a state or an action goes at once.
+    if (!force && urgent === lastUrgent && Date.now() - lastSentAt < calmMs) return;
     lastKey = key;
+    lastUrgent = urgent;
+    lastSentAt = Date.now();
     const frame = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`;
     for (const c of clients) c.write(frame);
   }
@@ -207,10 +221,12 @@ export function createHubServer(deps: HubDeps): Server {
 
   async function events(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (clients.size >= MAX_SSE_CLIENTS) throw new HubError(409, "trop de connexions ouvertes");
-    const { key, snap } = await appSnapshot();
+    const { key, urgent, snap } = await appSnapshot();
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive" });
     res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
     lastKey = key;
+    lastUrgent = urgent;
+    lastSentAt = Date.now();
     clients.add(res);
     startTimers();
     req.on("close", () => {
