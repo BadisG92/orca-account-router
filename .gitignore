@@ -26,3 +26,6 @@ DerivedData/
 .orca/
 node_modules/
 plugin/.orca
+
+# Dependencies (pnpm install; worktrees link to the main checkout's)
+node_modules
