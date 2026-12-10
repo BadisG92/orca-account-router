@@ -67,7 +67,7 @@ const CPU_FILE = join(DATA, "cpu.json");
 const CPU_MIN_WINDOW = 1000; // a younger reading is reused: too short a window is noise
 const CPU_MAX_WINDOW = 10 * 60_000; // an older one says nothing about "now"
 
-function cpuTicks(): Omit<CpuReading, "pct"> {
+export function cpuTicks(): Omit<CpuReading, "pct"> {
   let busy = 0;
   let idle = 0;
   for (const { times } of cpus()) {
@@ -113,32 +113,67 @@ function cpuPct(): number {
   return pct;
 }
 
+/**
+ * Share of CPU time left idle over the next `ms` (all cores), as `top`'s « idle » reads it: both
+ * come from the kernel's per-core tick counters. Unlike the load average, booted simulators that
+ * wait do not count. Blocks for `ms`.
+ */
+export function cpuIdleNow(ms = 1000): number {
+  const start = cpuTicks();
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const busy = cpuBetween(start, cpuTicks());
+  return busy === undefined ? 100 : 100 - busy;
+}
+
+// --- memory pressure and swap -----------------------------------------------------------------
+
+export type Pressure = SystemStats["mem"]["pressure"];
+
+/** kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical. */
+export function pressureOf(level: string): Pressure | undefined {
+  const n = Number(level.trim());
+  if (!Number.isInteger(n) || n < 1) return undefined;
+  return n >= 4 ? "critical" : n >= 2 ? "warn" : "normal";
+}
+
+/** Swap used, in bytes, from vm.swapusage ("total = 5120.00M  used = 4256.38M  free = …"). */
+export function swapOf(line: string): number | undefined {
+  const m = /used = ([\d.]+[KMGT]?)/.exec(line);
+  return m ? Math.round(parseSize(m[1])) : undefined;
+}
+
+/** Memory pressure and swap, each read on its own: one failing sysctl does not lose the other. */
+export function memState(): { pressure: Pressure; swap: number } {
+  const read = (key: string) => {
+    try {
+      return run("/usr/sbin/sysctl", ["-n", key]);
+    } catch {
+      return "";
+    }
+  };
+  const pressure = pressureOf(read("kern.memorystatus_vm_pressure_level"));
+  const swap = swapOf(read("vm.swapusage"));
+  if (!pressure || swap === undefined) throw new Error("sysctl gave no memory pressure or swap");
+  return { pressure, swap };
+}
+
 // --- quick stats ------------------------------------------------------------------------------
 
 export type QuickStats = Pick<SystemStats, "mem" | "cpu" | "disk" | "bootAt">;
 
 export function quickStats(): QuickStats {
-  // One line per key, in this order.
-  const [level, swapLine, bootLine] = run("/usr/sbin/sysctl", [
-    "-n",
-    "kern.memorystatus_vm_pressure_level",
-    "vm.swapusage",
-    "kern.boottime",
-  ])
-    .trim()
-    .split("\n");
-  const swap = parseSize(/used = ([\d.]+M)/.exec(swapLine)?.[1] ?? "0");
   const disk = statfsSync("/System/Volumes/Data"); // what `df` prints: size, and space free for the user
+  let bootAt = 0;
+  try {
+    bootAt = Number(/sec = (\d+)/.exec(run("/usr/sbin/sysctl", ["-n", "kern.boottime"]))?.[1] ?? 0);
+  } catch {
+    // shown as unknown
+  }
   return {
-    mem: {
-      total: totalmem(),
-      used: memUsed(run("/usr/bin/vm_stat", [])),
-      pressure: Number(level) >= 4 ? "critical" : Number(level) >= 2 ? "warn" : "normal",
-      swap: Math.round(swap),
-    },
+    mem: { total: totalmem(), used: memUsed(run("/usr/bin/vm_stat", [])), ...memState() },
     cpu: { pct: cpuPct(), cores: cpus().length, load: Math.round(loadavg()[0] * 100) / 100 },
     disk: { total: disk.blocks * disk.bsize, free: disk.bavail * disk.bsize },
-    bootAt: Number(/sec = (\d+)/.exec(bootLine)?.[1] ?? 0),
+    bootAt,
   };
 }
 
@@ -181,7 +216,20 @@ export function appMemory(top: string, ps: string): AppMemory {
   return { claudeProcs, apps: apps.map((a) => ({ ...a, bytes: Math.round(a.bytes) })) };
 }
 
-/** Everything. Pass the app memory when it is already known, or it is read now (~0.5 s). */
-export function systemStats(apps: AppMemory = readAppMemory()): SystemStats {
-  return { ...quickStats(), claudeProcs: apps.claudeProcs, apps: apps.apps };
+/**
+ * Everything. Pass the app memory when it is already known (null: unknown, e.g. `top` timed out
+ * under load: no app list, the rest is still read), or it is read now (~0.5 s).
+ */
+export function systemStats(apps: AppMemory | null = readAppMemory()): SystemStats {
+  const known = apps ?? { claudeProcs: claudeCount(), apps: [] };
+  return { ...quickStats(), claudeProcs: known.claudeProcs, apps: known.apps };
+}
+
+/** Number of Claude Code processes, from `ps` alone (fast, unlike top). */
+function claudeCount(): number {
+  try {
+    return appMemory("", run(...PS)).claudeProcs;
+  } catch {
+    return 0;
+  }
 }

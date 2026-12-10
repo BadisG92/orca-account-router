@@ -7,6 +7,7 @@
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { liveItems, loadQueue, pidAlive } from "./admission.ts";
 import { agentTranscript, checkStates, orchTranscript } from "./agent-state.ts";
 import { loadApprovals, loadRoles, pendingApprovals, withLock } from "./approvals.ts";
 import type { FableWeek } from "./fable.ts";
@@ -112,7 +113,7 @@ export interface Snapshot {
     task: string;
     model: string;
     mode: string;
-    state: string; // working | waiting | done | ended | subtask | from-orca
+    state: string; // working | waiting | done | ended | subtask | from-orca | queued (waiting for the Mac to have room)
     last: number; // last status change Orca reported (end time, roughly, once ended)
     reason: string;
     parent: boolean;
@@ -127,7 +128,7 @@ export function buildSnapshot(
   orchestrators: Orchestrator[],
   live: Set<string>,
   now: number,
-  memory?: AppMemory, // per-app memory when already known; read now (~0.5 s) otherwise
+  memory?: AppMemory | null, // per-app memory when already known (null: unknown); read now (~0.5 s) when undefined
 ): Snapshot {
   const agentStates = readAgentStates();
   const recent = sessions.filter((s) => s.ts > now - 48 * 3600).slice(-80);
@@ -194,10 +195,29 @@ export function buildSnapshot(
       .slice(-8)
       .reverse(),
     jarvis: !!loadRoles().jarvis && live.has(loadRoles().jarvis as string),
-    agents: agents.reverse(),
+    // Launches waiting for the Mac to have room (admission.ts), newest first like the agents: « en file ».
+    agents: [...queuedAgents(orchestrators), ...agents.reverse()],
     history: history(now),
     system: attempt(() => systemStats(memory)),
   };
+}
+
+function queuedAgents(orchestrators: Orchestrator[]): Snapshot["agents"] {
+  return liveItems(loadQueue(), pidAlive)
+    .reverse()
+    .map((q) => ({
+      id: q.id,
+      ts: q.ts,
+      project: orchestrators.find((o) => o.project === q.project)?.name ?? q.project.split("/").pop() ?? q.project,
+      account: "", // chosen when it starts
+      task: q.task,
+      model: q.model,
+      mode: q.mode,
+      state: "queued",
+      last: q.ts,
+      reason: q.reason,
+      parent: !!q.parent,
+    }));
 }
 
 /**
@@ -209,14 +229,7 @@ export async function currentSnapshot(): Promise<Snapshot> {
   const sessions = readSessions();
   const now = Math.floor(Date.now() / 1000);
   const orchestrators = loadOrchestrators();
-  const built = buildSnapshot(
-    accountStates(loadConfig(), sessions),
-    sessions,
-    orchestrators,
-    new Set(f.terminals),
-    now,
-    f.memory ?? undefined,
-  );
+  const built = buildSnapshot(accountStates(loadConfig(), sessions), sessions, orchestrators, new Set(f.terminals), now, f.memory);
   // Orca can miss the end of a turn: a "working" agent whose transcript closed its turn is shown done.
   const byId = new Map(sessions.map((x) => [x.id, x]));
   const snap = checkStates(
@@ -230,6 +243,5 @@ export async function currentSnapshot(): Promise<Snapshot> {
       return o ? orchTranscript(o) : undefined;
     },
   );
-  if (!f.memory) snap.system = undefined; // top failed: no Mac stats rather than a slow second try
   return snap;
 }

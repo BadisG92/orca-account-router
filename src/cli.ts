@@ -1,7 +1,23 @@
-import { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { applyAnswer, typeInto } from "./actions.ts";
+import {
+  admission,
+  liveItems,
+  loadQueue,
+  nextToStart,
+  pidAlive,
+  QUEUE_PROMPTS,
+  type Queued,
+  readLoad,
+  replayArgs,
+  replayEnv,
+  START_GAP,
+  savePrompt,
+  updateQueue,
+} from "./admission.ts";
 import {
   type Answerer,
   type Approval,
@@ -99,6 +115,7 @@ const { positionals, values: v } = parseArgs({
     "key-id": { type: "string" },
     team: { type: "string" },
     replaces: { type: "string" },
+    wait: { type: "boolean", default: false },
   },
 });
 
@@ -181,12 +198,18 @@ function cmdStatus(): void {
   const states = accountStates(cfg, sessions);
   const live = liveTerminals();
   writeDashboard(states, sessions, live);
+  const queue = loadQueue();
   if (v.json) {
-    console.log(readFileSync(`${CONFIG_FILE.replace(/accounts\.json$/, "")}dashboard.json`, "utf8"));
+    const dash = JSON.parse(readFileSync(`${CONFIG_FILE.replace(/accounts\.json$/, "")}dashboard.json`, "utf8"));
+    console.log(JSON.stringify({ ...dash, queue }, null, 2));
     return;
   }
   console.log(readFileSync(`${CONFIG_FILE.replace(/accounts\.json$/, "")}DASHBOARD.md`, "utf8"));
+  if (queue.length) console.log(`## En file (${queue.length})\n${queue.map(queueLine).join("\n")}`);
 }
+
+const queueLine = (q: Queued) =>
+  `- ${q.id} « ${q.task} » (${q.project.split("/").pop()}, ${q.mode}) depuis ${new Date(q.ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })} : ${q.reason}`;
 
 function cmdPick(): void {
   const effort = effortOption();
@@ -204,6 +227,18 @@ function cmdLaunch(headless: boolean): void {
   if (!allowed.ok) fail(allowed.reason);
   const task = (v.task as string) ?? fail("--task is required (a short title)");
   const prompt = promptText();
+  // Admission: no new agent while the Mac is saturated (admission.ts). A replay from the queue was
+  // already admitted by `acr queue drain`; --force (Badis) skips the check.
+  const fromQueue = process.env.ACR_FROM_QUEUE;
+  delete process.env.ACR_FROM_QUEUE; // never passed on to the agent
+  if (!v.force && !fromQueue) {
+    const wait = waitReason();
+    if (wait && !headless) {
+      queueLaunch(req, task, prompt, wait);
+      return;
+    }
+    if (wait) waitInQueue(req, task, prompt, wait);
+  }
   const r = choose(req, true);
   if (!r.ok) fail(`refused: ${r.reason}`);
   if (!r.ok) return;
@@ -248,6 +283,191 @@ function cmdLaunch(headless: boolean): void {
   if (trust === "timeout") console.error(`acr: could not confirm the agent started; check terminal ${session.terminal}`);
   if (v.json) console.log(JSON.stringify({ ...session, trust }));
   else console.log(`${id} on ${r.account.id} (${r.reason}); terminal ${session.terminal || "?"}`);
+}
+
+// --- admission queue (admission.ts) ------------------------------------------------------
+
+const CLI = import.meta.filename;
+const DRAINER = join(DATA, "queue.drainer"); // pid of the running `acr queue drain --wait`
+const sleepMs = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Why a new launch must wait now, or undefined: launches already queued go first, then the Mac's load. */
+function waitReason(): string | undefined {
+  const waiting = liveItems(loadQueue(), pidAlive).length;
+  if (waiting) return `${waiting} lancement${waiting > 1 ? "s" : ""} déjà en file`;
+  const a = admission(readLoad());
+  return a.ok ? undefined : a.reason;
+}
+
+function newQueued(req: PickRequest, task: string, prompt: string, reason: string, pid?: number): Queued {
+  const id = newSessionId();
+  return {
+    id,
+    ts: now(),
+    mode: pid === undefined ? "terminal" : "headless",
+    project: req.project,
+    task,
+    model: req.model,
+    parent: process.env.ACR_ROLE === "orchestrator" ? process.env.ORCA_TERMINAL_HANDLE : undefined,
+    argv: replayArgs(argv, savePrompt(id, prompt)),
+    env: replayEnv(process.env),
+    reason,
+    ...(pid === undefined ? {} : { pid }),
+  };
+}
+
+/** Queues a terminal launch and makes sure a drainer will start it. */
+function queueLaunch(req: PickRequest, task: string, prompt: string, reason: string): void {
+  const item = newQueued(req, task, prompt, reason);
+  updateQueue((q) => {
+    q.items.push(item);
+  });
+  ensureDrainer();
+  if (v.json) console.log(JSON.stringify({ queued: true, id: item.id, reason }));
+  else console.log(`queued ${item.id} (${reason}): acr starts it when the Mac has room and tells you then (acr queue)`);
+}
+
+/** A headless run waits in place, first in first out, until the Mac has room. */
+function waitInQueue(req: PickRequest, task: string, prompt: string, reason: string): void {
+  const item = newQueued(req, task, prompt, reason, process.pid);
+  updateQueue((q) => {
+    q.items.push(item);
+  });
+  console.error(`acr: en file (${reason}), démarre quand le Mac a de la place`);
+  try {
+    for (;;) {
+      const turn = updateQueue((q) => {
+        q.items = liveItems(q.items, pidAlive);
+        const at = q.items.findIndex((x) => x.id === item.id);
+        if (at < 0) return "removed";
+        return at === 0 && now() - q.lastStart >= START_GAP ? "check" : "wait";
+      });
+      if (turn === "removed") fail("removed from the queue");
+      if (turn === "check" && admission(readLoad()).ok) {
+        updateQueue((q) => {
+          q.items = q.items.filter((x) => x.id !== item.id);
+          q.lastStart = now();
+        });
+        return;
+      }
+      sleepMs(15_000);
+    }
+  } finally {
+    dropPrompt(item.id);
+  }
+}
+
+function dropPrompt(id: string): void {
+  try {
+    unlinkSync(join(QUEUE_PROMPTS, `${id}.md`)); // acr's own temporary copy
+  } catch {
+    // already gone
+  }
+}
+
+function queueLog(entry: Record<string, unknown>): void {
+  try {
+    appendFileSync(join(DATA, "queue.log"), `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`, { mode: 0o600 });
+  } catch {
+    // logging must never break a launch
+  }
+}
+
+/**
+ * One pass: starts the head of the queue when it is a terminal launch, the gap since the last
+ * start has passed and the Mac has room. The same `acr launch` runs again with the launcher's
+ * environment; its parent is told that it started (or why it could not).
+ */
+function drainOnce(): void {
+  const head = updateQueue((q) => {
+    q.items = liveItems(q.items, pidAlive);
+    return nextToStart(q, now());
+  });
+  if (!head || !admission(readLoad()).ok) return;
+  const taken = updateQueue((q) => {
+    if (q.items[0]?.id !== head.id || now() - q.lastStart < START_GAP) return false; // another drainer took it, or just started one
+    q.items.shift();
+    q.lastStart = now();
+    return true;
+  });
+  if (!taken) return;
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, val] of Object.entries(process.env)) if (!/^(ACR_|ORCA_)/.test(k)) env[k] = val;
+  const r = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, ...head.argv], {
+    env: { ...env, ...head.env, ACR_FROM_QUEUE: head.id },
+    encoding: "utf8",
+    timeout: 180_000,
+  });
+  dropPrompt(head.id);
+  const out = (r.stdout ?? "").trim().split("\n").pop() ?? "";
+  const err = (r.stderr ?? "").trim().split("\n").pop() ?? (r.error?.message || "");
+  const ok = r.status === 0;
+  queueLog({ id: head.id, task: head.task, ok, out, err });
+  if (head.parent && liveTerminals().has(head.parent)) {
+    const text = ok
+      ? `[acr] L'agent « ${head.task} » attendait en file (${head.reason}) : il a démarré. ${out}`
+      : `[acr] L'agent « ${head.task} » attendait en file et n'a pas pu démarrer : ${err || out}`;
+    orca(["terminal", "send", "--terminal", head.parent, "--text", text, "--enter"]);
+  }
+}
+
+/** Starts `acr queue drain --wait` in the background unless one is running. */
+function ensureDrainer(): void {
+  try {
+    if (pidAlive(Number(readFileSync(DRAINER, "utf8")))) return;
+  } catch {
+    // no drainer yet
+  }
+  spawn(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "queue", "drain", "--wait"], {
+    detached: true,
+    stdio: "ignore",
+  }).unref();
+}
+
+function cmdQueue(): void {
+  const sub = positionals[1] ?? "list";
+  if (sub === "list") {
+    const q = loadQueue();
+    if (v.json) console.log(JSON.stringify(q));
+    else console.log(q.length ? q.map(queueLine).join("\n") : "queue empty");
+    return;
+  }
+  if (sub === "remove") {
+    const id = positionals[2] ?? fail("usage: acr queue remove <id>");
+    const gone = updateQueue((q) => {
+      const before = q.items.length;
+      q.items = q.items.filter((x) => x.id !== id);
+      return before !== q.items.length;
+    });
+    if (!gone) fail(`${id} is not queued`);
+    dropPrompt(id);
+    console.log(`removed ${id}`);
+    return;
+  }
+  if (sub !== "drain") fail("usage: acr queue [list|drain [--wait]|remove <id>]");
+  if (!v.wait) {
+    drainOnce();
+    return;
+  }
+  // --wait: one drainer at a time, every 30 s while terminal launches are queued.
+  try {
+    if (pidAlive(Number(readFileSync(DRAINER, "utf8")))) return;
+  } catch {
+    // none running
+  }
+  writeFileSync(DRAINER, String(process.pid), { mode: 0o600 });
+  try {
+    while (liveItems(loadQueue(), pidAlive).some((x) => x.pid === undefined)) {
+      drainOnce();
+      sleepMs(30_000);
+    }
+  } finally {
+    try {
+      unlinkSync(DRAINER);
+    } catch {
+      // already gone
+    }
+  }
 }
 
 /** For agents started from Orca's UI: choose, record the launch, answer in JSON. Never throws. */
@@ -784,6 +1004,7 @@ const commands: Record<string, () => void> = {
   withdraw: cmdWithdraw,
   roles: cmdRoles,
   orchestrator: cmdOrchestrator,
+  queue: cmdQueue,
   hub: () =>
     void hubCommand(positionals.slice(1), { host: v.host, port: v.port, keyId: v["key-id"], team: v.team }).catch((e) =>
       fail((e as Error).message),
@@ -808,6 +1029,11 @@ const commands: Record<string, () => void> = {
         () => recordSample(accountStates(loadConfig()), now()),
         redeliver, // questions Jarvis or Friday could not receive yet
         catchMissedTurnEnds, // agents whose end of turn Orca did not report
+        () => {
+          // launches waiting for the Mac to have room: one start now, and a drainer for the rest
+          drainOnce();
+          if (loadQueue().some((x) => x.pid === undefined)) ensureDrainer();
+        },
       ];
       for (const step of steps) {
         try {

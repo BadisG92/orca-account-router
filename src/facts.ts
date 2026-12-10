@@ -24,7 +24,7 @@ import { type AppMemory, appMemory, PS, TOP } from "./system.ts";
 export interface Facts {
   at: number; // epoch ms
   terminals: string[]; // handles of the live Orca terminals (empty when Orca is not reachable)
-  memory: AppMemory | null; // null when top or ps failed
+  memory: AppMemory | null; // null when top or ps never answered (a failed reading keeps the previous one)
 }
 
 const FILE = join(DATA, "facts.json");
@@ -61,7 +61,8 @@ export async function refreshFacts(): Promise<void> {
   const terminals = [...(readLiveTerminals() ?? load()?.terminals ?? [])];
   const ps = await run(...PS, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined);
   const topOut = await top;
-  const memory = topOut && ps ? appMemory(topOut.stdout, ps.stdout) : null;
+  // Under heavy load top can time out: the last memory per app is kept rather than none.
+  const memory = topOut && ps ? appMemory(topOut.stdout, ps.stdout) : (load()?.memory ?? null);
   try {
     writeAtomic(FILE, JSON.stringify({ at: Date.now(), terminals, memory } satisfies Facts));
   } catch {
