@@ -292,7 +292,7 @@ export function yesNo(options: string[]): { approve: string; refuse: string } | 
 export const PRIVATE_BODY = "Une question t’attend dans Le Hub.";
 
 export function pushPayload(
-  a: Pick<Approval, "id" | "project" | "question" | "options">,
+  a: Pick<Approval, "id" | "project" | "question" | "options"> & { critical?: boolean },
   opts: { private?: boolean } = {},
 ): Record<string, unknown> {
   const body = opts.private ? PRIVATE_BODY : a.question.length > 180 ? `${a.question.slice(0, 179)}…` : a.question;
@@ -309,6 +309,7 @@ export function pushPayload(
     },
     approvalId: a.id,
     project: a.project,
+    ...(a.critical ? { critical: true } : {}),
   };
   if (yn) Object.assign(payload, yn);
   return payload;

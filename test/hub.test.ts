@@ -167,6 +167,7 @@ test("push payload: APPROVAL with a clear yes/no, else QUESTION", () => {
     },
     approvalId: "q-abc123",
     project: "ryze",
+    critical: true,
     approve: "oui",
     refuse: "non",
   });
@@ -178,6 +179,11 @@ test("push payload: APPROVAL with a clear yes/no, else QUESTION", () => {
   assert.equal("approve" in q || "refuse" in q, false);
   assert.equal((q.aps as { alert: { body: string } }).alert.body.length, 180);
   assert.equal((pushPayload(approval({ options: [] })).aps as { category: string }).category, "QUESTION");
+});
+
+test("push payload: a critical approval says so, for the app's notification extension", () => {
+  assert.equal(pushPayload(approval()).critical, true);
+  assert.equal("critical" in pushPayload(approval({ critical: false })), false);
 });
 
 test("push payload of a private project: its title, nothing of the question, no answer from the lock screen", () => {
