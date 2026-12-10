@@ -59,6 +59,7 @@ interface Headroom {
   seven: number;
   fiveUsed: number;
   sevenUsed: number;
+  fiveKnown: boolean; // a 5-hour reading exists (still inside its window, or past its reset: then 0 %)
 }
 
 export function headroom(s: AccountState, cfg: Config, size: Size, now: number, model = "any"): Headroom {
@@ -72,6 +73,7 @@ export function headroom(s: AccountState, cfg: Config, size: Size, now: number, 
     seven: cfg.thresholds.sevenDayMax - sevenUsed - COST_7D[size] * w,
     fiveUsed,
     sevenUsed,
+    fiveKnown: !!s.usage?.fiveHour,
   };
 }
 
@@ -97,7 +99,7 @@ export function eligible(a: Account, req: PickRequest, home: string): boolean {
 }
 
 function describe(h: Headroom): string {
-  return `5h ${Math.round(h.fiveUsed)}%, 7d ${Math.round(h.sevenUsed)}%`;
+  return `5h ${h.fiveKnown ? `${Math.round(h.fiveUsed)}%` : "unknown"}, 7d ${Math.round(h.sevenUsed)}%`;
 }
 
 function resetHint(s: AccountState, now: number): string {
@@ -115,7 +117,8 @@ function resetHint(s: AccountState, now: number): string {
  * 3. Otherwise, among eligible logged-in workers with room in both windows, the one whose weekly
  *    quota would be lost first wins (weekly room per day left before its reset, see URGENCY_TIE);
  *    among comparable ones, the most 5-hour room. Workers that would keep less than WEEK_MARGIN of
- *    weekly room only come in when no worker keeps more.
+ *    weekly room only come in when no worker keeps more, and workers with no 5-hour reading come
+ *    after those with one.
  * 4. The orchestrator account is a backup only when no worker can take the task.
  */
 export function pick(cfg: Config, states: AccountState[], req: PickRequest, now: number, home: string): PickResult {
@@ -155,7 +158,11 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
   const all = usable(workers).map((x) => ({ ...x, u: weeklyUrgency(x.s, x.h, now) }));
   const margin = WEEK_MARGIN[req.size] * (MODEL_WEIGHT[req.model] ?? 1);
   const roomy = all.filter((x) => x.h.seven >= margin);
-  const ok = roomy.length ? roomy : all;
+  // An unknown 5-hour window (no reading: mergeReadings keeps the last one while inside its window)
+  // counts as 0 % but ranks after every account with a known reading.
+  const known = (list: typeof all) => list.filter((x) => x.h.fiveKnown);
+  const unknown = (list: typeof all) => list.filter((x) => !x.h.fiveKnown);
+  const ok = [known(roomy), unknown(roomy), known(all), unknown(all)].find((l) => l.length) ?? [];
   if (ok.length) {
     const top = Math.max(...ok.map((x) => x.u));
     const best = ok.filter((x) => x.u >= top * URGENCY_TIE)[0]; // already sorted by 5h room

@@ -204,3 +204,19 @@ test("a worker near its weekly cap is still used when no worker has more room", 
   assert.ok(r.ok && r.account.id === "a");
   assert.match(r.reason, /close to its weekly limit/);
 });
+
+// 2026-12-10: support had no 5-hour reading and counted as 0 %, i.e. the most 5-hour room of all.
+test("an account with no 5-hour reading ranks after accounts with one, and is still used alone", () => {
+  const [a, b] = [acct("support"), acct("badis")];
+  const blind: AccountState = {
+    account: a,
+    loggedIn: true,
+    usage: { sevenDay: { usedPct: 40, resetsAt: NOW + 86400 }, ts: NOW - 60 }, // weekly known, 5-hour unknown
+    inFlight: [],
+  };
+  const r = pick(cfg([a, b]), [blind, state(b, 60, 40)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "badis", r.ok ? r.reason : "");
+  const alone = pick(cfg([a]), [blind], req, NOW, HOME);
+  assert.ok(alone.ok && alone.account.id === "support");
+  assert.match(alone.reason, /5h unknown/);
+});
