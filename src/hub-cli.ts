@@ -162,7 +162,7 @@ const safe = <T>(fn: () => T, fallback: T): T => {
   }
 };
 
-const LIVE_STATES = ["working", "waiting", "blocked", "done", "running"];
+const LIVE_STATES = ["working", "background", "waiting", "blocked", "done", "running"];
 
 // Built in this process: the slow readings (top, Orca) come from facts.ts, the rest takes ~20 ms.
 // The phone, the widgets and the event stream ask for it at once, and each build reads every

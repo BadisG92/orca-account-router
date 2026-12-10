@@ -36,7 +36,7 @@ import {
 } from "./approvals.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
-import { lastTypedShows, turnRunningOnScreen } from "./hub.ts";
+import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.ts";
 import { hubCommand } from "./hub-cli.ts";
 import {
   answerStartupScreens,
@@ -71,7 +71,7 @@ import { effectivePct, eligible, pick } from "./pick.ts";
 import { launchAllowed } from "./roles.ts";
 import { currentSnapshot, readAgentStates, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
-import { findByPrompt, findBySessionId, lastApiError, lastTurnEnd, modelLimit } from "./transcript.ts";
+import { backgroundRunning, findByPrompt, findBySessionId, lastApiError, lastTurnEnd, modelLimit } from "./transcript.ts";
 import type { AccountState, Effort, PickRequest, Session, Size } from "./types.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
@@ -627,6 +627,15 @@ function cmdNotify(): void {
   if (outcome) logNotify({ state: v.state, pane: v.pane, terminal: v.terminal, claudeSession: v.session, ...outcome });
 }
 
+/** A list read from a transcript, empty when the file cannot be read. */
+function safeList(read: () => string[]): string[] {
+  try {
+    return read();
+  } catch {
+    return [];
+  }
+}
+
 /** The notify work itself; returns what to log about this event. */
 function notifyAgentParent(): Record<string, unknown> {
   const state = v.state as string;
@@ -648,6 +657,13 @@ function notifyAgentParent(): Record<string, unknown> {
   if (state === "done") {
     const end = confirmedTurnEnd(session, v.session as string | undefined);
     if (!end) return { ...event, outcome: "skipped: turn not closed in the transcript" };
+    // Turn closed, but its background tasks still run: Claude Code resumes by itself when they
+    // report. Not finished: Orca's "working" is kept (the snapshot shows "background"), parent not told.
+    const bg = end.end === "done" && end.file ? safeList(() => backgroundRunning(end.file as string)) : [];
+    if (bg.length) {
+      writeAgentState(session.id, "working", now());
+      return { ...event, outcome: `skipped: ${bg.length} background task(s) still running` };
+    }
     told = end.end;
     transcript = end.file;
     turn = end.uuid;
@@ -705,6 +721,8 @@ function catchMissedTurnEnds(): void {
       continue; // unreadable now: next tick
     }
     if (!tail.length || turnRunningOnScreen(tail)) continue;
+    // Waiting on its own background tasks (shell, monitor): not finished.
+    if (backgroundOnScreen(tail) || (end.end === "done" && file && safeList(() => backgroundRunning(file)).length)) continue;
     logNotify({
       source: "tick",
       state: "working",

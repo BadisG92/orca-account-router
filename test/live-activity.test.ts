@@ -324,3 +324,13 @@ test("a failed send waits a minute; a failed start is tried again", () => {
   assert.deepEqual(liveDecision(failed, cs(1), startOnly, T0 + 30), []);
   assert.equal(liveDecision(failed, cs(1), startOnly, T0 + 60)[0]?.event, s.event);
 });
+
+test("content-state: an agent waiting on its background tasks counts as working", () => {
+  const s = snap([], [agent("bg-uuid", "ink-slayer", "background", { task: "Reliques" }), agent("d-uuid", "ryze", "done")], []);
+  const c = contentState(s, 1796760100);
+  assert.equal(c.workingCount, 1);
+  assert.deepEqual(
+    c.lines.map((l) => l.id),
+    ["bg-uuid"],
+  );
+});

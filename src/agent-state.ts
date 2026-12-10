@@ -5,7 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DATA, HOME, loadConfig } from "./store.ts";
-import { findByPrompt, findBySessionId, turnEnd } from "./transcript.ts";
+import { backgroundRunning, findByPrompt, findBySessionId, turnEnd } from "./transcript.ts";
 
 /** Session history, shared by every account folder (Orca symlinks it). */
 export function projectsDir(): string {
@@ -36,11 +36,18 @@ export function orchTranscript(o: { sessionId: string }): string | undefined {
   return findBySessionId(projectsDir(), o.sessionId);
 }
 
-/** Orca's "working" is not trusted alone: the transcript says when the turn ended or hit an API error. */
+/**
+ * Orca's "working" is not trusted alone: the transcript says when the turn ended or hit an API
+ * error. A turn closed while background tasks still run (a measurement, a monitor) is
+ * "background": not done, Claude Code resumes by itself when they report (Le Hub counts it among
+ * the working agents, with its own colour).
+ */
 export function checkedState(state: string, transcript: string | undefined): string {
   if (state !== "working" || !transcript) return state;
   try {
-    return turnEnd(transcript) ?? state;
+    const end = turnEnd(transcript);
+    if (end === "done" && backgroundRunning(transcript).length) return "background";
+    return end ?? state;
   } catch {
     return state;
   }

@@ -385,6 +385,14 @@ export function turnRunningOnScreen(tail: string[]): boolean {
   return tail.some((l) => l.includes("esc to interrupt"));
 }
 
+/**
+ * Claude Code's footer while a turn closed but background work goes on: « done 12:40 AM · 1 shell
+ * still running », « 2 shells, 1 monitor still running », « 2 background tasks ». Not done yet.
+ */
+export function backgroundOnScreen(tail: string[]): boolean {
+  return tail.some((l) => /still running in background|\d+ shells?.*still running|monitors? still running|\d+ background tasks?\b/.test(l));
+}
+
 export function lastTypedShows(tail: string[], typed: string, reply?: string): boolean {
   let at = -1;
   for (let i = tail.length - 1; i >= 0; i--) {
@@ -493,10 +501,10 @@ export function contentState(s: HubSnapshot, now: number, privateProjects: strin
 
   const working: LiveLine[] = [
     ...s.orchestrators
-      .filter((o) => o.state === "working")
+      .filter((o) => o.state === "working" || o.state === "background")
       .map((o) => ({ id: o.id, title: o.project, project: o.project, activity: shown(o.activity, o.project) })),
     ...s.agents
-      .filter((a) => a.state === "working")
+      .filter((a) => a.state === "working" || a.state === "background")
       .sort((a, b) => b.last - a.last)
       .map((a) => ({ id: a.id, title: shown(a.task, a.project) ?? a.project, project: a.project, activity: shown(a.activity, a.project) })),
   ];

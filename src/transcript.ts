@@ -393,6 +393,76 @@ export function lastTurnEnd(file: string): { end: "done" | "blocked"; uuid: stri
   return null;
 }
 
+// --- background tasks ---------------------------------------------------------------------------
+
+// A turn can close while the work goes on in the background: a shell started with
+// run_in_background, a Monitor, a background subagent. Claude Code then waits idle (« 1 shell still
+// running ») and starts a new turn by itself when one reports: the agent is not done. A task is
+// running from the tool result that started it until a <task-notification> with a <status> for its
+// id (monitor events come without one) or a TaskStop/KillShell naming it.
+const STARTED = [
+  /running in background with ID: ([\w-]+)/,
+  /^Monitor started \(task ([\w-]+)/,
+  /^Async agent launched[\s\S]*?agentId: ?([\w-]+)/,
+];
+const ENDED = /<task-id>([\w-]+)<\/task-id>(?:(?!<\/task-notification>)[\s\S]){0,4000}?<status>\w+<\/status>/g;
+const BACKGROUND_MAX_AGE = 12 * 3600; // a task with no news for that long is taken as gone (session restarted)
+
+interface BackgroundScan {
+  offset: number; // bytes of the transcript already read (whole lines)
+  started: Map<string, number>; // task id -> start time (epoch s)
+  ended: Set<string>;
+}
+const backgroundScans = new Map<string, BackgroundScan>();
+
+/**
+ * Ids of the background tasks the transcript shows still running. Reads only what was appended
+ * since the previous call (the scan is kept per file).
+ */
+export function backgroundRunning(file: string, now = Date.now() / 1000): string[] {
+  const size = statSync(file).size;
+  let scan = backgroundScans.get(file);
+  if (!scan || size < scan.offset) scan = { offset: 0, started: new Map(), ended: new Set() };
+  if (size > scan.offset) {
+    const text = readRange(file, scan.offset, size - scan.offset);
+    const end = text.lastIndexOf("\n") + 1; // a line being written is read next time
+    for (const raw of text.slice(0, end).split("\n")) if (raw) scanBackground(raw, scan);
+    scan.offset += Buffer.byteLength(text.slice(0, end));
+  }
+  backgroundScans.set(file, scan);
+  return [...scan.started].filter(([id, at]) => !scan.ended.has(id) && at > now - BACKGROUND_MAX_AGE).map(([id]) => id);
+}
+
+function scanBackground(raw: string, scan: BackgroundScan): void {
+  if (raw.includes("<task-id>")) for (const m of raw.matchAll(ENDED)) scan.ended.add(m[1]);
+  if (!raw.includes("tool_")) return;
+  let e: Record<string, unknown>;
+  try {
+    e = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  // Only the conversation itself: a subagent's own tasks (sidechain) and copies of past messages
+  // (api-request-blob entries repeat them, without a time) are skipped.
+  if (e.isSidechain || (e.type !== "user" && e.type !== "assistant")) return;
+  const at = Date.parse(String(e.timestamp ?? "")) / 1000 || 0;
+  const content = (e.message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(content)) return;
+  for (const b of content as Record<string, unknown>[]) {
+    if (b.type === "tool_use" && (b.name === "TaskStop" || b.name === "KillShell")) {
+      const input = (b.input ?? {}) as Record<string, unknown>;
+      const id = input.task_id ?? input.shell_id;
+      if (typeof id === "string") scan.ended.add(id);
+    }
+    if (b.type !== "tool_result") continue;
+    const text = typeof b.content === "string" ? b.content : Array.isArray(b.content) ? b.content.map((x) => x?.text ?? "").join("\n") : "";
+    for (const re of STARTED) {
+      const m = re.exec(text);
+      if (m && !scan.ended.has(m[1])) scan.started.set(m[1], at);
+    }
+  }
+}
+
 /** A user entry that is not a message to the model: compaction summary, meta, local command and its output. */
 function outsideTurn(e: Record<string, unknown>): boolean {
   if (e.isCompactSummary === true || e.isMeta === true) return true;

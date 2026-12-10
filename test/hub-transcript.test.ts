@@ -5,10 +5,12 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { checkedState } from "../src/agent-state.ts";
 import { apnsJwt, lineToPem, pemToLine } from "../src/apns.ts";
-import { dialogKeys, dialogOnScreen, lastTypedShows, turnRunningOnScreen } from "../src/hub.ts";
+import { backgroundOnScreen, dialogKeys, dialogOnScreen, lastTypedShows, turnRunningOnScreen } from "../src/hub.ts";
 import {
   activityLine,
+  backgroundRunning,
   findByPrompt,
   findBySessionId,
   lastApiError,
@@ -377,4 +379,64 @@ test("screen: only the last typed line confirms /model and the resume line", () 
     lastTypedShows([...applied.slice(0, 6), "❯ Limite Fable atteinte : tu es passé", "✶ Whisking…"], "Limite Fable atteinte"),
     true,
   );
+});
+
+test("backgroundRunning: a turn closed on running background tasks is not finished", () => {
+  const { file } = transcript();
+  const now = Date.parse("2026-12-11T00:41:00.000Z") / 1000;
+  const result = (id: string, text: string, ts = "2026-12-11T00:39:00.000Z") =>
+    line(user([{ type: "tool_result", tool_use_id: id, content: text }], ts));
+  writeFileSync(
+    file,
+    line(asst([{ type: "tool_use", id: "t1", name: "Bash", input: { command: "node rel.js", run_in_background: true } }])) +
+      result("t1", "Command running in background with ID: bnsvpf3nj. Output is being written to: /tmp/x/tasks/bnsvpf3nj.output") +
+      result("t2", "Monitor started (task bta3rcjq2, expires in 30m unless the source ends first; you get one notice at expiry).") +
+      result("t3", "Async agent launched successfully.\nagentId: a56990cbeadb8da26 (internal)") +
+      result("t4", "Command running in background with ID: bs0q0fw8j. Output is being written to: /tmp/x/tasks/bs0q0fw8j.output") +
+      // bs0q0fw8j finished; a monitor event (no status) does not end bta3rcjq2
+      line(
+        user(
+          "<task-notification>\n<task-id>bs0q0fw8j</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>",
+        ),
+      ) +
+      line(user("<task-notification>\n<task-id>bta3rcjq2</task-id>\n<summary>event: Sel 3/5/8</summary>\n</task-notification>")) +
+      // Claude Code also stores copies of the request, without a time: they start nothing.
+      line({
+        type: "api-request-blob",
+        message: { content: [{ type: "tool_result", content: "Command running in background with ID: bnsvpf3nj." }] },
+      }) +
+      line(asst([{ type: "text", text: "Mesures en cours, je reprends dès qu'elles finissent." }], "2026-12-11T00:40:00.000Z")) +
+      line({ type: "system", subtype: "turn_duration", uuid: "end-bg", timestamp: "2026-12-11T00:40:01.000Z" }),
+    { flag: "a" },
+  );
+  assert.equal(turnEnd(file), "done");
+  assert.deepEqual(backgroundRunning(file, now).sort(), ["a56990cbeadb8da26", "bnsvpf3nj", "bta3rcjq2"]);
+  // Orca still says working: the snapshot shows "background", not done.
+  assert.equal(checkedState("working", file), "background");
+  // Stopped, killed, completed: once all report, the closed turn is done.
+  writeFileSync(
+    file,
+    line(asst([{ type: "tool_use", id: "t5", name: "TaskStop", input: { task_id: "bta3rcjq2" } }])) +
+      line(
+        user("<task-notification><task-id>bnsvpf3nj</task-id><tool-use-id>t1</tool-use-id><status>killed</status></task-notification>"),
+      ) +
+      line(user("<task-notification>\n<task-id>a56990cbeadb8da26</task-id>\n<status>failed</status>\n</task-notification>")) +
+      line(asst([{ type: "text", text: "Mesures finies." }], "2026-12-11T00:50:00.000Z")) +
+      line({ type: "system", subtype: "turn_duration", uuid: "end-2", timestamp: "2026-12-11T00:50:01.000Z" }),
+    { flag: "a" },
+  );
+  assert.deepEqual(backgroundRunning(file, now), []);
+  assert.equal(checkedState("working", file), "done");
+  // A task with no news for 12 hours is taken as gone (session restarted).
+  const { file: old } = transcript();
+  writeFileSync(old, result("t9", "Command running in background with ID: b0ld", "2026-12-10T10:00:00.000Z"), { flag: "a" });
+  assert.deepEqual(backgroundRunning(old, now), []);
+  assert.deepEqual(backgroundRunning(old, Date.parse("2026-12-10T11:00:00.000Z") / 1000), ["b0ld"]);
+});
+
+test("backgroundOnScreen: Claude Code's footer while background work goes on", () => {
+  assert.equal(backgroundOnScreen(["✻ Baked for 55s · done 12:40 AM · 1 shell still running", "❯"]), true);
+  assert.equal(backgroundOnScreen(["✻ Worked for 2m · 2 shells, 1 monitor still running"]), true);
+  assert.equal(backgroundOnScreen(["  ⏵⏵ bypass permissions on · 2 background tasks · ↓ to manage"]), true);
+  assert.equal(backgroundOnScreen(["✻ Baked for 55s · done 12:40 AM", "❯", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]), false);
 });
