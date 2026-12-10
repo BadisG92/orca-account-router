@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
-import type { Account, AccountState, Config, Session, Size, Usage } from "./types.ts";
+import type { Account, AccountState, Config, Session, Size, Usage, Window } from "./types.ts";
 
 export const HOME = homedir();
 export const DATA = process.env.ACR_HOME ?? join(HOME, ".acr");
@@ -78,20 +78,53 @@ export function isLoggedIn(configDir: string): boolean {
   }
 }
 
-/** Read the usage snapshot our status line writes into each account folder (.acr-usage.json). */
-export function readUsage(configDir: string): Usage | undefined {
-  const file = join(configDir, ".acr-usage.json");
-  if (!existsSync(file)) return undefined;
+/**
+ * The account's usage, from what our status line writes into its folder: the last reading
+ * (.acr-usage.json) and every distinct reading of each session (.acr-usage.jsonl, see mergeReadings).
+ */
+export function readUsage(configDir: string, now = Math.floor(Date.now() / 1000)): Usage | undefined {
+  const raw: RawReading[] = [];
+  const last = join(configDir, ".acr-usage.json");
   try {
-    const raw = JSON.parse(readFileSync(file, "utf8"));
-    const win = (w: { used_percentage?: number; resets_at?: number } | undefined) =>
-      w && typeof w.used_percentage === "number" && typeof w.resets_at === "number"
-        ? { usedPct: w.used_percentage, resetsAt: w.resets_at }
-        : undefined;
-    return { fiveHour: win(raw.rate_limits?.five_hour), sevenDay: win(raw.rate_limits?.seven_day), ts: raw.ts ?? 0 };
+    if (existsSync(last)) raw.push(JSON.parse(readFileSync(last, "utf8")));
   } catch {
-    return undefined; // a half-written or foreign file is treated as "no data"
+    // a half-written or foreign file is treated as "no data"
   }
+  raw.push(...readJsonl<RawReading>(join(configDir, ".acr-usage.jsonl")));
+  return mergeReadings(raw, now);
+}
+
+type RawWindow = { used_percentage?: number; resets_at?: number };
+export type RawReading = { rate_limits?: { five_hour?: RawWindow; seven_day?: RawWindow }; ts?: number };
+
+/**
+ * One usage out of several readings. Sessions of one account do not all report the same windows:
+ * a reading can lack the 5-hour window (a `claude -p` automation on the support account did, and
+ * hid a 17 % window), or carry another weekly figure. Per window, only readings whose window has not
+ * reset yet count, and the highest use wins: an account is never shown with more room than one of
+ * its sessions reported (a wrong "room" blocks agents mid-task; a cautious one only routes elsewhere).
+ * Weekly readings older than WEEK_READING_AGE are left out (except the newest), so an odd one cannot weigh for a week.
+ */
+export const WEEK_READING_AGE = 6 * 3600;
+
+export function mergeReadings(readings: RawReading[], now: number): Usage | undefined {
+  if (!readings.length) return undefined;
+  const latest = Math.max(...readings.map((r) => r.ts ?? 0));
+  const best = (pick: (r: RawReading) => RawWindow | undefined, maxAge = Number.POSITIVE_INFINITY): Window | undefined => {
+    let out: Window | undefined;
+    for (const r of readings) {
+      if (now - (r.ts ?? 0) > maxAge && (r.ts ?? 0) < latest) continue; // the newest reading always counts
+      const w = pick(r);
+      if (!w || typeof w.used_percentage !== "number" || typeof w.resets_at !== "number" || w.resets_at <= now) continue;
+      if (!out || w.used_percentage > out.usedPct) out = { usedPct: w.used_percentage, resetsAt: w.resets_at };
+    }
+    return out;
+  };
+  return {
+    fiveHour: best((r) => r.rate_limits?.five_hour),
+    sevenDay: best((r) => r.rate_limits?.seven_day, WEEK_READING_AGE),
+    ts: latest,
+  };
 }
 
 /**

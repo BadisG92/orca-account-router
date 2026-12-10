@@ -166,3 +166,41 @@ test("an account whose Fable limit is full is not chosen for Fable (read just be
   assert.ok(!pinned.ok);
   assert.match(pinned.reason, /pinned account "support" has hit its Fable 100 % limit/);
 });
+
+// 2026-12-10: support at 83-92 % of its week, resetting in a few hours, kept winning « week resets
+// soonest with room » and risked blocking a long agent in the middle of its task.
+test("an account near its weekly cap is no longer favoured for a task that could reach it", () => {
+  const [o, sup, b] = [acct("perso", "orchestrator"), acct("support"), acct("badis")];
+  const st = (a: Account, five: number, seven: number, reset: number) => ({
+    account: a,
+    loggedIn: true,
+    usage: { fiveHour: { usedPct: five, resetsAt: NOW + 3600 }, sevenDay: { usedPct: seven, resetsAt: NOW + reset }, ts: NOW - 60 },
+    inFlight: [],
+  });
+  const states = (supWeek: number) => [st(o, 20, 56, 4 * 86400), st(sup, 10, supWeek, 4 * 3600), st(b, 20, 45, 5.7 * 86400)];
+  const at = (supWeek: number, size: "s" | "m" | "l") =>
+    pick(cfg([o, sup, b]), states(supWeek), { ...req, model: "opus", size }, NOW, HOME);
+  // Plenty of weekly room left: its expiring week is spent first.
+  const early = at(60, "l");
+  assert.ok(early.ok && early.account.id === "support" && /week resets soonest/.test(early.reason));
+  // 83 %: a long task (could use ~10 points) goes elsewhere; a feature-sized one still spends the week.
+  const long = at(83, "l");
+  assert.ok(long.ok && long.account.id === "badis", long.ok ? long.reason : "");
+  const feature = at(83, "m");
+  assert.ok(feature.ok && feature.account.id === "support");
+  // 90 %: only small tasks.
+  const at90 = at(90, "m");
+  assert.ok(at90.ok && at90.account.id === "badis");
+  const small = at(90, "s");
+  assert.ok(small.ok && small.account.id === "support");
+  // Fable drains twice as fast: twice the margin.
+  const fable = pick(cfg([o, sup, b]), states(83), { ...req, model: "fable", size: "m" }, NOW, HOME);
+  assert.ok(fable.ok && fable.account.id === "badis");
+});
+
+test("a worker near its weekly cap is still used when no worker has more room", () => {
+  const [o, a] = [acct("perso", "orchestrator"), acct("a")];
+  const r = pick(cfg([o, a]), [state(o, 10, 50), state(a, 10, 90)], { ...req, size: "m" }, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "a");
+  assert.match(r.reason, /close to its weekly limit/);
+});

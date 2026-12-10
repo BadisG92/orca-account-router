@@ -19,6 +19,11 @@ export const MODEL_WEIGHT: Record<string, number> = { fable: 2, haiku: 0.5 };
 // considered equal, and the most 5-hour room wins among them.
 export const URGENCY_TIE = 0.8;
 
+// Close to its weekly cap, an account can block an agent in the middle of its task: the costs above
+// are rough and a task can run for hours. A worker is only chosen with less weekly room than this
+// left after the task (and the ones in flight) when no other worker has more.
+export const WEEK_MARGIN: Record<Size, number> = { s: 2, m: 5, l: 10 };
+
 /** Usage of a window right now: once its reset time has passed, the window is back to 0 %. */
 export function effectivePct(w: Window | undefined, now: number): number {
   if (!w) return 0; // never used on this Mac: assume a fresh window
@@ -109,7 +114,8 @@ function resetHint(s: AccountState, now: number): string {
  *    never silently moved to another account.
  * 3. Otherwise, among eligible logged-in workers with room in both windows, the one whose weekly
  *    quota would be lost first wins (weekly room per day left before its reset, see URGENCY_TIE);
- *    among comparable ones, the most 5-hour room.
+ *    among comparable ones, the most 5-hour room. Workers that would keep less than WEEK_MARGIN of
+ *    weekly room only come in when no worker keeps more.
  * 4. The orchestrator account is a backup only when no worker can take the task.
  */
 export function pick(cfg: Config, states: AccountState[], req: PickRequest, now: number, home: string): PickResult {
@@ -146,13 +152,17 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
       .filter(({ h }) => h.five >= 0 && h.seven >= 0)
       .sort((a, b) => b.h.five - a.h.five || b.h.seven - a.h.seven);
 
-  const ok = usable(workers).map((x) => ({ ...x, u: weeklyUrgency(x.s, x.h, now) }));
+  const all = usable(workers).map((x) => ({ ...x, u: weeklyUrgency(x.s, x.h, now) }));
+  const margin = WEEK_MARGIN[req.size] * (MODEL_WEIGHT[req.model] ?? 1);
+  const roomy = all.filter((x) => x.h.seven >= margin);
+  const ok = roomy.length ? roomy : all;
   if (ok.length) {
     const top = Math.max(...ok.map((x) => x.u));
     const best = ok.filter((x) => x.u >= top * URGENCY_TIE)[0]; // already sorted by 5h room
     const soonest = ok.length > 1 && best.u > Math.max(...ok.filter((x) => x !== best).map((x) => x.u)) / URGENCY_TIE;
     const days = daysToWeeklyReset(best.s, now);
-    const why = soonest ? `week resets soonest with room (in ${days.toFixed(1)} d)` : "most room among workers";
+    const tight = !roomy.length ? "; close to its weekly limit, no worker has more room" : "";
+    const why = (soonest ? `week resets soonest with room (in ${days.toFixed(1)} d)` : "most room among workers") + tight;
     return { ok: true, account: best.s.account, reason: `${why} (${describe(best.h)})` };
   }
 
