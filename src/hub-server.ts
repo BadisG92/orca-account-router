@@ -6,6 +6,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { gzipSync } from "node:zlib";
 import {
+  type ActivityKind,
+  type ActivityToken,
   AGENT_RE,
   API_VERSION,
   APPROVAL_RE,
@@ -23,6 +25,7 @@ import {
   type PairState,
   type Peer,
   pairingDecision,
+  parseActivityBody,
   parseAnswerBody,
   parseChooseBody,
   parseDeviceBody,
@@ -66,6 +69,8 @@ export interface HubDeps {
   choose: (id: string, pending: Pending, choice: number) => string; // press a key in a session's open dialog
   orchestrator: (name: string, action: "stop" | "restart") => string;
   addDevice: (d: Device) => void;
+  // Live Activity: keep the newest push-to-start or update token; returns the French note.
+  addActivityToken: (kind: ActivityKind, t: ActivityToken) => string;
   // Uploaded images: kept as files on the Mac, the agent gets their paths.
   saveUpload: (id: string, ext: "jpg" | "png", data: Buffer) => void;
   uploadPath: (id: string) => string | undefined;
@@ -351,6 +356,11 @@ export function createHubServer(deps: HubDeps): Server {
           deps.addDevice(d);
           return "appareil enregistré pour les notifications";
         });
+      }
+      if (path === "/v1/activities") {
+        const { kind, ...t } = parseActivityBody(await readBody(req), deps.now());
+        // Not in the HUD log: tokens change on their own, the journal is for what Badis did.
+        return send(res, 200, { ok: true, note: deps.addActivityToken(kind, t) });
       }
     }
     throw new HubError(404, "route inconnue");

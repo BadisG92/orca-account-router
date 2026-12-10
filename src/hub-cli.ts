@@ -7,14 +7,15 @@
 //   acr hub push-test                            send a test notification to every device
 //
 // State: ~/.acr/hub.json (pairing, APNs key id/team, approvals already pushed),
-// ~/.acr/hub-devices.json (APNs device tokens), ~/.acr/hub.log (no secrets).
+// ~/.acr/hub-devices.json (APNs device tokens), ~/.acr/hub-activities.json (Live Activity tokens and
+// what was last sent to the activity), ~/.acr/hub.log (no secrets; tokens shortened to 8 characters).
 // Secrets (bearer token, APNs key): macOS keychain only (keychain.ts).
 // Loopback test mode (--host 127.0.0.1 only): ACR_HUB_TEST_TOKEN replaces the keychain token and
 // ACR_HUB_TEST_PEER names the Tailscale node a local caller pretends to be, so the server can be
 // exercised with temporary data without touching the keychain or Tailscale.
 
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
@@ -25,15 +26,25 @@ import { answerApproval, answerText, loadApprovals, oneLine, pendingApprovals, u
 import { type FableWeek, fableReplies, readSeen, tallyFable } from "./fable.ts";
 import { knownTerminals } from "./facts.ts";
 import {
+  type ActivityKind,
+  type ActivityToken,
   APNS_TOPIC,
   apnsDisposition,
   checkAnswerable,
+  contentState,
   DEFAULT_ALLOWED,
   type Device,
   dialogKeys,
   HUB_PORT,
   HubError,
   type HubSnapshot,
+  LIVE_ACTIVITY_TOPIC,
+  type LiveSend,
+  type LiveState,
+  type LiveTokens,
+  liveAfter,
+  liveDecision,
+  liveOnToken,
   orchestratorGuard,
   PAIR_WINDOW,
   type PairState,
@@ -59,6 +70,7 @@ import { activityLine, lastMessages, type Pending, pendingDialog } from "./trans
 const run = promisify(execFile);
 const HUB_FILE = join(DATA, "hub.json");
 const DEVICES_FILE = join(DATA, "hub-devices.json");
+const ACTIVITIES_FILE = join(DATA, "hub-activities.json");
 const LOG_FILE = join(DATA, "hub.log");
 const UPLOADS = join(DATA, "hub-uploads");
 const LABEL = "com.user.acr-hub";
@@ -513,6 +525,109 @@ async function pushNewApprovals(): Promise<void> {
   }
 }
 
+// --- Live Activity ---------------------------------------------------------------------------
+// The Lock Screen activity « agents au travail », kept live by ActivityKit pushes
+// (~/Projects/le-hub/docs/live-activity-push.md). The rules are pure in hub.ts (liveDecision);
+// here: the tokens the app posts, one round every 15 s, the sends and their log.
+
+interface Activities extends LiveTokens {
+  ended: string[]; // sha256 prefixes of update tokens already ended: the app may post them again
+  state: LiveState;
+}
+
+function loadActivities(): Activities {
+  const a = existsSync(ACTIVITIES_FILE) ? (JSON.parse(readFileSync(ACTIVITIES_FILE, "utf8")) as Partial<Activities>) : {};
+  return { start: a.start, update: a.update, ended: a.ended ?? [], state: a.state ?? { active: false, timestamp: 0 } };
+}
+
+function saveActivities(a: Activities): void {
+  ensureData();
+  writeAtomic(ACTIVITIES_FILE, `${JSON.stringify(a, null, 2)}\n`);
+}
+
+const short = (token: string) => `${token.slice(0, 8)}…`;
+const tokenId = (token: string) => createHash("sha256").update(token).digest("hex").slice(0, 16);
+
+/** `POST /v1/activities`: keep the newest token of that kind. */
+function addActivityToken(kind: ActivityKind, t: ActivityToken): string {
+  const a = loadActivities();
+  if (kind === "update" && a.ended.includes(tokenId(t.token))) return "cette activité est terminée : jeton ignoré";
+  const known = a[kind]?.token === t.token;
+  a.state = liveOnToken(a.state, kind, !!a.update, t.at);
+  a[kind] = t;
+  saveActivities(a);
+  if (!known) log(`live ${kind} token ${short(t.token)} (${t.environment}) registered`);
+  return kind === "start" ? "jeton de démarrage enregistré" : "jeton de mise à jour enregistré";
+}
+
+let liveBusy = false;
+let liveIdleAt = 0;
+// Loopback test server (--host 127.0.0.1): sends are logged as « would send », never made.
+let liveDryRun = false;
+
+/**
+ * One round: build the content-state from the snapshot (shared with the app's reads), ask liveDecision
+ * what to send, send it in order, record what APNs accepted. A dead token (410, BadDeviceToken) is dropped.
+ */
+async function liveRound(): Promise<void> {
+  if (liveBusy) return;
+  liveBusy = true;
+  try {
+    const a = loadActivities();
+    if (!a.start && !a.update) return;
+    // No activity running: a start only needs noticing, every 30 s is enough (each round costs a snapshot).
+    if (!a.update && Date.now() - liveIdleAt < 30_000) return;
+    liveIdleAt = Date.now();
+    const ready = liveDryRun ? undefined : apnsReady();
+    if (!ready && !liveDryRun) return;
+    const t = now();
+    const c = contentState(await snapshot(), t, loadState().privateProjects);
+    const sends = liveDecision(a.state, c, a, t);
+    const sent: LiveSend[] = [];
+    const dropped = new Set<ActivityKind>();
+    let failed = false;
+    for (const x of sends) {
+      const to = a[x.to];
+      if (!to) break;
+      if (!ready) {
+        log(`live dry-run: would send ${x.event} p${x.priority} to ${short(to.token)}: ${JSON.stringify(x.payload)}`);
+        sent.push(x);
+        continue;
+      }
+      const r = await sendApns(jwtFor(ready.cfg, ready.pem), { ...ready.cfg, topic: LIVE_ACTIVITY_TOPIC }, to, x.payload, {
+        pushType: "liveactivity",
+        priority: x.priority,
+      });
+      const disp = apnsDisposition(r.status, r.reason);
+      log(
+        `live ${x.event} p${x.priority} to ${short(to.token)} (${to.environment}): ${r.status} ${r.reason ?? ""} -> ${disp}` +
+          ` [working ${c.workingCount}, decisions ${c.pendingDecisions}/${c.criticalDecisions}, waiting ${c.waitingCount}]`,
+      );
+      if (disp === "ok") sent.push(x);
+      else {
+        if (disp === "drop") dropped.add(x.to);
+        else failed = true;
+        break; // an end that did not go out must not be followed by a start
+      }
+    }
+    // Saved over a fresh read: the app may have posted a token while the pushes were out.
+    const b = loadActivities();
+    b.state = liveAfter(b.state, c, sent, failed, t);
+    const ended = sent.some((x) => x.event === "end") || dropped.has("update");
+    if (ended && b.update && b.update.token === a.update?.token) {
+      b.ended = [...b.ended, tokenId(b.update.token)].slice(-20);
+      b.update = undefined;
+    }
+    if (dropped.has("update")) b.state = { ...b.state, active: false, startedAt: undefined, lastSentAt: undefined, lastCounts: undefined };
+    if (dropped.has("start") && b.start?.token === a.start?.token) b.start = undefined;
+    if (JSON.stringify(b) !== JSON.stringify(loadActivities())) saveActivities(b);
+  } catch (e) {
+    log(`live: ${(e as Error).message}`);
+  } finally {
+    liveBusy = false;
+  }
+}
+
 // --- serve -----------------------------------------------------------------------------------
 
 function ensureToken(): string {
@@ -550,6 +665,7 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
   const testPeer = loopback ? process.env.ACR_HUB_TEST_PEER : undefined;
   const token = (loopback && process.env.ACR_HUB_TEST_TOKEN) || ensureToken();
   let selfUser = testPeer ? 1 : tailscaleSelfUser();
+  liveDryRun = loopback;
 
   const server = createHubServer({
     token,
@@ -569,6 +685,7 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     choose,
     orchestrator,
     addDevice: (d) => saveDevices(upsertDevice(loadDevices(), d)),
+    addActivityToken,
     saveUpload,
     uploadPath,
     readFile: (p) => safe(() => (statSync(p).size <= 20 * 1024 * 1024 ? readFileSync(p) : undefined), undefined),
@@ -588,6 +705,7 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     );
   });
   setInterval(() => void pushNewApprovals(), 15_000);
+  setInterval(() => void liveRound(), 15_000);
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => server.close(() => process.exit(0)));
 }
 
@@ -664,6 +782,10 @@ function status(): void {
     `pairing\t${!s.claimed ? "open (never claimed)" : s.openUntil && s.openUntil > t ? `open for ${Math.ceil((s.openUntil - t) / 60)} min` : "closed"} — allowed: ${s.allowed.join(", ")}`,
   );
   console.log(`devices\t${devices.map((d) => `${d.token.slice(0, 8)}… (${d.environment})`).join(", ") || "none"}`);
+  const live = loadActivities();
+  console.log(
+    `activity\t${[live.start ? `start ${short(live.start.token)} (${live.start.environment})` : "", live.update ? `update ${short(live.update.token)} (${live.update.environment})` : ""].filter(Boolean).join(", ") || "no token yet"}`,
+  );
   console.log(
     `push\t${s.apns && keychainHas(APNS_SERVICE) ? `on (key ${s.apns.keyId}, team ${s.apns.teamId})` : "off (no APNs key: acr hub apns install)"}`,
   );

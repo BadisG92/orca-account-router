@@ -15,6 +15,7 @@ const hud: HudResult[] = [];
 const typed: string[] = [];
 const uploads = new Map<string, { ext: string; size: number }>();
 const devices: unknown[] = [];
+const activityTokens: unknown[] = [];
 const orchState: Record<string, { running: boolean; idle: boolean }> = {
   busy: { running: true, idle: false },
   calm: { running: true, idle: true },
@@ -89,6 +90,10 @@ const server = createHubServer({
     return `${name} ${action}`;
   },
   addDevice: (d) => void devices.push(d),
+  addActivityToken: (kind, t) => {
+    activityTokens.push({ kind, ...t });
+    return kind === "start" ? "jeton de démarrage enregistré" : "jeton de mise à jour enregistré";
+  },
   readFile: (p) => (p === "/x/board-B.png" ? Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]) : undefined),
   saveUpload: (id, ext, data) => void uploads.set(id, { ext, size: data.length }),
   uploadPath: (id) => (uploads.has(id) ? `/up/${id}.${uploads.get(id)?.ext}` : undefined),
@@ -127,6 +132,7 @@ test("auth: every route but pair needs the bearer token", async () => {
     ["GET", "/v1/agents/orch%3Aryze"],
     ["POST", "/v1/missions"],
     ["POST", "/v1/devices"],
+    ["POST", "/v1/activities"],
     ["GET", "/nope"],
   ]) {
     assert.equal((await call(m, p, undefined, {})).status, 401, p);
@@ -171,6 +177,22 @@ test("validation: malformed, oversized and invalid bodies", async () => {
   const d = await call("POST", "/v1/devices", { token: "ab".repeat(32), environment: "production" });
   assert.equal(d.status, 200);
   assert.equal(devices.length, 1);
+});
+
+test("activities: keeps a valid token, refuses bad bodies, not in the HUD log", async () => {
+  const before = hud.length;
+  for (const bad of [
+    { kind: "stop", token: "ab".repeat(32), environment: "sandbox" },
+    { kind: "start", token: "nothex", environment: "sandbox" },
+    { kind: "update", token: "ab".repeat(32), environment: "dev" },
+    { kind: "update", environment: "sandbox" },
+  ]) {
+    assert.equal((await call("POST", "/v1/activities", bad)).status, 400, JSON.stringify(bad));
+  }
+  const r = await call("POST", "/v1/activities", { kind: "start", token: "CD".repeat(32), environment: "production" });
+  assert.deepEqual(r, { status: 200, json: { ok: true, note: "jeton de démarrage enregistré" } });
+  assert.deepEqual(activityTokens, [{ kind: "start", token: "cd".repeat(32), environment: "production", at: 1000 }]);
+  assert.equal(hud.length, before);
 });
 
 test("answers: ok, 404, 409, logged in the HUD log", async () => {

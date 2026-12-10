@@ -390,3 +390,269 @@ export function lastTypedShows(tail: string[], typed: string, reply?: string): b
   if (at < 0 || !tail[at].replace(/^\s*❯\s+/, "").startsWith(typed)) return false;
   return !reply || tail.slice(at + 1).some((l) => l.includes(reply));
 }
+
+// --- Live Activity ---------------------------------------------------------------------------
+// The « agents au travail » activity on the phone's Lock Screen, kept live by ActivityKit pushes.
+// Contract: ~/Projects/le-hub/docs/live-activity-push.md. iOS drops a content-state that does not
+// decode, so the shape below must match the app's `AgentsActivityAttributes.ContentState` exactly.
+
+export const LIVE_ACTIVITY_TOPIC = `${APNS_TOPIC}.push-type.liveactivity`;
+export const LIVE_ATTRIBUTES_TYPE = "AgentsActivityAttributes";
+export const LIVE_STALE_AFTER = 300; // s: stale-date and dismissal-date are now + 5 min
+export const LIVE_UPDATE_EVERY = 30; // s: least time between two priority-5 updates
+export const LIVE_REFRESH_EVERY = 240; // s: an unchanged activity is still refreshed before it goes stale
+export const LIVE_MAX_AGE = 8 * 3600 - 15 * 60; // s: iOS ends an activity at 8 h; restart it a bit before
+export const LIVE_RETRY_AFTER = 60; // s: wait after a failed send before trying again
+export const LIVE_TEXT_MAX = 80; // characters of a title, activity or ask
+/** What a private project shows in place of its question (same words as the app, `HubSummary.withheld`). */
+export const WITHHELD = "Privé : ouvre l’app pour lire la question.";
+
+export type ActivityKind = "start" | "update";
+
+export interface ActivityToken {
+  token: string;
+  environment: "sandbox" | "production";
+  at: number;
+}
+
+/** `POST /v1/activities` body: which token (push-to-start or update), the token, the APNs environment. */
+export function parseActivityBody(body: unknown, now: number): { kind: ActivityKind } & ActivityToken {
+  const b = obj(body);
+  if (b.kind !== "start" && b.kind !== "update") throw new HubError(400, "kind : start ou update");
+  const token = text(b.token, "token", 200);
+  if (!APNS_TOKEN_RE.test(token)) throw new HubError(400, "token APNs invalide");
+  if (b.environment !== "sandbox" && b.environment !== "production") throw new HubError(400, "environment : sandbox ou production");
+  return { kind: b.kind, token: token.toLowerCase(), environment: b.environment, at: now };
+}
+
+export interface LiveLine {
+  id: string;
+  title: string;
+  project?: string;
+  activity: string | null;
+}
+
+export interface LiveWaiting {
+  project: string;
+  ask: string | null;
+  critical: boolean;
+}
+
+/** `content-state`: every key required except `project` (in a line), `waitingCount` and `waiting`. */
+export interface ContentState {
+  workingCount: number;
+  pendingDecisions: number;
+  criticalDecisions: number;
+  updatedAt: number;
+  lines: LiveLine[];
+  waitingCount?: number;
+  waiting?: LiveWaiting;
+}
+
+/** Trimmed text, or null when empty. */
+function nonEmpty(s: string | null | undefined): string | null {
+  const t = s?.trim();
+  return t ? t : null;
+}
+
+/** At most `max` characters (code points, so an emoji is never cut in half), « … » marking a cut. */
+export function cut(s: string, max = LIVE_TEXT_MAX): string {
+  const chars = Array.from(s);
+  return chars.length <= max ? s : `${chars.slice(0, max - 1).join("")}…`;
+}
+
+/** Why a session waits, in one line, as the app's `Pending.summary` / `why` say it. */
+function why(pending: Pending | null, activity: string | null): string | null {
+  if (pending?.kind === "permission")
+    return ["Demande d’autorisation", nonEmpty(pending.what) ?? nonEmpty(pending.detail)].filter(Boolean).join(" · ");
+  if (pending?.kind === "question") return nonEmpty(pending.question) ?? nonEmpty(pending.header) ?? "Une question dans le terminal";
+  return nonEmpty(activity);
+}
+
+/** Stopped for Badis (the app's `WaitingRule`): waiting or blocked, but not on the account's usage limit. */
+function needsAnswer(state: string, activity: string | null): boolean {
+  if (state !== "waiting" && state !== "blocked") return false;
+  const plain = (nonEmpty(activity) ?? "").toLowerCase().replaceAll("'", "’");
+  return !(state === "blocked" && plain.startsWith("you’ve hit your") && plain.includes("limit"));
+}
+
+/**
+ * The activity's content-state from a hub snapshot, with the app's rules (`HubSummary`). Agents queued for
+ * room on the Mac are not working. A private project's text (`privateProjects`) never reaches the Lock Screen.
+ */
+export function contentState(s: HubSnapshot, now: number, privateProjects: string[] = []): ContentState {
+  const hidden = (project: string) => privateProjects.includes(project);
+  const shown = (t: string | null, project: string) => (hidden(project) ? null : nonEmpty(t));
+  const asked = (t: string | null, project: string) => (hidden(project) ? WITHHELD : t);
+
+  const working: LiveLine[] = [
+    ...s.orchestrators
+      .filter((o) => o.state === "working")
+      .map((o) => ({ id: o.id, title: o.project, project: o.project, activity: shown(o.activity, o.project) })),
+    ...s.agents
+      .filter((a) => a.state === "working")
+      .sort((a, b) => b.last - a.last)
+      .map((a) => ({ id: a.id, title: shown(a.task, a.project) ?? a.project, project: a.project, activity: shown(a.activity, a.project) })),
+  ];
+
+  // Decisions: critical first, then the oldest.
+  const decisions = [...s.approvals].sort((a, b) => Number(b.critical) - Number(a.critical) || a.at - b.at);
+  // Questions without a decision: an orchestrator with a pending decision is counted once, as that decision.
+  const asking = new Set(s.approvals.map((a) => a.project));
+  const questions = [
+    ...s.orchestrators
+      .filter((o) => o.running && needsAnswer(o.state, o.activity) && !asking.has(o.project))
+      .map((o) => ({ id: o.id, project: o.project, ask: why(o.pending, o.activity), since: o.since ?? 0 })),
+    ...s.agents
+      .filter((a) => needsAnswer(a.state, a.activity))
+      .map((a) => ({ id: a.id, project: a.project, ask: why(a.pending, a.activity), since: a.last })),
+  ].sort((a, b) => b.since - a.since || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  const first = decisions[0];
+  const q = questions[0];
+  const waiting: LiveWaiting | undefined = first
+    ? { project: first.project, ask: asked(first.question, first.project), critical: first.critical }
+    : q
+      ? { project: q.project, ask: asked(q.ask, q.project), critical: false }
+      : undefined;
+
+  const state: ContentState = {
+    workingCount: working.length,
+    pendingDecisions: decisions.length,
+    criticalDecisions: decisions.filter((a) => a.critical).length,
+    updatedAt: now,
+    lines: working.slice(0, 3).map((l) => ({ ...l, title: cut(l.title), activity: l.activity === null ? null : cut(l.activity) })),
+    waitingCount: decisions.length + questions.length,
+  };
+  if (waiting) state.waiting = { ...waiting, ask: waiting.ask === null ? null : cut(waiting.ask) };
+  return state;
+}
+
+/** The start's quiet alert: the first working line, else who waits. */
+export function liveAlert(c: ContentState): { title: string; body: string } {
+  const l = c.lines[0];
+  const body = l ? (l.activity ? `${l.title} : ${l.activity}` : l.title) : c.waiting ? `${c.waiting.project} t’attend` : "";
+  return { title: "Agents au travail", body };
+}
+
+/** What the server remembers between two rounds (`~/.acr/hub-activities.json`, with the tokens). */
+export interface LiveState {
+  active: boolean; // last round saw someone working or waiting
+  startedAt?: number; // when the running activity started (its 8 h count)
+  startSentAt?: number; // a push-to-start went out, its update token not received yet
+  lastSentAt?: number; // last update or start sent to the running activity
+  lastCounts?: string; // workingCount/pendingDecisions/criticalDecisions of that send
+  lastContent?: string; // its content-state without updatedAt
+  timestamp: number; // last `timestamp` sent: iOS ignores an older one
+  retryAt?: number; // a send failed: nothing before this time
+}
+
+export interface LiveTokens {
+  start?: ActivityToken;
+  update?: ActivityToken;
+}
+
+export interface LiveSend {
+  event: "start" | "update" | "end";
+  to: ActivityKind; // which token it goes to
+  priority: 5 | 10;
+  payload: { aps: Record<string, unknown> };
+}
+
+const countsKey = (c: ContentState) => `${c.workingCount}/${c.pendingDecisions}/${c.criticalDecisions}`;
+const contentKey = (c: ContentState) => JSON.stringify({ ...c, updatedAt: 0 });
+
+/**
+ * What to send now, from what was sent before, the new content-state and the tokens known. Pure: the
+ * caller sends the pushes in order, then records the result with `liveAfter`.
+ *  - nobody working nor waiting: end the running activity (shown 5 more minutes);
+ *  - an activity close to iOS's 8 h limit: end it and start a new one;
+ *  - none running and work or a wait begins (0 → more): start one through the push-to-start token;
+ *  - running: update at once (priority 10) when the counts change, else at most every 30 s (priority 5)
+ *    when the content changed, and every 4 min anyway so it does not go stale while the Mac is up.
+ */
+export function liveDecision(prev: LiveState, c: ContentState, tokens: LiveTokens, now: number): LiveSend[] {
+  if (prev.retryAt !== undefined && now < prev.retryAt) return [];
+  const active = c.workingCount > 0 || (c.waitingCount ?? c.pendingDecisions) > 0;
+  let ts = Math.max(now, prev.timestamp + 1);
+  const next = () => ts++;
+  const end = (): LiveSend => ({
+    event: "end",
+    to: "update",
+    priority: 10,
+    payload: { aps: { timestamp: next(), event: "end", "content-state": c, "dismissal-date": now + LIVE_STALE_AFTER } },
+  });
+  const start = (): LiveSend => ({
+    event: "start",
+    to: "start",
+    priority: 10,
+    payload: {
+      aps: {
+        timestamp: next(),
+        event: "start",
+        "attributes-type": LIVE_ATTRIBUTES_TYPE,
+        attributes: { startedAt: now },
+        "content-state": c,
+        "stale-date": now + LIVE_STALE_AFTER,
+        "input-push-token": 1,
+        alert: liveAlert(c),
+      },
+    },
+  });
+
+  if (tokens.update) {
+    if (!active) return [end()];
+    if (prev.startedAt !== undefined && now - prev.startedAt >= LIVE_MAX_AGE) return tokens.start ? [end(), start()] : [end()];
+    const countsChanged = prev.lastCounts !== countsKey(c);
+    const since = now - (prev.lastSentAt ?? 0);
+    const due = countsChanged || (since >= LIVE_UPDATE_EVERY && prev.lastContent !== contentKey(c)) || since >= LIVE_REFRESH_EVERY;
+    if (!due) return [];
+    return [
+      {
+        event: "update",
+        to: "update",
+        priority: countsChanged ? 10 : 5,
+        payload: { aps: { timestamp: next(), event: "update", "content-state": c, "stale-date": now + LIVE_STALE_AFTER } },
+      },
+    ];
+  }
+  // No activity known to be running: start one only when something begins, and once.
+  if (active && !prev.active && tokens.start && prev.startSentAt === undefined) return [start()];
+  return [];
+}
+
+/**
+ * The state after a round: `sent` are the sends that APNs accepted, in order, `failed` whether one failed
+ * (then nothing more is tried for a minute). An end forgets the activity; the caller drops its update token.
+ */
+export function liveAfter(prev: LiveState, c: ContentState, sent: LiveSend[], failed: boolean, now: number): LiveState {
+  const active = c.workingCount > 0 || (c.waitingCount ?? c.pendingDecisions) > 0;
+  const s: LiveState = { ...prev, retryAt: failed ? now + LIVE_RETRY_AFTER : undefined };
+  // A failed start is tried again next time something begins (or after the retry delay while it lasts).
+  if (!failed || prev.active) s.active = active;
+  for (const x of sent) {
+    s.timestamp = Math.max(s.timestamp, Number(x.payload.aps.timestamp));
+    if (x.event === "end") {
+      s.startedAt = undefined;
+      s.lastSentAt = undefined;
+      s.lastCounts = undefined;
+      s.lastContent = undefined;
+    } else {
+      s.lastSentAt = now;
+      s.lastCounts = countsKey(c);
+      s.lastContent = contentKey(c);
+      if (x.event === "start") s.startSentAt = now;
+    }
+  }
+  if (!active) s.startSentAt = undefined; // the next 0 → more may start again
+  return s;
+}
+
+/**
+ * The state once the app posts a token. A new update token means an activity runs: counted from the start
+ * that created it, or from now when the app started it itself.
+ */
+export function liveOnToken(prev: LiveState, kind: ActivityKind, hadUpdate: boolean, now: number): LiveState {
+  if (kind !== "update" || hadUpdate) return prev;
+  return { ...prev, startedAt: prev.startSentAt ?? now, startSentAt: undefined };
+}

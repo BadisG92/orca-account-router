@@ -40,12 +40,14 @@ export interface ApnsResult {
   reason?: string;
 }
 
-/** Send one notification. Never throws: network errors come back as status 0. */
+/** Send one notification. Never throws: network errors come back as status 0.
+ * `opts`: a Live Activity push is `{pushType: "liveactivity", priority: 5 | 10}` with its own topic (cfg). */
 export function sendApns(
   jwt: string,
   cfg: ApnsConfig,
   device: { token: string; environment: "sandbox" | "production" },
   payload: unknown,
+  opts: { pushType?: "alert" | "liveactivity"; priority?: 5 | 10 } = {},
 ): Promise<ApnsResult> {
   const host = device.environment === "production" ? "https://api.push.apple.com" : "https://api.sandbox.push.apple.com";
   return new Promise((resolve) => {
@@ -64,8 +66,8 @@ export function sendApns(
       ":path": `/3/device/${device.token}`,
       authorization: `bearer ${jwt}`,
       "apns-topic": cfg.topic,
-      "apns-push-type": "alert",
-      "apns-priority": "10",
+      "apns-push-type": opts.pushType ?? "alert",
+      "apns-priority": String(opts.priority ?? 10),
       "content-type": "application/json",
     });
     let status = 0;
