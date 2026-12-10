@@ -330,13 +330,16 @@ export type HubSnapshot = Omit<Snapshot, "orchestrators" | "agents"> & {
 };
 
 /** What decides an SSE push: everything but the timestamp and the Mac's ever-moving numbers. */
-/** What the phone must hear at once: decisions, states, dialogs, actions; not activity lines or usage. */
+/**
+ * What the phone must hear at once: decisions, dialogs, who now needs Badis, the result of his actions. Activity
+ * lines, a session going from working to done, usage: those wait for the next calm frame (hub-server.ts).
+ */
 export function urgentKey(s: HubSnapshot): string {
-  const calm = (x: object) => {
-    const { activity: _a, last: _l, ...rest } = x as Record<string, unknown>;
-    return rest;
+  const needs = (x: object) => {
+    const { id, state, pending } = x as { id?: string; state?: string; pending?: unknown };
+    return { id, pending: pending ?? null, needs: state === "waiting" || state === "blocked" };
   };
-  const urgent = { approvals: s.approvals, orchestrators: s.orchestrators.map(calm), agents: s.agents.map(calm), hud: s.hud };
+  const urgent = { approvals: s.approvals, orchestrators: s.orchestrators.map(needs), agents: s.agents.map(needs), hud: s.hud };
   return createHash("sha256").update(JSON.stringify(urgent)).digest("hex");
 }
 

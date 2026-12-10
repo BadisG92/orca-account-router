@@ -212,7 +212,7 @@ test("journal: entries of the last days", () => {
   ]);
 });
 
-test("urgentKey: activity lines and times move nothing urgent; a state or a decision does", () => {
+test("urgentKey: activity, times and working/done can wait; needing Badis cannot", () => {
   const base = {
     ts: 1,
     approvals: [],
@@ -229,6 +229,8 @@ test("urgentKey: activity lines and times move nothing urgent; a state or a deci
   moved.agents[0].last = 20;
   assert.equal(urgentKey(moved as unknown as HubSnapshot), urgentKey(base));
   assert.notEqual(changeKey(moved as unknown as HubSnapshot), changeKey(base));
+  moved.orchestrators[0].state = "done";
+  assert.equal(urgentKey(moved as unknown as HubSnapshot), urgentKey(base), "working to done can wait");
   moved.orchestrators[0].state = "waiting";
   assert.notEqual(urgentKey(moved as unknown as HubSnapshot), urgentKey(base));
 });
