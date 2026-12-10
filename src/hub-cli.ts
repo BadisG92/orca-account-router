@@ -609,6 +609,8 @@ export function plist(acrBin: string, logFile: string, path: string): string {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
+  <!-- The phone waits on it: never throttled like a background job when the Mac is busy (simulators, renders). -->
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>${logFile}</string>
   <key>StandardErrorPath</key><string>${logFile}</string>
 </dict>
