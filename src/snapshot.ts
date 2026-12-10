@@ -7,6 +7,7 @@
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { agentTranscript, checkStates, orchTranscript } from "./agent-state.ts";
 import { loadApprovals, loadRoles, pendingApprovals, withLock } from "./approvals.ts";
 import type { FableWeek } from "./fable.ts";
 import { facts } from "./facts.ts";
@@ -207,13 +208,27 @@ export async function currentSnapshot(): Promise<Snapshot> {
   const f = await facts();
   const sessions = readSessions();
   const now = Math.floor(Date.now() / 1000);
-  const snap = buildSnapshot(
+  const orchestrators = loadOrchestrators();
+  const built = buildSnapshot(
     accountStates(loadConfig(), sessions),
     sessions,
-    loadOrchestrators(),
+    orchestrators,
     new Set(f.terminals),
     now,
     f.memory ?? undefined,
+  );
+  // Orca can miss the end of a turn: a "working" agent whose transcript closed its turn is shown done.
+  const byId = new Map(sessions.map((x) => [x.id, x]));
+  const snap = checkStates(
+    built,
+    (id) => {
+      const s = byId.get(id);
+      return s ? agentTranscript(s) : undefined;
+    },
+    (name) => {
+      const o = orchestrators.find((x) => x.name === name);
+      return o ? orchTranscript(o) : undefined;
+    },
   );
   if (!f.memory) snap.system = undefined; // top failed: no Mac stats rather than a slow second try
   return snap;

@@ -19,6 +19,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { missionTerminal } from "./actions.ts";
+import { agentTranscript, orchTranscript, projectsDir } from "./agent-state.ts";
 import { type ApnsConfig, apnsJwt, lineToPem, pemToLine, sendApns } from "./apns.ts";
 import { answerApproval, answerText, loadApprovals, oneLine, pendingApprovals, updateApprovals } from "./approvals.ts";
 import { type FableWeek, fableReplies, readSeen, tallyFable } from "./fable.ts";
@@ -53,7 +54,7 @@ import { readCache as readLimitsCache } from "./limits.ts";
 import { loadOrchestrators, saveOrchestrators } from "./orchestrator.ts";
 import { currentSnapshot } from "./snapshot.ts";
 import { DATA, ensureData, HOME, loadConfig, readSessions, writeAtomic } from "./store.ts";
-import { activityLine, findByPrompt, findBySessionId, lastMessages, type Pending, pendingDialog, turnEnd } from "./transcript.ts";
+import { activityLine, lastMessages, type Pending, pendingDialog } from "./transcript.ts";
 
 const run = promisify(execFile);
 const HUB_FILE = join(DATA, "hub.json");
@@ -136,31 +137,9 @@ async function whois(ip: string): Promise<Peer | undefined> {
 
 // --- reads -----------------------------------------------------------------------------------
 
-function projectsDir(): string {
-  const cfg = loadConfig();
-  return join(cfg.accounts[0]?.configDir ?? join(HOME, ".claude"), "projects");
-}
-
-// Transcript of each acr agent, found once (a miss is retried after a minute). A transcript already
-// attributed to one agent is never given to another.
-const transcriptOf = new Map<string, string>();
-const missAt = new Map<string, number>();
-
-function agentTranscript(s: { id: string; ts: number; cwd?: string }): string | undefined {
-  const hit = transcriptOf.get(s.id);
-  if (hit) return hit;
-  if ((missAt.get(s.id) ?? 0) > now() - 60) return undefined;
-  const promptFile = join(DATA, "prompts", `${s.id}.md`);
-  const prompt = existsSync(promptFile) ? readFileSync(promptFile, "utf8") : "";
-  const f = prompt ? findByPrompt(projectsDir(), s.ts, prompt, { cwd: s.cwd, claimed: new Set(transcriptOf.values()) }) : undefined;
-  if (f) transcriptOf.set(s.id, f);
-  else missAt.set(s.id, now());
-  return f;
-}
-
-function orchTranscript(name: string): string | undefined {
+function orchTranscriptByName(name: string): string | undefined {
   const o = loadOrchestrators().find((x) => x.name === name);
-  return o ? findBySessionId(projectsDir(), o.sessionId) : undefined;
+  return o ? orchTranscript(o) : undefined;
 }
 
 const safe = <T>(fn: () => T, fallback: T): T => {
@@ -172,12 +151,6 @@ const safe = <T>(fn: () => T, fallback: T): T => {
 };
 
 const LIVE_STATES = ["working", "waiting", "blocked", "done", "running"];
-
-/** Orca's "working" is not trusted alone: the transcript says when the turn ended or hit an API error. */
-function checkedState(state: string, transcript: string | undefined): string {
-  if (state !== "working" || !transcript) return state;
-  return safe(() => turnEnd(transcript), null) ?? state;
-}
 
 // Built in this process: the slow readings (top, Orca) come from facts.ts, the rest takes ~20 ms.
 // The phone, the widgets and the event stream ask for it at once, and each build reads every
@@ -257,11 +230,10 @@ async function buildSnapshot(): Promise<HubSnapshot> {
       limitsAt: limits[a.id]?.at ?? null,
     })),
     orchestrators: s.orchestrators.map((o) => {
-      const f = o.running ? safe(() => orchTranscript(o.project), undefined) : undefined;
+      const f = o.running ? safe(() => orchTranscriptByName(o.project), undefined) : undefined;
       return {
         ...o,
-        id: `orch:${o.project}`,
-        state: checkedState(o.state, f),
+        id: `orch:${o.project}`, // state: already checked against the transcript (currentSnapshot)
         activity: f ? safe(() => activityLine(f), null) : null,
         pending: f ? safe(() => pendingDialog(f, o.state), null) : null,
       };
@@ -271,7 +243,6 @@ async function buildSnapshot(): Promise<HubSnapshot> {
       const f = sess && LIVE_STATES.includes(a.state) ? safe(() => agentTranscript(sess), undefined) : undefined;
       return {
         ...a,
-        state: checkedState(a.state, f),
         activity: f ? safe(() => activityLine(f), null) : null,
         pending: f ? safe(() => pendingDialog(f, a.state), null) : null,
       };
@@ -286,7 +257,7 @@ async function agent(id: string): Promise<AgentDetail | undefined> {
     const o = loadOrchestrators().find((x) => x.name === name);
     if (!o) return undefined;
     const s = snap.orchestrators.find((x) => x.project === name);
-    const f = orchTranscript(name);
+    const f = orchTranscriptByName(name);
     return {
       id,
       title: `Orchestrateur ${name}`,

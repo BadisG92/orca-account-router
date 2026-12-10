@@ -358,6 +358,11 @@ export function parseJournal(project: string, md: string, since: string): Journa
  * Does the last line typed into a Claude Code screen ("❯ text", not the empty input box) start with
  * `typed`, followed later by a line holding `reply` when one is asked for?
  */
+/** Is Claude Code running a turn on this screen? Its footer offers « esc to interrupt » only then. */
+export function turnRunningOnScreen(tail: string[]): boolean {
+  return tail.some((l) => l.includes("esc to interrupt"));
+}
+
 export function lastTypedShows(tail: string[], typed: string, reply?: string): boolean {
   let at = -1;
   for (let i = tail.length - 1; i >= 0; i--) {

@@ -1,0 +1,91 @@
+// An agent's state as Badis should see it. Orca's status events (agent-states.json) are not enough
+// on their own: Orca sometimes sends no "done" when a turn ends (idle after a final message, idle
+// with background tasks left running, an idle compaction), and the agent would stay « working ».
+// The transcript says when the turn closed. Shared by `acr snapshot` and Le Hub.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { DATA, HOME, loadConfig } from "./store.ts";
+import { findByPrompt, findBySessionId, turnEnd } from "./transcript.ts";
+
+/** Session history, shared by every account folder (Orca symlinks it). */
+export function projectsDir(): string {
+  const cfg = loadConfig();
+  return join(cfg.accounts[0]?.configDir ?? join(HOME, ".claude"), "projects");
+}
+
+// Transcript of each acr agent, found once per process (a miss is retried after a minute). A
+// transcript already attributed to one agent is never given to another.
+const transcriptOf = new Map<string, string>();
+const missAt = new Map<string, number>();
+
+export function agentTranscript(s: { id: string; ts: number; cwd?: string }): string | undefined {
+  const hit = transcriptOf.get(s.id);
+  if (hit) return hit;
+  const t = Date.now() / 1000;
+  if ((missAt.get(s.id) ?? 0) > t - 60) return undefined;
+  const promptFile = join(DATA, "prompts", `${s.id}.md`);
+  const prompt = existsSync(promptFile) ? readFileSync(promptFile, "utf8") : "";
+  const f = prompt ? findByPrompt(projectsDir(), s.ts, prompt, { cwd: s.cwd, claimed: new Set(transcriptOf.values()) }) : undefined;
+  if (f) transcriptOf.set(s.id, f);
+  else missAt.set(s.id, t);
+  return f;
+}
+
+/** An orchestrator's transcript, from its fixed session id. */
+export function orchTranscript(o: { sessionId: string }): string | undefined {
+  return findBySessionId(projectsDir(), o.sessionId);
+}
+
+/** Orca's "working" is not trusted alone: the transcript says when the turn ended or hit an API error. */
+export function checkedState(state: string, transcript: string | undefined): string {
+  if (state !== "working" || !transcript) return state;
+  try {
+    return turnEnd(transcript) ?? state;
+  } catch {
+    return state;
+  }
+}
+
+/**
+ * The snapshot's agents and orchestrators with their "working" checked against their transcripts.
+ * Only those Orca shows working are looked up (a transcript lookup reads files).
+ */
+export function checkStates<
+  S extends {
+    agents: { id: string; state: string }[];
+    orchestrators: { project: string; running: boolean; state: string }[];
+  },
+>(snap: S, agentFile: (id: string) => string | undefined, orchFile: (name: string) => string | undefined): S {
+  const safe = (fn: () => string | undefined) => {
+    try {
+      return fn();
+    } catch {
+      return undefined;
+    }
+  };
+  return {
+    ...snap,
+    agents: snap.agents.map((a) =>
+      a.state === "working"
+        ? {
+            ...a,
+            state: checkedState(
+              a.state,
+              safe(() => agentFile(a.id)),
+            ),
+          }
+        : a,
+    ),
+    orchestrators: snap.orchestrators.map((o) =>
+      o.running && o.state === "working"
+        ? {
+            ...o,
+            state: checkedState(
+              o.state,
+              safe(() => orchFile(o.project)),
+            ),
+          }
+        : o,
+    ),
+  };
+}

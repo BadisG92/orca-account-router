@@ -371,15 +371,34 @@ function firstLine(s: string): string {
  * or when the end is unclear. Orca's status can stay at "working" in both cases.
  */
 export function turnEnd(file: string): "done" | "blocked" | null {
+  return lastTurnEnd(file)?.end ?? null;
+}
+
+/**
+ * The entry that closed the last turn (see turnEnd), with its id and time, or null while a turn is
+ * running or when the end is unclear. Entries written after a closed turn without starting a new
+ * one are looked past: an idle compaction (its summary comes as a user entry) and local commands
+ * such as /model (the command and its output are user entries too).
+ */
+export function lastTurnEnd(file: string): { end: "done" | "blocked"; uuid: string; at: number } | null {
   const entries = tailLines(file, 256 * 1024);
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i];
     if (e.isSidechain) continue;
-    if (e.type === "system" && (e.subtype === "turn_duration" || e.subtype === "stop_hook_summary")) return "done";
-    if (e.type === "assistant") return e.isApiErrorMessage === true ? "blocked" : null;
-    if (e.type === "user") return null;
+    const found = (end: "done" | "blocked") => ({ end, uuid: String(e.uuid ?? ""), at: Date.parse(String(e.timestamp ?? "")) / 1000 || 0 });
+    if (e.type === "system" && (e.subtype === "turn_duration" || e.subtype === "stop_hook_summary")) return found("done");
+    if (e.type === "assistant") return e.isApiErrorMessage === true ? found("blocked") : null;
+    if (e.type === "user" && !outsideTurn(e)) return null;
   }
   return null;
+}
+
+/** A user entry that is not a message to the model: compaction summary, meta, local command and its output. */
+function outsideTurn(e: Record<string, unknown>): boolean {
+  if (e.isCompactSummary === true || e.isMeta === true) return true;
+  const content = (e.message as { content?: unknown } | undefined)?.content;
+  const first = typeof content === "string" ? content : Array.isArray(content) ? (content[0] as { text?: unknown })?.text : undefined;
+  return typeof first === "string" && /^\s*<(command-name|local-command-stdout|local-command-stderr|local-command-caveat)>/.test(first);
 }
 
 /** First user text of a transcript (to match it with the prompt acr launched it with). */

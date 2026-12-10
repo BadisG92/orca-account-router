@@ -20,7 +20,7 @@ import {
 } from "./approvals.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
-import { lastTypedShows } from "./hub.ts";
+import { lastTypedShows, turnRunningOnScreen } from "./hub.ts";
 import { hubCommand } from "./hub-cli.ts";
 import {
   answerStartupScreens,
@@ -53,9 +53,9 @@ import {
 } from "./orchestrator.ts";
 import { effectivePct, eligible, pick } from "./pick.ts";
 import { launchAllowed } from "./roles.ts";
-import { currentSnapshot, recordSample, writeAgentState } from "./snapshot.ts";
+import { currentSnapshot, readAgentStates, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
-import { findByPrompt, findBySessionId, lastApiError, modelLimit, turnEnd } from "./transcript.ts";
+import { findByPrompt, findBySessionId, lastApiError, lastTurnEnd, modelLimit } from "./transcript.ts";
 import type { AccountState, Effort, PickRequest, Session, Size } from "./types.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
@@ -424,29 +424,96 @@ function notifyAgentParent(): Record<string, unknown> {
   // is reported as done (an API error such as a usage limit is reported as blocked).
   let told = state;
   let transcript: string | undefined;
+  let turn: string | undefined;
   if (state === "done") {
     const end = confirmedTurnEnd(session, v.session as string | undefined);
     if (!end) return { ...event, outcome: "skipped: turn not closed in the transcript" };
     told = end.end;
     transcript = end.file;
+    turn = end.uuid;
   }
+  if (told === "blocked") transcript ??= findTranscript(session, v.session as string | undefined);
+  return { ...event, ...reportTurnEnd(session, told, transcript, turn) };
+}
+
+/**
+ * Tells the agent's parent that it stopped: done, blocked (an API error; a per-model limit is
+ * handled by switching model instead) or waiting. `turn` is the id of the transcript entry that
+ * closed the turn, when known: each turn end is told once, even when Orca repeats a status or
+ * when `acr tick` sees the end before (or instead of) Orca.
+ */
+function reportTurnEnd(session: Session, told: string, transcript: string | undefined, turn?: string): Record<string, unknown> {
+  const event: Record<string, unknown> = {};
   if (told === "blocked") {
-    const switched = switchModelOnLimit(session, transcript ?? findTranscript(session, v.session as string | undefined));
+    if (!turn && transcript) turn = lastTurnEnd(transcript)?.uuid || undefined;
+    const switched = switchModelOnLimit(session, transcript);
     // Switched (or already handled): nothing more to tell. A failed switch is reported as blocked.
     if (switched && !String(switched.outcome).startsWith("failed")) return { ...event, ...switched };
     if (switched) Object.assign(event, { switch: switched });
   }
   if (!session.parent) return event;
   if (!liveTerminals().has(session.parent)) return { ...event, outcome: "skipped: parent gone" };
-  // One message per agent and state change: Orca can repeat a status. Under a lock: concurrent
-  // acr notify would each read, change and write the marks, and lose one another's.
+  // One message per agent and turn end. Under a lock: concurrent acr notify would each read,
+  // change and write the marks, and lose one another's.
   const key = told === "done" ? "done" : "waiting";
-  if (!markOnce(session.id, key)) return { ...event, outcome: "skipped: already told" };
+  if (!markTold(session.id, key, turn)) return { ...event, outcome: "skipped: already told" };
   orca(["terminal", "send", "--terminal", session.parent, "--text", notificationText(session, told), "--enter"]);
   return { ...event, outcome: `told ${told}` };
 }
 
+/**
+ * Orca sometimes sends no "done" when a turn ends (idle prompt after a final message, background
+ * tasks left running, an idle compaction): the agent stays « working » for Orca and its parent is
+ * never told. Each tick, a live agent Orca still shows working is reported as if Orca had sent
+ * "done" when its transcript closed the turn in the last half hour (older ends predate this check)
+ * and its screen shows no turn running (no « esc to interrupt »).
+ */
+function catchMissedTurnEnds(): void {
+  const states = readAgentStates();
+  const live = liveTerminals();
+  const t = now();
+  for (const s of readSessions()) {
+    if (s.mode !== "terminal" || !s.terminal || !live.has(s.terminal) || s.ts < t - 48 * 3600) continue;
+    if ((states[s.id]?.state ?? "working") !== "working") continue;
+    const file = findTranscript(s, undefined);
+    const end = file ? lastTurnEnd(file) : null;
+    if (!end || end.at < t - 1800) continue;
+    let tail: string[];
+    try {
+      tail = orca(["terminal", "read", "--terminal", s.terminal, "--screen"]).terminal?.tail ?? [];
+    } catch {
+      continue; // unreadable now: next tick
+    }
+    if (!tail.length || turnRunningOnScreen(tail)) continue;
+    logNotify({
+      source: "tick",
+      state: "working",
+      terminal: s.terminal,
+      matched: s.id,
+      missed: end.end,
+      ...reportTurnEnd(s, end.end, file, end.uuid),
+    });
+  }
+}
+
 const NOTIFIED = join(DATA, "notified.json");
+
+/**
+ * Records in notified.json that the parent was told `key` for this agent; false when it already was
+ * (the same turn end when `turn` is known, else the same state since the agent last started working)
+ * or the lock timed out.
+ */
+function markTold(id: string, key: string, turn: string | undefined): boolean {
+  const fresh = withLock(NOTIFIED, () => {
+    const seen = readNotified(NOTIFIED);
+    if (turn ? seen[`${id}:turn`] === turn : seen[id] === key) return false;
+    seen[id] = key;
+    if (turn) seen[`${id}:turn`] = turn;
+    writeAtomic(NOTIFIED, JSON.stringify(seen));
+    return true;
+  });
+  return fresh === true;
+}
 
 /** Records `value` under `key` in notified.json; false when it was already there (told before) or the lock timed out. */
 function markOnce(key: string, value: string): boolean {
@@ -530,12 +597,15 @@ function readNotified(file: string): Record<string, string> {
  * waits up to ~3 s for it. Without a transcript (not found), falls back to the terminal being idle
  * once the agent is over a minute old.
  */
-function confirmedTurnEnd(s: Session, claudeSession: string | undefined): { end: "done" | "blocked"; file?: string } | undefined {
+function confirmedTurnEnd(
+  s: Session,
+  claudeSession: string | undefined,
+): { end: "done" | "blocked"; file?: string; uuid?: string } | undefined {
   for (let i = 0; i < 7; i++) {
     const f = findTranscript(s, claudeSession);
     if (!f) break;
-    const end = turnEnd(f);
-    if (end) return { end, file: f };
+    const end = lastTurnEnd(f);
+    if (end) return { end: end.end, file: f, uuid: end.uuid || undefined };
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
   }
   if (findTranscript(s, claudeSession)) return undefined;
@@ -737,6 +807,7 @@ const commands: Record<string, () => void> = {
       const steps = [
         () => recordSample(accountStates(loadConfig()), now()),
         redeliver, // questions Jarvis or Friday could not receive yet
+        catchMissedTurnEnds, // agents whose end of turn Orca did not report
       ];
       for (const step of steps) {
         try {

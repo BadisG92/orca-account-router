@@ -6,13 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { apnsJwt, lineToPem, pemToLine } from "../src/apns.ts";
-import { dialogKeys, dialogOnScreen, lastTypedShows } from "../src/hub.ts";
+import { dialogKeys, dialogOnScreen, lastTypedShows, turnRunningOnScreen } from "../src/hub.ts";
 import {
   activityLine,
   findByPrompt,
   findBySessionId,
   lastApiError,
   lastMessages,
+  lastTurnEnd,
   modelLimit,
   pendingDialog,
   projectDirName,
@@ -287,6 +288,66 @@ test("turnEnd: a closed turn is done, an API error is blocked, a running turn is
     { flag: "a" },
   );
   assert.equal(turnEnd(file), "blocked");
+});
+
+// media-forge 20261210-6aa415: idle after its turn, Claude Code compacted the session ("Compacted
+// while idle"); the summary is a user entry and the agent was shown working for an hour.
+test("turnEnd: an idle compaction or a local command after a closed turn keeps it done", () => {
+  const { file } = transcript();
+  writeFileSync(
+    file,
+    line(asst([{ type: "text", text: "Livré." }], "2026-12-10T11:06:32.000Z")) +
+      line({ type: "system", subtype: "turn_duration", uuid: "end-1", timestamp: "2026-12-10T11:06:32.890Z" }) +
+      line({ type: "last-prompt" }) +
+      line({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "auto" } }) +
+      line(
+        user("This session is being continued from a previous conversation…", undefined, {
+          isCompactSummary: true,
+          isVisibleInTranscriptOnly: true,
+        }),
+      ) +
+      line({ type: "attachment", attachment: { type: "task_status" } }) +
+      line({ type: "system", subtype: "informational", content: "Compacted while idle" }),
+    { flag: "a" },
+  );
+  assert.equal(turnEnd(file), "done");
+  assert.deepEqual(lastTurnEnd(file), { end: "done", uuid: "end-1", at: Date.parse("2026-12-10T11:06:32.890Z") / 1000 });
+  // /model typed into an idle session: the command and its output are user entries, not a new turn.
+  writeFileSync(
+    file,
+    line(user("<command-name>/model</command-name>\n<command-args>opus</command-args>")) +
+      line(user([{ type: "text", text: "<local-command-stdout>Set model to Opus</local-command-stdout>" }])) +
+      line({ type: "system", subtype: "local_command" }),
+    { flag: "a" },
+  );
+  assert.equal(turnEnd(file), "done");
+  // A real message starts a turn.
+  writeFileSync(file, line(user("Continue avec la pose suivante")), { flag: "a" });
+  assert.equal(turnEnd(file), null);
+  assert.equal(lastTurnEnd(file), null);
+});
+
+test("turnEnd: a compaction in the middle of a turn leaves it running", () => {
+  const { file } = transcript(); // ends on a tool call
+  writeFileSync(
+    file,
+    line({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "auto" } }) +
+      line(user("This session is being continued…", undefined, { isCompactSummary: true })),
+    { flag: "a" },
+  );
+  assert.equal(turnEnd(file), null);
+});
+
+test("turnRunningOnScreen: only a running turn offers esc to interrupt", () => {
+  assert.equal(
+    turnRunningOnScreen(["❯", "  Opus 5.5 · media-forge", "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"]),
+    true,
+  );
+  // Idle prompt, even with background shells listed.
+  assert.equal(
+    turnRunningOnScreen(["❯", "  Opus 5.5 · revery-silk (master)", "  ⏵⏵ bypass permissions on (shift+tab to cycle) · 1 shell"]),
+    false,
+  );
 });
 
 test("transcript: pictures sent with SendUserFile, images only, resolved against cwd", () => {
