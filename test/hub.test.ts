@@ -6,6 +6,7 @@ import {
   checkAnswerable,
   HubError,
   orchestratorGuard,
+  PRIVATE_BODY,
   pairingDecision,
   parseAnswerBody,
   parseDeviceBody,
@@ -172,6 +173,14 @@ test("push payload: APPROVAL with a clear yes/no, else QUESTION", () => {
   assert.equal("approve" in q || "refuse" in q, false);
   assert.equal((q.aps as { alert: { body: string } }).alert.body.length, 180);
   assert.equal((pushPayload(approval({ options: [] })).aps as { category: string }).category, "QUESTION");
+});
+
+test("push payload of a private project: its title, nothing of the question, no answer from the lock screen", () => {
+  const p = pushPayload(approval(), { private: true });
+  const aps = p.aps as { alert: { title: string; body: string }; category: string };
+  assert.deepEqual(aps.alert, { title: "Décision · ryze", body: PRIVATE_BODY });
+  assert.equal(aps.category, "QUESTION");
+  assert.equal("approve" in p || "refuse" in p, false);
 });
 
 test("push: once per new pending critical approval; unregistered tokens dropped", () => {

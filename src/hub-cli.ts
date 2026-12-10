@@ -70,11 +70,19 @@ const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`)
 interface HubState extends PairState {
   apns?: { keyId: string; teamId: string };
   pushed: string[]; // critical approvals already notified
+  privateProjects?: string[]; // their notifications carry the title only (CV, applications: nothing on a locked phone)
 }
 
 function loadState(): HubState {
   const s = existsSync(HUB_FILE) ? (JSON.parse(readFileSync(HUB_FILE, "utf8")) as Partial<HubState>) : {};
-  return { claimed: !!s.claimed, openUntil: s.openUntil, allowed: s.allowed ?? DEFAULT_ALLOWED, apns: s.apns, pushed: s.pushed ?? [] };
+  return {
+    claimed: !!s.claimed,
+    openUntil: s.openUntil,
+    allowed: s.allowed ?? DEFAULT_ALLOWED,
+    apns: s.apns,
+    pushed: s.pushed ?? [],
+    ...(s.privateProjects ? { privateProjects: s.privateProjects } : {}),
+  };
 }
 
 function saveState(s: HubState): void {
@@ -518,7 +526,7 @@ async function pushNewApprovals(): Promise<void> {
     const s = loadState();
     if (!apnsReady(s) || !loadDevices().length) return;
     for (const a of toPush(pendingApprovals(loadApprovals()), s.pushed)) {
-      const r = await pushAll(pushPayload(a));
+      const r = await pushAll(pushPayload(a, { private: s.privateProjects?.includes(a.project) }));
       for (const line of r.results) log(`push ${a.id}: ${line}`);
       // Mark it unless every attempt failed for a transient reason (network): retried next round.
       if (r.sent > 0 || !loadDevices().length || r.results.every((x) => !x.endsWith("-> error"))) {

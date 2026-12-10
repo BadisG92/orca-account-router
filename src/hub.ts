@@ -287,9 +287,16 @@ export function yesNo(options: string[]): { approve: string; refuse: string } | 
   return approve && refuse ? { approve, refuse } : undefined;
 }
 
-export function pushPayload(a: Pick<Approval, "id" | "project" | "question" | "options">): Record<string, unknown> {
-  const body = a.question.length > 180 ? `${a.question.slice(0, 179)}…` : a.question;
-  const yn = yesNo(a.options);
+/** Said instead of the question of a private project: a locked phone shows its title, nothing of its content. */
+export const PRIVATE_BODY = "Une question t’attend dans Le Hub.";
+
+export function pushPayload(
+  a: Pick<Approval, "id" | "project" | "question" | "options">,
+  opts: { private?: boolean } = {},
+): Record<string, unknown> {
+  const body = opts.private ? PRIVATE_BODY : a.question.length > 180 ? `${a.question.slice(0, 179)}…` : a.question;
+  // No Approve / Refuse from the lock screen on a question it does not show.
+  const yn = opts.private ? undefined : yesNo(a.options);
   const payload: Record<string, unknown> = {
     aps: {
       alert: { title: `Décision · ${a.project}`, body },
