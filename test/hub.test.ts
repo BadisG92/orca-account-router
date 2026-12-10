@@ -163,8 +163,10 @@ test("push payload: APPROVAL with a clear yes/no, else QUESTION", () => {
       sound: "default",
       "interruption-level": "time-sensitive",
       category: "APPROVAL",
+      "mutable-content": 1,
     },
     approvalId: "q-abc123",
+    project: "ryze",
     approve: "oui",
     refuse: "non",
   });

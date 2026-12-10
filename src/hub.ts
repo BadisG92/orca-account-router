@@ -303,8 +303,11 @@ export function pushPayload(
       sound: "default",
       "interruption-level": "time-sensitive",
       category: yn ? "APPROVAL" : "QUESTION",
+      // The app's notification extension puts the asker's figurine and readable name on it.
+      "mutable-content": 1,
     },
     approvalId: a.id,
+    project: a.project,
   };
   if (yn) Object.assign(payload, yn);
   return payload;
