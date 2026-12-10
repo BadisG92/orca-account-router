@@ -23,6 +23,12 @@ export interface SystemStats {
   bootAt: number; // epoch s
   claudeProcs: number;
   apps: { name: string; bytes: number; procs: number }[]; // biggest first, then "Autres"
+  simulators?: Simulators; // booted iOS simulators; absent when simctl never answered
+}
+
+export interface Simulators {
+  booted: number;
+  names: string[];
 }
 
 const run = (cmd: string, args: string[]): string => execFileSync(cmd, args, { encoding: "utf8", timeout: 10_000 });
@@ -220,9 +226,32 @@ export function appMemory(top: string, ps: string): AppMemory {
  * Everything. Pass the app memory when it is already known (null: unknown, e.g. `top` timed out
  * under load: no app list, the rest is still read), or it is read now (~0.5 s).
  */
-export function systemStats(apps: AppMemory | null = readAppMemory()): SystemStats {
+export function systemStats(apps: AppMemory | null = readAppMemory(), simulators: Simulators | null = readSimulators()): SystemStats {
   const known = apps ?? { claudeProcs: claudeCount(), apps: [] };
-  return { ...quickStats(), claudeProcs: known.claudeProcs, apps: known.apps };
+  return { ...quickStats(), claudeProcs: known.claudeProcs, apps: known.apps, ...(simulators ? { simulators } : {}) };
+}
+
+// --- iOS simulators ---------------------------------------------------------------------------
+
+export const SIMCTL: [string, string[]] = ["/usr/bin/xcrun", ["simctl", "list", "devices", "booted", "-j"]];
+
+/** `xcrun simctl list devices booted -j` -> how many are booted and their names. */
+export function simulatorsOf(json: string): Simulators {
+  const devices = (JSON.parse(json) as { devices?: Record<string, { name: string; state: string }[]> }).devices ?? {};
+  const names = Object.values(devices)
+    .flat()
+    .filter((d) => d.state === "Booted")
+    .map((d) => d.name);
+  return { booted: names.length, names };
+}
+
+/** Booted simulators now (~0.1 s), null when simctl fails (no Xcode, timeout). */
+export function readSimulators(): Simulators | null {
+  try {
+    return simulatorsOf(run(...SIMCTL));
+  } catch {
+    return null;
+  }
 }
 
 /** Number of Claude Code processes, from `ps` alone (fast, unlike top). */

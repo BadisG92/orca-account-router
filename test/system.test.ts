@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { appMemory, appName, cpuBetween, parseSize } from "../src/system.ts";
+import { appMemory, appName, cpuBetween, parseSize, simulatorsOf } from "../src/system.ts";
 
 test("parses top memory sizes", () => {
   assert.equal(parseSize("50G"), 50 * 2 ** 30);
@@ -40,4 +40,19 @@ test("sums top footprints per app, biggest first, the rest under Autres", () => 
   ]);
   assert.equal(m.apps.length, 9);
   assert.deepEqual(m.apps[8], { name: "Autres", bytes: (1 + 2 + 3 + 4) * 2 ** 10, procs: 4 });
+});
+
+test("counts booted simulators from simctl JSON", () => {
+  const json = JSON.stringify({
+    devices: {
+      "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [
+        { name: "iPhone 17e", state: "Booted", udid: "A" },
+        { name: "ryze-audit", state: "Booted", udid: "B" },
+      ],
+      "com.apple.CoreSimulator.SimRuntime.watchOS-26-0": [],
+    },
+  });
+  assert.deepEqual(simulatorsOf(json), { booted: 2, names: ["iPhone 17e", "ryze-audit"] });
+  assert.deepEqual(simulatorsOf(JSON.stringify({ devices: {} })), { booted: 0, names: [] });
+  assert.throws(() => simulatorsOf("not json"));
 });

@@ -1,5 +1,6 @@
-// The two facts a snapshot needs that are slow to read: which Orca terminals are alive
-// (`orca terminal list`, ~0.2 s) and the memory per app (`top`, ~0.5 s). Their last reading is
+// The facts a snapshot needs that are slow to read: which Orca terminals are alive
+// (`orca terminal list`, ~0.2 s), the memory per app (`top`, ~0.5 s) and the booted iOS
+// simulators (`simctl`, ~0.1 s, reread at most every 30 s). Their last reading is
 // kept in ~/.acr/facts.json so that a snapshot never waits for them while it is recent:
 //
 //   younger than 3 s    used as it is
@@ -19,12 +20,14 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { readLiveTerminals } from "./launch.ts";
 import { DATA, writeAtomic } from "./store.ts";
-import { type AppMemory, appMemory, PS, TOP } from "./system.ts";
+import { type AppMemory, appMemory, PS, SIMCTL, type Simulators, simulatorsOf, TOP } from "./system.ts";
 
 export interface Facts {
   at: number; // epoch ms
   terminals: string[]; // handles of the live Orca terminals (empty when Orca is not reachable)
   memory: AppMemory | null; // null when top or ps never answered (a failed reading keeps the previous one)
+  simulators?: Simulators | null; // null when simctl never answered (a failed reading keeps the previous one)
+  simAt?: number; // epoch ms of the last simctl attempt
 }
 
 const FILE = join(DATA, "facts.json");
@@ -35,6 +38,7 @@ const run = promisify(execFile);
 const FRESH_MS = 3000;
 const MAX_STALE_MS = 60_000;
 const OLD_WAIT_MS = 4000;
+const SIM_EVERY_MS = 30_000;
 
 /** What to do with a reading of that age: use it, use it and refresh behind, or wait for a new one. */
 export function factsAction(ageMs: number): "use" | "refresh" | "wait" {
@@ -57,14 +61,25 @@ function load(): Facts | undefined {
 
 /** Read both facts now (top runs while Orca answers) and store them. Runs as `acr refresh-facts`. */
 export async function refreshFacts(): Promise<void> {
+  const prev = load();
+  const simDue = !prev?.simAt || Date.now() - prev.simAt >= SIM_EVERY_MS || Date.now() < prev.simAt;
+  const sims = simDue ? run(...SIMCTL, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined) : undefined;
   const top = run(...TOP, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined);
-  const terminals = [...(readLiveTerminals() ?? load()?.terminals ?? [])];
+  const terminals = [...(readLiveTerminals() ?? prev?.terminals ?? [])];
   const ps = await run(...PS, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined);
   const topOut = await top;
   // Under heavy load top can time out: the last memory per app is kept rather than none.
-  const memory = topOut && ps ? appMemory(topOut.stdout, ps.stdout) : (load()?.memory ?? null);
+  const memory = topOut && ps ? appMemory(topOut.stdout, ps.stdout) : (prev?.memory ?? null);
+  const simOut = await sims;
+  let simulators = prev?.simulators ?? null;
   try {
-    writeAtomic(FILE, JSON.stringify({ at: Date.now(), terminals, memory } satisfies Facts));
+    if (simOut) simulators = simulatorsOf(simOut.stdout);
+  } catch {
+    // unreadable output: keep the previous reading
+  }
+  const simAt = simDue ? Date.now() : prev?.simAt;
+  try {
+    writeAtomic(FILE, JSON.stringify({ at: Date.now(), terminals, memory, simulators, simAt } satisfies Facts));
   } catch {
     // another refresh wrote the file at the same moment: its reading is as good
   }

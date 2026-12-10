@@ -17,7 +17,7 @@ import type { ScopedLimit } from "./limits.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
 import { effectivePct } from "./pick.ts";
 import { accountStates, DATA, loadConfig, readJsonl, readSessions, writeAtomic } from "./store.ts";
-import { type AppMemory, quickStats, type SystemStats, systemStats } from "./system.ts";
+import { type AppMemory, quickStats, type Simulators, type SystemStats, systemStats } from "./system.ts";
 import type { AccountState, Orchestrator, Session } from "./types.ts";
 
 const HISTORY = join(DATA, "usage-history.jsonl");
@@ -129,6 +129,7 @@ export function buildSnapshot(
   live: Set<string>,
   now: number,
   memory?: AppMemory | null, // per-app memory when already known (null: unknown); read now (~0.5 s) when undefined
+  simulators?: Simulators | null, // booted simulators when already known (null: unknown); read now (~0.1 s) when undefined
 ): Snapshot {
   const agentStates = readAgentStates();
   const recent = sessions.filter((s) => s.ts > now - 48 * 3600).slice(-80);
@@ -198,7 +199,7 @@ export function buildSnapshot(
     // Launches waiting for the Mac to have room (admission.ts), newest first like the agents: « en file ».
     agents: [...queuedAgents(orchestrators), ...agents.reverse()],
     history: history(now),
-    system: attempt(() => systemStats(memory)),
+    system: attempt(() => systemStats(memory, simulators)),
   };
 }
 
@@ -229,7 +230,15 @@ export async function currentSnapshot(): Promise<Snapshot> {
   const sessions = readSessions();
   const now = Math.floor(Date.now() / 1000);
   const orchestrators = loadOrchestrators();
-  const built = buildSnapshot(accountStates(loadConfig(), sessions), sessions, orchestrators, new Set(f.terminals), now, f.memory);
+  const built = buildSnapshot(
+    accountStates(loadConfig(), sessions),
+    sessions,
+    orchestrators,
+    new Set(f.terminals),
+    now,
+    f.memory,
+    f.simulators ?? null,
+  );
   // Orca can miss the end of a turn: a "working" agent whose transcript closed its turn is shown done.
   const byId = new Map(sessions.map((x) => [x.id, x]));
   const snap = checkStates(
