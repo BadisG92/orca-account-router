@@ -172,6 +172,21 @@ export function answerStartupScreens(
 }
 
 /** Arguments of a headless `claude -p` run (the prompt goes on stdin). */
+// Since Claude Code 2.1.339 (and for `claude -p` since 2.1.341), continuing a conversation started
+// on another account stops on a "This session belongs to another account" screen (up to 60 s).
+// Sessions are shared between account folders on purpose (orchestrator failover, `--resume` from any
+// account): this documented variable turns that screen off. Claude Code itself is not modified.
+export const NO_ACCOUNT_DIALOG = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1";
+
+/** Environment of a headless run: the caller's, minus Orca's per-terminal variables, on `account`. */
+export function headlessEnv(parent: NodeJS.ProcessEnv, account: Account): Record<string, string> {
+  // Drop Orca's per-terminal variables so the child is not mistaken for the parent's session.
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parent)) if (v !== undefined && !k.startsWith("ORCA_")) env[k] = v;
+  const [name, value] = NO_ACCOUNT_DIALOG.split("=");
+  return { ...env, CLAUDE_CONFIG_DIR: account.configDir, JARVIS_CHILD: "1", BRAIN_SYNC: "1", ACR_ROLE: "worker", [name]: value };
+}
+
 export function headlessArgs(opts: { model: string; effort?: Effort; budgetUsd?: number }): string[] {
   const args = ["-p", "--model", opts.model, "--output-format", "text"];
   if (opts.effort) args.push("--effort", parseEffort(opts.effort));
@@ -191,13 +206,9 @@ export function runHeadless(opts: {
   ok: boolean;
   output: string;
 } {
-  // Drop Orca's per-terminal variables so the child is not mistaken for the parent's session.
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("ORCA_")) env[k] = v;
-  Object.assign(env, { CLAUDE_CONFIG_DIR: opts.account.configDir, JARVIS_CHILD: "1", BRAIN_SYNC: "1", ACR_ROLE: "worker" });
   const r = spawnSync("claude", headlessArgs(opts), {
     cwd: opts.project,
-    env,
+    env: headlessEnv(process.env, opts.account),
     input: opts.prompt,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,

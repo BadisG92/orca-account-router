@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CHILD_LANGUAGE, EFFORTS, effortFlag, headlessArgs, parseEffort, shq, terminalCommand } from "../src/launch.ts";
+import { CHILD_LANGUAGE, EFFORTS, effortFlag, headlessArgs, headlessEnv, parseEffort, shq, terminalCommand } from "../src/launch.ts";
 import { orchestratorCommand } from "../src/orchestrator.ts";
 import type { Effort } from "../src/types.ts";
 
@@ -59,6 +59,23 @@ test("orchestrator command: stored effort is passed on first start and on resume
   assert.doesNotMatch(orchestratorCommand(o, orch, true), /--effort/);
   // extra args still come last
   assert.match(orchestratorCommand({ ...o, effort: "low", extraArgs: "--foo" }, orch, true), /--effort 'low' --resume s1 .* '--foo'$/);
+});
+
+test("resuming on another account does not stop on Claude Code's account screen (orchestrators, headless runs)", () => {
+  const o = { project: "/p/x", name: "x", model: "opus", sessionId: "s1", startedAt: 0, env: { TOKEN: "keychain:svc" } };
+  const worker = { ...account, configDir: "/profiles/w" };
+  for (const resume of [true, false]) {
+    const cmd = orchestratorCommand(o, worker, resume);
+    assert.match(
+      cmd,
+      /^ACR_ROLE=orchestrator ACR_SCOPE='\/p\/x' CLAUDE_CONFIG_DIR='\/profiles\/w' CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 TOKEN=.* claude /,
+    );
+  }
+  const env = headlessEnv({ PATH: "/bin", ORCA_TERMINAL_HANDLE: "term_x" }, worker);
+  assert.equal(env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, "1");
+  assert.equal(env.CLAUDE_CONFIG_DIR, "/profiles/w");
+  assert.equal(env.PATH, "/bin");
+  assert.equal(env.ORCA_TERMINAL_HANDLE, undefined);
 });
 
 // The CLI itself, with HOME set to an empty temp folder: an invalid value stops before anything starts.

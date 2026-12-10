@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { effortFlag, orca, savePrompt, shq } from "./launch.ts";
+import { effortFlag, NO_ACCOUNT_DIALOG, orca, savePrompt, shq } from "./launch.ts";
 import { DATA, HOME, writeAtomic } from "./store.ts";
 import type { Account, Config, Orchestrator, Session } from "./types.ts";
 
@@ -75,7 +75,9 @@ export function startTerminal(o: Orchestrator, account: Account): string {
 export function orchestratorCommand(o: Orchestrator, account: Account, resume: boolean): string {
   const session = resume ? `--resume ${o.sessionId}` : `--session-id ${o.sessionId}`;
   const prompt = resume ? "" : ` "$(cat ${shq(savePrompt(`orch-${o.name}`, orchestratorPrompt(o)))})"`;
-  const env = `ACR_ROLE=orchestrator ACR_SCOPE=${shq(o.project)} CLAUDE_CONFIG_DIR=${shq(account.configDir)}${envPrefix(o.env ?? {})}`;
+  // NO_ACCOUNT_DIALOG: a restart on another account (failover) resumes the same conversation without
+  // stopping on Claude Code's "belongs to another account" screen.
+  const env = `ACR_ROLE=orchestrator ACR_SCOPE=${shq(o.project)} CLAUDE_CONFIG_DIR=${shq(account.configDir)} ${NO_ACCOUNT_DIALOG}${envPrefix(o.env ?? {})}`;
   const extra = splitArgs(o.extraArgs ?? "")
     .map((a) => ` ${shq(a)}`)
     .join("");

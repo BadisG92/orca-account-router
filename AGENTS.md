@@ -43,7 +43,7 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - An explicit `CLAUDE_CONFIG_DIR=` prefix on the command beats Orca's selected account; Orca's `env` from hooks does not (applied before Orca's own).
 - `orca terminal read` without `--screen` can miss the last menu lines (trust dialog).
 - Git worktrees inherit Claude Code's folder trust from their main repo.
-- Session history (`projects/`) is shared between account folders (Orca symlinks it), so `claude --resume <id>` works from any account: this is what makes orchestrator failover possible.
+- Session history (`projects/`) is shared between account folders (Orca symlinks it), so `claude --resume <id>` works from any account: this is what makes orchestrator failover possible. Since Claude Code 2.1.339 (2.1.341 for `claude -p`) such a resume stops on « This session belongs to another account » (default choice: Exit); orchestrator commands and headless runs set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` (documented in Claude Code's changelog) so it continues in the same session.
 - An `acr notify` message lands in the orchestrator's input; Claude Code queues it if a turn is running.
 - `--permission-mode dontAsk` + `--allowedTools mcp__claude-artifacts__db_write` still refuses db_write (that tool always asks); only bypass mode or a PermissionRequest hook answers it. `--permission-mode` on the command line beats the owner's `defaultMode: bypassPermissions`.
 - Allow rules for the Write tool are spelled `Edit(//abs/path/**)`, not `Write(...)`.

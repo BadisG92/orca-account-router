@@ -47,7 +47,7 @@ test("orchestrator command puts the env before claude, secret looked up, never i
   const cmd = orchestratorCommand(o, a, true);
   assert.match(
     cmd,
-    /CLAUDE_CONFIG_DIR='\/c' TELEGRAM_STATE_DIR='\/h\/.config\/friday\/telegram' TELEGRAM_BOT_TOKEN="\$\(security find-generic-password -s 'friday-telegram' -w\)" claude /,
+    /CLAUDE_CONFIG_DIR='\/c' CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 TELEGRAM_STATE_DIR='\/h\/.config\/friday\/telegram' TELEGRAM_BOT_TOKEN="\$\(security find-generic-password -s 'friday-telegram' -w\)" claude /,
   );
 });
 
