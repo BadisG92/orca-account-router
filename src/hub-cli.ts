@@ -465,9 +465,16 @@ function orchestrator(name: string, action: "stop" | "restart"): string {
 
 let jwtCache: { jwt: string; at: number; keyId: string } | undefined;
 
+// The APNs key, read from the keychain once per key id: `security` is a synchronous child process,
+// and pushes are checked every 15 s; it must not hold the event loop each time on a saturated Mac.
+// While no key is found, the keychain is asked again at most every 10 min.
+let apnsKey: { keyId: string; line?: string; at: number } | undefined;
+
 function apnsReady(s = loadState()): { cfg: ApnsConfig; pem: string } | undefined {
   if (!s.apns) return undefined;
-  const line = keychainGet(APNS_SERVICE);
+  const fresh = apnsKey?.keyId === s.apns.keyId && (apnsKey.line || Date.now() - apnsKey.at < 10 * 60_000);
+  if (!fresh) apnsKey = { keyId: s.apns.keyId, line: keychainGet(APNS_SERVICE), at: Date.now() };
+  const line = apnsKey?.line;
   if (!line) return undefined;
   return { cfg: { keyId: s.apns.keyId, teamId: s.apns.teamId, topic: APNS_TOPIC }, pem: lineToPem(line) };
 }

@@ -7,13 +7,20 @@
 // - quickStats (~15 ms): memory, CPU, disk, uptime, from Node's os/fs calls plus vm_stat and
 //   one sysctl. CPU is the share of busy time since the previous reading (kept in
 //   ~/.acr/cpu.json), so no call ever waits a second for a sample as `top` does.
-// - readAppMemory (~0.5 s): memory per app. Only `top` (setuid root) can read the footprint of
+// - appMemory (~0.5 s): memory per app. Only `top` (setuid root) can read the footprint of
 //   every process, and it takes that long; facts.ts keeps its last result for fast snapshots.
+//
+// systemStats (the snapshot's reading) runs its commands asynchronously: `acr hub serve` builds
+// snapshots in its own process, and a fork that crawls on a saturated Mac must never hold the
+// server's event loop (GET /v1/health answers at once, so the phone can tell « saturé » from
+// « injoignable »). quickStats and memState stay synchronous for the CLI (tick, admission).
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, statfsSync } from "node:fs";
 import { cpus, homedir, loadavg, totalmem } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
 import { DATA, writeAtomic } from "./store.ts";
 
 export interface SystemStats {
@@ -32,6 +39,10 @@ export interface Simulators {
 }
 
 const run = (cmd: string, args: string[]): string => execFileSync(cmd, args, { encoding: "utf8", timeout: 10_000 });
+const execAsync = promisify(execFile);
+/** run() without blocking the event loop. */
+const runAsync = async (cmd: string, args: string[]): Promise<string> =>
+  (await execAsync(cmd, args, { encoding: "utf8", timeout: 10_000, maxBuffer: 8 << 20 })).stdout;
 
 /** "50G", "687M+", "433K-" -> bytes. */
 export function parseSize(s: string): number {
@@ -95,22 +106,39 @@ export function cpuBetween(prev: Pick<CpuReading, "busy" | "total">, cur: Pick<C
  * between two ticks. Without a usable previous reading, one 100 ms sample is taken instead.
  */
 function cpuPct(): number {
+  const pct = cpuSincePrevious();
+  if (pct !== undefined) return pct;
+  const start = cpuTicks();
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); // sleep 100 ms
+  return saveCpu(cpuTicks(), cpuBetween(start, cpuTicks()) ?? 0);
+}
+
+/** cpuPct() whose 100 ms sample (when needed) waits without blocking the event loop. */
+async function cpuPctAsync(): Promise<number> {
+  const pct = cpuSincePrevious();
+  if (pct !== undefined) return pct;
+  const start = cpuTicks();
+  await sleep(100);
+  const cur = cpuTicks();
+  return saveCpu(cur, cpuBetween(start, cur) ?? 0);
+}
+
+/** CPU % from the previous reading in cpu.json, or undefined when there is no usable one. */
+function cpuSincePrevious(): number | undefined {
   let prev: CpuReading | undefined;
   try {
     prev = JSON.parse(readFileSync(CPU_FILE, "utf8")) as CpuReading;
   } catch {
     // first reading, or the file is being rewritten
   }
-  let cur = cpuTicks();
+  const cur = cpuTicks();
   const age = prev ? cur.at - prev.at : Number.POSITIVE_INFINITY;
   if (prev && age >= 0 && age < CPU_MIN_WINDOW) return prev.pct;
-  let pct = prev && age >= 0 && age <= CPU_MAX_WINDOW ? cpuBetween(prev, cur) : undefined;
-  if (pct === undefined) {
-    const start = cur;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); // sleep 100 ms
-    cur = cpuTicks();
-    pct = cpuBetween(start, cur) ?? 0;
-  }
+  const pct = prev && age >= 0 && age <= CPU_MAX_WINDOW ? cpuBetween(prev, cur) : undefined;
+  return pct === undefined ? undefined : saveCpu(cur, pct);
+}
+
+function saveCpu(cur: Omit<CpuReading, "pct">, pct: number): number {
   try {
     writeAtomic(CPU_FILE, JSON.stringify({ ...cur, pct }));
   } catch {
@@ -149,6 +177,9 @@ export function swapOf(line: string): number | undefined {
 }
 
 /** Memory pressure and swap, each read on its own: one failing sysctl does not lose the other. */
+const PRESSURE_KEY = "kern.memorystatus_vm_pressure_level";
+const SWAP_KEY = "vm.swapusage";
+
 export function memState(): { pressure: Pressure; swap: number } {
   const read = (key: string) => {
     try {
@@ -157,8 +188,18 @@ export function memState(): { pressure: Pressure; swap: number } {
       return "";
     }
   };
-  const pressure = pressureOf(read("kern.memorystatus_vm_pressure_level"));
-  const swap = swapOf(read("vm.swapusage"));
+  return memFrom(read(PRESSURE_KEY), read(SWAP_KEY));
+}
+
+async function memStateAsync(): Promise<{ pressure: Pressure; swap: number }> {
+  const read = (key: string) => runAsync("/usr/sbin/sysctl", ["-n", key]).catch(() => "");
+  const [level, swap] = await Promise.all([read(PRESSURE_KEY), read(SWAP_KEY)]);
+  return memFrom(level, swap);
+}
+
+function memFrom(level: string, swapLine: string): { pressure: Pressure; swap: number } {
+  const pressure = pressureOf(level);
+  const swap = swapOf(swapLine);
   if (!pressure || swap === undefined) throw new Error("sysctl gave no memory pressure or swap");
   return { pressure, swap };
 }
@@ -167,19 +208,37 @@ export function memState(): { pressure: Pressure; swap: number } {
 
 export type QuickStats = Pick<SystemStats, "mem" | "cpu" | "disk" | "bootAt">;
 
+const VM_STAT: [string, string[]] = ["/usr/bin/vm_stat", []];
+const BOOT_TIME: [string, string[]] = ["/usr/sbin/sysctl", ["-n", "kern.boottime"]];
+
 export function quickStats(): QuickStats {
-  const disk = statfsSync("/System/Volumes/Data"); // what `df` prints: size, and space free for the user
-  let bootAt = 0;
+  let boot = "";
   try {
-    bootAt = Number(/sec = (\d+)/.exec(run("/usr/sbin/sysctl", ["-n", "kern.boottime"]))?.[1] ?? 0);
+    boot = run(...BOOT_TIME);
   } catch {
     // shown as unknown
   }
+  return quickFrom(run(...VM_STAT), boot, memState(), cpuPct());
+}
+
+/** quickStats() without blocking the event loop (the commands run side by side). */
+export async function quickStatsAsync(): Promise<QuickStats> {
+  const [vmStat, boot, mem, pct] = await Promise.all([
+    runAsync(...VM_STAT),
+    runAsync(...BOOT_TIME).catch(() => ""), // shown as unknown
+    memStateAsync(),
+    cpuPctAsync(),
+  ]);
+  return quickFrom(vmStat, boot, mem, pct);
+}
+
+function quickFrom(vmStat: string, boot: string, mem: { pressure: Pressure; swap: number }, pct: number): QuickStats {
+  const disk = statfsSync("/System/Volumes/Data"); // what `df` prints: size, and space free for the user
   return {
-    mem: { total: totalmem(), used: memUsed(run("/usr/bin/vm_stat", [])), ...memState() },
-    cpu: { pct: cpuPct(), cores: cpus().length, load: Math.round(loadavg()[0] * 100) / 100 },
+    mem: { total: totalmem(), used: memUsed(vmStat), ...mem },
+    cpu: { pct, cores: cpus().length, load: Math.round(loadavg()[0] * 100) / 100 },
     disk: { total: disk.blocks * disk.bsize, free: disk.bavail * disk.bsize },
-    bootAt,
+    bootAt: Number(/sec = (\d+)/.exec(boot)?.[1] ?? 0),
   };
 }
 
@@ -191,8 +250,6 @@ export type AppMemory = Pick<SystemStats, "claudeProcs" | "apps">;
 // local image model. ps gives pid -> executable path (comm only: no arguments).
 export const TOP: [string, string[]] = ["/usr/bin/top", ["-l", "1", "-n", "5000", "-stats", "pid,mem"]];
 export const PS: [string, string[]] = ["/bin/ps", ["-axo", "pid=,comm="]];
-
-export const readAppMemory = (): AppMemory => appMemory(run(...TOP), run(...PS));
 
 /** Group the footprints `top` printed under app names, using the paths `ps` printed. */
 export function appMemory(top: string, ps: string): AppMemory {
@@ -226,9 +283,9 @@ export function appMemory(top: string, ps: string): AppMemory {
  * Everything. Pass the app memory when it is already known (null: unknown, e.g. `top` timed out
  * under load: no app list, the rest is still read), or it is read now (~0.5 s).
  */
-export function systemStats(apps: AppMemory | null = readAppMemory(), simulators: Simulators | null = readSimulators()): SystemStats {
-  const known = apps ?? { claudeProcs: claudeCount(), apps: [] };
-  return { ...quickStats(), claudeProcs: known.claudeProcs, apps: known.apps, ...(simulators ? { simulators } : {}) };
+export async function systemStats(apps: AppMemory | null, simulators: Simulators | null): Promise<SystemStats> {
+  const [quick, claudeProcs] = await Promise.all([quickStatsAsync(), apps ? apps.claudeProcs : claudeCount()]);
+  return { ...quick, claudeProcs, apps: apps?.apps ?? [], ...(simulators ? { simulators } : {}) };
 }
 
 // --- iOS simulators ---------------------------------------------------------------------------
@@ -245,19 +302,10 @@ export function simulatorsOf(json: string): Simulators {
   return { booted: names.length, names };
 }
 
-/** Booted simulators now (~0.1 s), null when simctl fails (no Xcode, timeout). */
-export function readSimulators(): Simulators | null {
-  try {
-    return simulatorsOf(run(...SIMCTL));
-  } catch {
-    return null;
-  }
-}
-
 /** Number of Claude Code processes, from `ps` alone (fast, unlike top). */
-function claudeCount(): number {
+async function claudeCount(): Promise<number> {
   try {
-    return appMemory("", run(...PS)).claudeProcs;
+    return appMemory("", await runAsync(...PS)).claudeProcs;
   } catch {
     return 0;
   }

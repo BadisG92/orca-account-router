@@ -16,8 +16,8 @@ import { readHudLog } from "./hud.ts";
 import type { ScopedLimit } from "./limits.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
 import { effectivePct } from "./pick.ts";
-import { accountStates, DATA, loadConfig, readJsonl, readSessions, writeAtomic } from "./store.ts";
-import { type AppMemory, quickStats, type Simulators, type SystemStats, systemStats } from "./system.ts";
+import { accountStates, DATA, loadConfig, loggedInDirs, readJsonl, readSessions, writeAtomic } from "./store.ts";
+import { quickStats, type SystemStats, systemStats } from "./system.ts";
 import type { AccountState, Orchestrator, Session } from "./types.ts";
 
 const HISTORY = join(DATA, "usage-history.jsonl");
@@ -128,8 +128,7 @@ export function buildSnapshot(
   orchestrators: Orchestrator[],
   live: Set<string>,
   now: number,
-  memory?: AppMemory | null, // per-app memory when already known (null: unknown); read now (~0.5 s) when undefined
-  simulators?: Simulators | null, // booted simulators when already known (null: unknown); read now (~0.1 s) when undefined
+  system: SystemStats | undefined, // Mac health, read beforehand without blocking (undefined: unreadable)
 ): Snapshot {
   const agentStates = readAgentStates();
   const recent = sessions.filter((s) => s.ts > now - 48 * 3600).slice(-80);
@@ -199,7 +198,7 @@ export function buildSnapshot(
     // Launches waiting for the Mac to have room (admission.ts), newest first like the agents: « en file ».
     agents: [...queuedAgents(orchestrators), ...agents.reverse()],
     history: history(now),
-    system: attempt(() => systemStats(memory, simulators)),
+    system,
   };
 }
 
@@ -223,22 +222,19 @@ function queuedAgents(orchestrators: Orchestrator[]): Snapshot["agents"] {
 
 /**
  * The snapshot of this moment, fast: live terminals and per-app memory come from facts.ts (a few
- * seconds old at most while snapshots are being asked for), everything else is read now.
+ * seconds old at most while snapshots are being asked for), everything else is read now. Every
+ * command it runs (sysctl, vm_stat, security, ps) is asynchronous: `acr hub serve` builds snapshots
+ * in its own process and must keep answering (GET /v1/health) while the Mac is saturated.
  */
 export async function currentSnapshot(): Promise<Snapshot> {
   const f = await facts();
+  const cfg = loadConfig();
+  const [system, loggedIn] = await Promise.all([systemStats(f.memory, f.simulators ?? null).catch(() => undefined), loggedInDirs(cfg)]);
   const sessions = readSessions();
   const now = Math.floor(Date.now() / 1000);
   const orchestrators = loadOrchestrators();
-  const built = buildSnapshot(
-    accountStates(loadConfig(), sessions),
-    sessions,
-    orchestrators,
-    new Set(f.terminals),
-    now,
-    f.memory,
-    f.simulators ?? null,
-  );
+  const states = accountStates(cfg, sessions, (dir) => loggedIn.has(dir));
+  const built = buildSnapshot(states, sessions, orchestrators, new Set(f.terminals), now, system);
   // Orca can miss the end of a turn: a "working" agent whose transcript closed its turn is shown done.
   const byId = new Map(sessions.map((x) => [x.id, x]));
   const snap = checkStates(

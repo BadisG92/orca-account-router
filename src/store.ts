@@ -1,7 +1,7 @@
 // Local state: config, usage snapshots, Keychain presence check and the session log.
 // Everything lives in ~/.acr (override with ACR_HOME). No secret is ever read or written.
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -69,13 +69,24 @@ export function keychainService(configDir: string): string {
  */
 export function isLoggedIn(configDir: string): boolean {
   try {
-    execFileSync("/usr/bin/security", ["find-generic-password", "-s", keychainService(configDir), "-a", userInfo().username], {
-      stdio: "ignore",
-    });
+    execFileSync("/usr/bin/security", keychainLookup(configDir), { stdio: "ignore" });
     return true;
   } catch {
     return false;
   }
+}
+
+const keychainLookup = (configDir: string) => ["find-generic-password", "-s", keychainService(configDir), "-a", userInfo().username];
+
+/** isLoggedIn() for every account, without blocking the event loop (for `acr hub serve`). */
+export async function loggedInDirs(cfg: Config): Promise<Set<string>> {
+  const check = (dir: string) =>
+    new Promise<boolean>((done) => {
+      execFile("/usr/bin/security", keychainLookup(dir), { timeout: 10_000 }, (err) => done(!err));
+    });
+  const dirs = cfg.accounts.map((a) => a.configDir);
+  const ok = await Promise.all(dirs.map(check));
+  return new Set(dirs.filter((_, i) => ok[i]));
 }
 
 /**
@@ -155,7 +166,11 @@ export function logSession(s: Session): void {
 }
 
 /** Current state of every account: logged in, usage, and launches newer than its snapshot. */
-export function accountStates(cfg: Config, sessions = readSessions()): AccountState[] {
+export function accountStates(
+  cfg: Config,
+  sessions = readSessions(),
+  loggedIn: (configDir: string) => boolean = isLoggedIn,
+): AccountState[] {
   return cfg.accounts.map((account: Account) => {
     const usage = readUsage(account.configDir);
     const since = usage?.ts ?? 0;
@@ -163,6 +178,6 @@ export function accountStates(cfg: Config, sessions = readSessions()): AccountSt
     // launches in a row spread over accounts. Ignore anything older than 5 hours.
     const horizon = Date.now() / 1000 - 5 * 3600;
     const inFlight: Size[] = sessions.filter((s) => s.account === account.id && s.ts > since && s.ts > horizon).map((s) => s.size);
-    return { account, loggedIn: isLoggedIn(account.configDir), usage, inFlight };
+    return { account, loggedIn: loggedIn(account.configDir), usage, inFlight };
   });
 }
