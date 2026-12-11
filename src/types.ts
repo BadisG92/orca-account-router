@@ -82,6 +82,9 @@ export interface PickRequest {
   account?: string; // forced by the caller (orchestrator or user)
   // Accounts whose own weekly limit for `model` is full (Fable…), read just before the launch.
   modelFull?: Record<string, string>; // account id -> why, e.g. "Fable 100 %"
+  // The requested model's own weekly use per account (same reading): counts instead of the
+  // account's week when higher.
+  modelWeek?: Record<string, { usedPct: number; resetsAt: number | null }>;
 }
 
 export interface AccountState {

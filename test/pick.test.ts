@@ -253,3 +253,22 @@ test("an account with no 5-hour reading ranks after accounts with one, and is st
   assert.ok(alone.ok && alone.account.id === "support");
   assert.match(alone.reason, /5h unknown/);
 });
+
+test("for Fable, the account's own Fable week counts when fuller than its week", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const states = [withWeeklyReset(state(a, 10, 40), 2), withWeeklyReset(state(b, 10, 40), 5)];
+  const fable = { ...req, model: "fable", size: "s" as const };
+  // a resets first, but its Fable week is nearly full: b keeps the margin, so b wins.
+  const r = pick(
+    cfg([a, b]),
+    states,
+    { ...fable, modelWeek: { a: { usedPct: 92, resetsAt: NOW + 2 * 86400 }, b: { usedPct: 20, resetsAt: null } } },
+    NOW,
+    HOME,
+  );
+  assert.ok(r.ok && r.account.id === "b");
+  // Without the Fable reading, the soonest week wins as usual.
+  const plain = pick(cfg([a, b]), states, fable, NOW, HOME);
+  assert.ok(plain.ok && plain.account.id === "a");
+  assert.match(r.reason, /7d 40%/);
+});

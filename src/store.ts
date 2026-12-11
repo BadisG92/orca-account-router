@@ -3,7 +3,7 @@
 
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import type { Account, AccountState, Config, Session, Size, Usage, Window } from "./types.ts";
@@ -97,7 +97,7 @@ export function readUsage(configDir: string, now = Math.floor(Date.now() / 1000)
   const raw: RawReading[] = [];
   const last = join(configDir, ".acr-usage.json");
   try {
-    if (existsSync(last)) raw.push(JSON.parse(readFileSync(last, "utf8")));
+    if (existsSync(last)) raw.push(readingAsOfChange(last, JSON.parse(readFileSync(last, "utf8"))));
   } catch {
     // a half-written or foreign file is treated as "no data"
   }
@@ -106,34 +106,54 @@ export function readUsage(configDir: string, now = Math.floor(Date.now() / 1000)
 }
 
 type RawWindow = { used_percentage?: number; resets_at?: number };
-export type RawReading = { rate_limits?: { five_hour?: RawWindow; seven_day?: RawWindow }; ts?: number };
+export type RawReading = { rate_limits?: { five_hour?: RawWindow; seven_day?: RawWindow }; ts?: number; session_id?: string };
+
+/**
+ * The status line rewrites .acr-usage.json at every redraw with the time of the redraw, but an idle
+ * session keeps showing the figures of its last request: contact showed a 39 % week, true on
+ * 2026-12-10, as if read a day later (its other sessions said 74 %). The session's key file
+ * (`.acr-usage.json.<session>.last`) is written only when its figures change: its time is the
+ * reading's real time.
+ */
+function readingAsOfChange(file: string, r: RawReading): RawReading {
+  if (!r.session_id || !/^[0-9a-f-]+$/.test(r.session_id)) return r;
+  const key = `${file}.${r.session_id}.last`;
+  try {
+    if (readFileSync(key, "utf8") !== JSON.stringify(r.rate_limits)) return r;
+    return { ...r, ts: Math.min(r.ts ?? 0, Math.floor(statSync(key).mtimeMs / 1000)) };
+  } catch {
+    return r;
+  }
+}
 
 /**
  * One usage out of several readings. Sessions of one account do not all report the same windows:
  * a reading can lack the 5-hour window (a `claude -p` automation on the support account did, and
- * hid a 17 % window), or carry another weekly figure. Per window, only readings whose window has not
- * reset yet count, and the highest use wins: an account is never shown with more room than one of
- * its sessions reported (a wrong "room" blocks agents mid-task; a cautious one only routes elsewhere).
- * Weekly readings older than WEEK_READING_AGE are left out (except the newest), so an odd one cannot weigh for a week.
+ * hid a 17 % window), and an idle session shows the figures of its last request. Every session of
+ * an account reports the same account-wide figures at the same moment (checked 2026-12-12: Fable
+ * and Opus sessions of support side by side), and use only grows inside a window: per window, the
+ * highest use among readings not reset yet is the true one, however old; a lower one is stale.
+ * When every 5-hour reading is past its reset, the window is known to be fresh (0 %): it is kept,
+ * expired, rather than reported unknown (owner's rule, 2026-12-12).
  */
-export const WEEK_READING_AGE = 6 * 3600;
-
 export function mergeReadings(readings: RawReading[], now: number): Usage | undefined {
   if (!readings.length) return undefined;
   const latest = Math.max(...readings.map((r) => r.ts ?? 0));
-  const best = (pick: (r: RawReading) => RawWindow | undefined, maxAge = Number.POSITIVE_INFINITY): Window | undefined => {
+  const best = (pick: (r: RawReading) => RawWindow | undefined, keepExpired = false): Window | undefined => {
     let out: Window | undefined;
+    let expired: Window | undefined; // the last window that has reset
     for (const r of readings) {
-      if (now - (r.ts ?? 0) > maxAge && (r.ts ?? 0) < latest) continue; // the newest reading always counts
       const w = pick(r);
-      if (!w || typeof w.used_percentage !== "number" || typeof w.resets_at !== "number" || w.resets_at <= now) continue;
-      if (!out || w.used_percentage > out.usedPct) out = { usedPct: w.used_percentage, resetsAt: w.resets_at };
+      if (!w || typeof w.used_percentage !== "number" || typeof w.resets_at !== "number") continue;
+      if (w.resets_at <= now) {
+        if (!expired || w.resets_at > expired.resetsAt) expired = { usedPct: w.used_percentage, resetsAt: w.resets_at };
+      } else if (!out || w.used_percentage > out.usedPct) out = { usedPct: w.used_percentage, resetsAt: w.resets_at };
     }
-    return out;
+    return out ?? (keepExpired ? expired : undefined);
   };
   return {
-    fiveHour: best((r) => r.rate_limits?.five_hour),
-    sevenDay: best((r) => r.rate_limits?.seven_day, WEEK_READING_AGE),
+    fiveHour: best((r) => r.rate_limits?.five_hour, true), // expired: effectivePct gives 0 %
+    sevenDay: best((r) => r.rate_limits?.seven_day),
     ts: latest,
   };
 }

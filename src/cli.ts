@@ -168,21 +168,28 @@ function refresh(): void {
 function choose(req: PickRequest, readModelLimits = false) {
   const cfg = loadConfig();
   const states = accountStates(cfg);
-  if (readModelLimits && !req.account && hasModelLimit(req.model)) req = { ...req, modelFull: modelFullFor(states, req) };
+  if (readModelLimits && !req.account && hasModelLimit(req.model)) req = { ...req, ...modelLimitsFor(states, req) };
   const r = pick(cfg, states, req, now(), HOME);
   const skipped = Object.entries(req.modelFull ?? {}).map(([id, why]) => `${id} ${why}`);
   return r.ok && skipped.length ? { ...r, reason: `${r.reason}; skipped, ${req.model} limit full: ${skipped.join(", ")}` } : r;
 }
 
-/** Eligible signed-in accounts whose own limit for the requested model is full, with why ("Fable 100 %"). */
-function modelFullFor(states: AccountState[], req: PickRequest): Record<string, string> {
-  const out: Record<string, string> = {};
+/**
+ * The requested model's own weekly limit on each eligible signed-in account: full ones with why
+ * ("Fable 100 %"), and every reading, which counts instead of the account's week when fuller.
+ */
+function modelLimitsFor(states: AccountState[], req: PickRequest): Pick<PickRequest, "modelFull" | "modelWeek"> {
+  const modelFull: Record<string, string> = {};
+  const modelWeek: NonNullable<PickRequest["modelWeek"]> = {};
   for (const s of states) {
     if (!s.loggedIn || !eligible(s.account, req, HOME)) continue;
-    const full = modelLimitFull(limitsFor(s.account.id, s.account.configDir, now()).limits, req.model, now());
-    if (full) out[s.account.id] = `${full.name} ${Math.round(full.pct)} %`;
+    const limits = limitsFor(s.account.id, s.account.configDir, now()).limits;
+    const full = modelLimitFull(limits, req.model, now());
+    if (full) modelFull[s.account.id] = `${full.name} ${Math.round(full.pct)} %`;
+    const own = limits.find((l) => req.model.toLowerCase().includes(l.name.toLowerCase()));
+    if (own) modelWeek[s.account.id] = { usedPct: own.pct, resetsAt: own.resetsAt };
   }
-  return out;
+  return { modelFull, modelWeek };
 }
 
 function cmdInit(): void {

@@ -114,6 +114,19 @@ function resetHint(s: AccountState, now: number): string {
 }
 
 /**
+ * A model with its own weekly limit (Fable) can be fuller than the account's week: for a launch on
+ * that model, the fuller of the two counts (room and reset order).
+ */
+export function withModelWeek(s: AccountState, req: PickRequest, now: number): AccountState {
+  const m = req.modelWeek?.[s.account.id];
+  if (!m || (m.resetsAt !== null && m.resetsAt <= now)) return s;
+  const week = s.usage?.sevenDay;
+  if (week && effectivePct(week, now) >= m.usedPct) return s;
+  const resetsAt = m.resetsAt ?? (week && week.resetsAt > now ? week.resetsAt : now + WEEK_S);
+  return { ...s, usage: { ts: s.usage?.ts ?? now, ...s.usage, sevenDay: { usedPct: m.usedPct, resetsAt } } };
+}
+
+/**
  * Rules, in order:
  * 1. A forced account (caller's choice) is used if it exists, is logged in and may serve the project.
  * 2. A pinned account for the project (mission account) is used, or the launch is refused: work is
@@ -125,7 +138,8 @@ function resetHint(s: AccountState, now: number): string {
  *    more, and workers with no 5-hour reading come after those with one.
  * 4. The orchestrator account is a backup only when no worker can take the task.
  */
-export function pick(cfg: Config, states: AccountState[], req: PickRequest, now: number, home: string): PickResult {
+export function pick(cfg: Config, accountStates: AccountState[], req: PickRequest, now: number, home: string): PickResult {
+  const states = accountStates.map((s) => withModelWeek(s, req, now));
   const byId = new Map(states.map((s) => [s.account.id, s]));
 
   if (req.account) {
