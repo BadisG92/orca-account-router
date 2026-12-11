@@ -14,6 +14,7 @@ let pairing: PairState = { claimed: false, allowed: ["iphone-13-pro"] };
 const hud: HudResult[] = [];
 const typed: string[] = [];
 const answered: string[] = [];
+const logs = new Map<string, number>();
 const uploads = new Map<string, { ext: string; size: number }>();
 const devices: unknown[] = [];
 const activityTokens: unknown[] = [];
@@ -98,6 +99,10 @@ const server = createHubServer({
   },
   readFile: (p) => (p === "/x/board-B.png" ? Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]) : undefined),
   saveUpload: (id, ext, data) => void uploads.set(id, { ext, size: data.length }),
+  saveLog: (id, data) => {
+    logs.set(id, data.length);
+    return `/logs/${id}.json`;
+  },
   uploadPath: (id) => (uploads.has(id) ? `/up/${id}.${uploads.get(id)?.ext}` : undefined),
   hudLog: () => hud,
   logHud: (r) => void hud.push(r),
@@ -303,6 +308,19 @@ test("uploads: JPEG/PNG only, by uuid, then attached to a mission", async () => 
   assert.equal((await call("POST", "/v1/approvals/q-abc123/answer", { attachments: [id] })).status, 200);
   assert.equal(answered.at(-1), `q-abc123: [Images jointes : /up/${id}.jpg]`);
   assert.equal((await call("POST", "/v1/approvals/q-abc123/answer", { answer: "x", attachments: unknown.attachments })).status, 400);
+});
+
+test("logs: JSON by uuid, kept on the Mac, its path returned", async () => {
+  const id = "21111111-2222-4333-8444-555566667777";
+  const put = async (path: string, body: string) => {
+    const r = await fetch(base + path, { method: "PUT", headers: auth, body });
+    return { status: r.status, json: (await r.json()) as Record<string, unknown> };
+  };
+  assert.equal((await fetch(`${base}/v1/logs/${id}`, { method: "PUT", body: "{}" })).status, 401);
+  assert.equal((await put("/v1/logs/not-a-uuid", "{}")).status, 400);
+  assert.equal((await put(`/v1/logs/${id}`, "pas du json")).status, 415);
+  assert.deepEqual((await put(`/v1/logs/${id.toUpperCase()}`, '{"lines":[]}')).json, { ok: true, id, path: `/logs/${id}.json` });
+  assert.equal(logs.get(id), 12);
 });
 
 test("orchestrators: stop/restart only when idle (restart also when stopped)", async () => {

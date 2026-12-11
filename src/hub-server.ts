@@ -19,6 +19,7 @@ import {
   imageExtension,
   type JournalEntry,
   MAX_BODY,
+  MAX_LOG,
   MAX_UPLOAD,
   missionWithImages,
   NAME_RE,
@@ -73,6 +74,8 @@ export interface HubDeps {
   addActivityToken: (kind: ActivityKind, t: ActivityToken) => string;
   // Uploaded images: kept as files on the Mac, the agent gets their paths.
   saveUpload: (id: string, ext: "jpg" | "png", data: Buffer) => void;
+  /** Store a log the app sends (JSON); returns where it is on the Mac. */
+  saveLog: (id: string, data: Buffer) => string;
   uploadPath: (id: string) => string | undefined;
   readFile: (path: string) => Buffer | undefined; // a picture an agent sent to Badis
   hudLog: () => HudResult[];
@@ -304,6 +307,18 @@ export function createHubServer(deps: HubDeps): Server {
     }
 
     if (method === "PUT") {
+      const log = /^\/v1\/logs\/([^/]+)$/.exec(path);
+      if (log) {
+        if (!UUID_RE.test(log[1])) throw new HubError(400, "identifiant de journal invalide (UUID attendu)");
+        const data = await readRaw(req, MAX_LOG);
+        try {
+          JSON.parse(data.toString("utf8"));
+        } catch {
+          throw new HubError(415, "journal JSON attendu");
+        }
+        const id = log[1].toLowerCase();
+        return send(res, 200, { ok: true, id, path: deps.saveLog(id, data) });
+      }
       const up = /^\/v1\/uploads\/([^/]+)$/.exec(path);
       if (!up) throw new HubError(404, "route inconnue");
       if (!UUID_RE.test(up[1])) throw new HubError(400, "identifiant d'image invalide (UUID attendu)");

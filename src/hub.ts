@@ -11,6 +11,8 @@ export const HUB_PORT = 8787;
 export const API_VERSION = 1;
 export const MAX_BODY = 16 * 1024; // bytes; the largest legitimate body is a 4000-char mission
 export const MAX_UPLOAD = 10 * 1024 * 1024; // bytes; one image (the app sends JPEG, longest side 2048 px)
+/** A log the app sends: its last few thousand lines, JSON. */
+export const MAX_LOG = 4 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 4;
 export const UPLOAD_KEEP = 30 * 24 * 3600; // seconds an uploaded image stays on the Mac
 export const DEFAULT_ALLOWED = ["iphone-13-pro"];

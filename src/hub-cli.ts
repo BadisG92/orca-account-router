@@ -73,6 +73,9 @@ const DEVICES_FILE = join(DATA, "hub-devices.json");
 const ACTIVITIES_FILE = join(DATA, "hub-activities.json");
 const LOG_FILE = join(DATA, "hub.log");
 const UPLOADS = join(DATA, "hub-uploads");
+const LOGS = join(DATA, "hub-logs");
+/** How long the app's logs are kept on the Mac. */
+const LOG_KEEP = 30 * 86400;
 const LABEL = "com.user.acr-hub";
 const PLIST = join(HOME, "Library/LaunchAgents", `${LABEL}.plist`);
 const BRAIN = process.env.ACR_BRAIN ?? join(HOME, "Brain");
@@ -391,6 +394,22 @@ function saveUpload(id: string, ext: "jpg" | "png", data: Buffer): void {
   renameSync(tmp, join(UPLOADS, `${id}.${ext}`));
 }
 
+/** Store a log from the app (0600, in a 0700 folder), named by its day, and drop those older than LOG_KEEP. */
+function saveLog(id: string, data: Buffer): string {
+  mkdirSync(LOGS, { recursive: true, mode: 0o700 });
+  chmodSync(LOGS, 0o700);
+  const cutoff = Date.now() - LOG_KEEP * 1000;
+  for (const f of readdirSync(LOGS)) {
+    const p = join(LOGS, f);
+    if (statSync(p).mtimeMs < cutoff) unlinkSync(p);
+  }
+  const path = join(LOGS, `${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}-${id}.json`);
+  const tmp = join(LOGS, `.${id}.${randomBytes(4).toString("hex")}.tmp`);
+  writeFileSync(tmp, data, { mode: 0o600 });
+  renameSync(tmp, path);
+  return path;
+}
+
 function uploadPath(id: string): string | undefined {
   return ["jpg", "png"].map((ext) => join(UPLOADS, `${id}.${ext}`)).find((p) => existsSync(p));
 }
@@ -694,6 +713,7 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     addDevice: (d) => saveDevices(upsertDevice(loadDevices(), d)),
     addActivityToken,
     saveUpload,
+    saveLog,
     uploadPath,
     readFile: (p) => safe(() => (statSync(p).size <= 20 * 1024 * 1024 ? readFileSync(p) : undefined), undefined),
     hudLog: () => readHudLog(),
