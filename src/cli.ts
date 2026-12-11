@@ -115,6 +115,8 @@ const { positionals, values: v } = parseArgs({
     "key-id": { type: "string" },
     team: { type: "string" },
     replaces: { type: "string" },
+    detail: { type: "string" },
+    "detail-file": { type: "string" },
     wait: { type: "boolean", default: false },
   },
 });
@@ -912,6 +914,9 @@ function cmdAsk(): void {
   const scope = process.env.ACR_ROLE === "orchestrator" ? process.env.ACR_SCOPE : undefined;
   const cwd = v.project ? realpathSync(resolve(v.project as string)) : (scope ?? process.cwd());
   const replaces = v.replaces as string | undefined;
+  const detailFile = v["detail-file"] as string | undefined;
+  if (detailFile && !existsSync(detailFile)) fail(`no such detail file: ${detailFile}`);
+  const detail = detailFile ? readFileSync(detailFile, "utf8") : (v.detail as string | undefined);
   const a = updateApprovals((list) => {
     // A corrected question replaces the old one: Badis never answers both.
     if (replaces) {
@@ -932,6 +937,7 @@ function cmdAsk(): void {
           if (!existsSync(abs)) fail(`no such image: ${p}`);
           return realpathSync(abs);
         }),
+        detail,
         project: projectOf(cwd, loadOrchestrators()),
         terminal,
       },

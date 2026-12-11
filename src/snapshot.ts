@@ -102,7 +102,16 @@ export interface Snapshot {
   // state: last status Orca reported for its terminal (working | waiting | done), "stopped" when
   // the terminal is gone, "running" when no status was seen yet.
   orchestrators: { project: string; account: string; running: boolean; model: string; state: string; since: number | null }[];
-  approvals: { id: string; project: string; question: string; options: string[]; critical: boolean; at: number; images?: string[] }[];
+  approvals: {
+    id: string;
+    project: string;
+    question: string;
+    options: string[];
+    critical: boolean;
+    at: number;
+    images?: string[];
+    detail?: string;
+  }[];
   hud: { id: string; at: number; kind: string; target: string; ok: boolean; note: string }[]; // last HUD actions applied
   jarvis: boolean; // Jarvis's terminal is up: the page offers it as a mission target
   agents: {
@@ -189,6 +198,7 @@ export function buildSnapshot(
       critical: a.critical,
       at: a.at,
       ...(a.images?.length ? { images: a.images } : {}),
+      ...(a.detail ? { detail: a.detail } : {}),
     })),
     hud: readHudLog()
       .filter((r) => r.at > now - 48 * 3600)

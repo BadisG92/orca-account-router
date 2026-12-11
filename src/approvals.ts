@@ -32,6 +32,7 @@ export interface Approval {
   critical: boolean;
   forBadis?: boolean; // asked straight to Badis (on the phone), not delivered to Jarvis or Friday
   images?: string[]; // absolute paths of PNG/JPEG pictures the question is about (shown with it on the phone)
+  detail?: string; // what the question is about, Markdown on several lines (read in full on the phone)
   status: "pending" | "answered" | "withdrawn"; // withdrawn: the asker closed it (answered elsewhere, moot)
   answer?: string;
   by?: Answerer;
@@ -42,6 +43,19 @@ export interface Approval {
 export type Roles = Partial<Record<RoleName, string>>;
 
 const MAX_TEXT = 2000;
+export const MAX_DETAIL = 6000;
+
+/** A question's detail: its lines kept, trailing spaces and runs of blank lines dropped; "" when there is none. */
+export function cleanDetail(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 
 /** Messages are typed into a terminal: one line, so Enter is pressed only once at the end. */
 export function oneLine(s: string): string {
@@ -77,6 +91,7 @@ export function newApproval(
     critical?: boolean;
     forBadis?: boolean;
     images?: string[];
+    detail?: string;
     project: string;
     terminal: string;
   },
@@ -91,6 +106,8 @@ export function newApproval(
   const images = input.images ?? [];
   if (images.length > 4) throw new Error("at most 4 images");
   for (const p of images) if (!/^\/.+\.(png|jpe?g)$/i.test(p)) throw new Error(`not an absolute PNG/JPEG path: ${p}`);
+  const detail = cleanDetail(input.detail);
+  if (detail.length > MAX_DETAIL) throw new Error(`the detail is longer than ${MAX_DETAIL} characters`);
   let id: string;
   do id = `q-${randomBytes(3).toString("hex")}`;
   while (existing.some((a) => a.id === id));
@@ -104,6 +121,7 @@ export function newApproval(
     critical: !!input.critical,
     ...(input.forBadis ? { forBadis: true } : {}),
     ...(images.length ? { images } : {}),
+    ...(detail ? { detail } : {}),
     status: "pending",
     delivered: !!input.forBadis,
   };

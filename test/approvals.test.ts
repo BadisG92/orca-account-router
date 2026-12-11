@@ -8,6 +8,7 @@ import {
   answerApproval,
   answerText,
   loadApprovals,
+  MAX_DETAIL,
   newApproval,
   parseOptions,
   pendingApprovals,
@@ -111,4 +112,13 @@ test("a withdrawn question leaves the queue and can no longer be answered", () =
   assert.throws(() => answerApproval(list, a.id, "oui", "badis", 60), /withdrawn/);
   assert.throws(() => withdrawApproval(list, a.id, "", 70), /already withdrawn/);
   assert.throws(() => withdrawApproval(list, "q-nope", "", 70), /no question/);
+});
+
+test("a question may carry a detail on several lines, read in full on the phone", () => {
+  const base = { question: "P1 : Ryze, diagnostiquer les essais US ?", forBadis: true, project: "jarvis", terminal: "t" };
+  const a = newApproval({ ...base, detail: "## P1\r\n- **Effort** : 1 h   \n\n\n\n- Risque : nul\n" }, [], 1);
+  assert.equal(a.detail, "## P1\n- **Effort** : 1 h\n\n- Risque : nul");
+  assert.equal(newApproval({ ...base, detail: "  \n " }, [], 1).detail, undefined);
+  assert.equal(newApproval(base, [], 1).detail, undefined);
+  assert.throws(() => newApproval({ ...base, detail: "x".repeat(MAX_DETAIL + 1) }, [], 1), /detail is longer/);
 });
