@@ -13,11 +13,12 @@ export const COST_7D: Record<Size, number> = { s: 0.5, m: 1.5, l: 4 };
 // Opus; Haiku far slower). Unknown models count as 1.
 export const MODEL_WEIGHT: Record<string, number> = { fable: 2, haiku: 0.5 };
 
-// Weekly quota is use-it-or-lose-it: whatever is left at the weekly reset is gone. Among workers
-// with room, acr therefore prefers the one that must spend the most per day to use its week
-// (weekly room / days until its weekly reset). Accounts within this share of the best are
-// considered equal, and the most 5-hour room wins among them.
-export const URGENCY_TIE = 0.8;
+// Quota is use-it-or-lose-it: whatever is left at a reset is gone. Among workers with room, acr
+// therefore fills first the account whose weekly window resets soonest, then the one whose 5-hour
+// window resets soonest (owner's rule, 2026-12-12). A window with no reading, or past its reset,
+// starts with the next use: it resets a full window later.
+const WEEK_S = 7 * 86400;
+const FIVE_S = 5 * 3600;
 
 // Close to its weekly cap, an account can block an agent in the middle of its task: the costs above
 // are rough and a task can run for hours. A worker is only chosen with less weekly room than this
@@ -77,16 +78,19 @@ export function headroom(s: AccountState, cfg: Config, size: Size, now: number, 
   };
 }
 
-/** Days until the weekly window resets (7 when unknown: a fresh week). */
-export function daysToWeeklyReset(s: AccountState, now: number): number {
+/** When the account's weekly window resets (a fresh week when unknown or past: a full week away). */
+export function weeklyResetAt(s: AccountState, now: number): number {
   const r = s.usage?.sevenDay?.resetsAt;
-  return r && r > now ? (r - now) / 86400 : 7;
+  return r && r > now ? r : now + WEEK_S;
 }
 
-/** Weekly room the account must spend per day so that none of it is lost at the reset. */
-export function weeklyUrgency(s: AccountState, h: Headroom, now: number): number {
-  return Math.max(h.seven, 0) / Math.max(daysToWeeklyReset(s, now), 0.25);
+/** When the account's 5-hour window resets (5 h away when unknown or past: it starts with the next use). */
+export function fiveHourResetAt(s: AccountState, now: number): number {
+  const r = s.usage?.fiveHour?.resetsAt;
+  return r && r > now ? r : now + FIVE_S;
 }
+
+const hhmm = (t: number) => new Date(t * 1000).toTimeString().slice(0, 5);
 
 function allowsModel(a: Account, model: string): boolean {
   // "any": the launcher did not say which model (e.g. an agent started from Orca's UI).
@@ -114,11 +118,11 @@ function resetHint(s: AccountState, now: number): string {
  * 1. A forced account (caller's choice) is used if it exists, is logged in and may serve the project.
  * 2. A pinned account for the project (mission account) is used, or the launch is refused: work is
  *    never silently moved to another account.
- * 3. Otherwise, among eligible logged-in workers with room in both windows, the one whose weekly
- *    quota would be lost first wins (weekly room per day left before its reset, see URGENCY_TIE);
- *    among comparable ones, the most 5-hour room. Workers that would keep less than WEEK_MARGIN of
- *    weekly room only come in when no worker keeps more, and workers with no 5-hour reading come
- *    after those with one.
+ * 3. Otherwise, among eligible logged-in workers with room in both windows (a worker without 5-hour
+ *    room stays out until its reset), the one whose weekly window resets soonest wins, then the one
+ *    whose 5-hour window resets soonest, then the most 5-hour room: quota left at a reset is lost.
+ *    Workers that would keep less than WEEK_MARGIN of weekly room only come in when no worker keeps
+ *    more, and workers with no 5-hour reading come after those with one.
  * 4. The orchestrator account is a backup only when no worker can take the task.
  */
 export function pick(cfg: Config, states: AccountState[], req: PickRequest, now: number, home: string): PickResult {
@@ -155,7 +159,7 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
       .filter(({ h }) => h.five >= 0 && h.seven >= 0)
       .sort((a, b) => b.h.five - a.h.five || b.h.seven - a.h.seven);
 
-  const all = usable(workers).map((x) => ({ ...x, u: weeklyUrgency(x.s, x.h, now) }));
+  const all = usable(workers).map((x) => ({ ...x, week: weeklyResetAt(x.s, now), five: fiveHourResetAt(x.s, now) }));
   const margin = WEEK_MARGIN[req.size] * (MODEL_WEIGHT[req.model] ?? 1);
   const roomy = all.filter((x) => x.h.seven >= margin);
   // An unknown 5-hour window (no reading: mergeReadings keeps the last one while inside its window)
@@ -164,13 +168,18 @@ export function pick(cfg: Config, states: AccountState[], req: PickRequest, now:
   const unknown = (list: typeof all) => list.filter((x) => !x.h.fiveKnown);
   const ok = [known(roomy), unknown(roomy), known(all), unknown(all)].find((l) => l.length) ?? [];
   if (ok.length) {
-    const top = Math.max(...ok.map((x) => x.u));
-    const best = ok.filter((x) => x.u >= top * URGENCY_TIE)[0]; // already sorted by 5h room
-    const soonest = ok.length > 1 && best.u > Math.max(...ok.filter((x) => x !== best).map((x) => x.u)) / URGENCY_TIE;
-    const days = daysToWeeklyReset(best.s, now);
+    // usable() sorted by 5-hour room: a stable sort keeps that order between equal resets.
+    const [best, next] = [...ok].sort((a, b) => a.week - b.week || a.five - b.five);
+    const inDays = `${((best.week - now) / 86400).toFixed(1)} d`;
+    const why = !next
+      ? `only worker with room (week resets in ${inDays})`
+      : best.week < next.week
+        ? `week resets soonest among workers with room (in ${inDays})`
+        : best.five < next.five
+          ? `5h window resets soonest among workers with room (at ${hhmm(best.five)}; week in ${inDays})`
+          : `same resets as ${next.s.account.id}, most 5h room`;
     const tight = !roomy.length ? "; close to its weekly limit, no worker has more room" : "";
-    const why = (soonest ? `week resets soonest with room (in ${days.toFixed(1)} d)` : "most room among workers") + tight;
-    return { ok: true, account: best.s.account, reason: `${why} (${describe(best.h)})` };
+    return { ok: true, account: best.s.account, reason: `${why}${tight} (${describe(best.h)})` };
   }
 
   const backup = usable(candidates.filter((s) => s.account.role === "orchestrator"))[0];

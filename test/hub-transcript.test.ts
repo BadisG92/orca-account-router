@@ -412,7 +412,7 @@ test("backgroundRunning: a turn closed on running background tasks is not finish
   assert.equal(turnEnd(file), "done");
   assert.deepEqual(backgroundRunning(file, now).sort(), ["a56990cbeadb8da26", "bnsvpf3nj", "bta3rcjq2"]);
   // Orca still says working: the snapshot shows "background", not done.
-  assert.equal(checkedState("working", file), "background");
+  assert.equal(checkedState("working", file, now), "background");
   // Stopped, killed, completed: once all report, the closed turn is done.
   writeFileSync(
     file,
@@ -426,7 +426,7 @@ test("backgroundRunning: a turn closed on running background tasks is not finish
     { flag: "a" },
   );
   assert.deepEqual(backgroundRunning(file, now), []);
-  assert.equal(checkedState("working", file), "done");
+  assert.equal(checkedState("working", file, now), "done");
   // A task with no news for 12 hours is taken as gone (session restarted).
   const { file: old } = transcript();
   writeFileSync(old, result("t9", "Command running in background with ID: b0ld", "2026-12-10T10:00:00.000Z"), { flag: "a" });

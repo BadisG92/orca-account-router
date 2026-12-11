@@ -126,11 +126,44 @@ test("the week that resets first wins: its unused quota would be lost", () => {
   assert.match(r.reason, /week resets soonest/);
 });
 
-test("comparable weeks fall back to the most 5h room", () => {
+test("the soonest weekly reset wins even with less room: what is left at the reset is lost", () => {
   const [a, b] = [acct("a"), acct("b")];
-  const r = pick(cfg([a, b]), [withWeeklyReset(state(a, 50, 0), 5), withWeeklyReset(state(b, 0, 10), 5.5)], req, NOW, HOME);
+  const r = pick(cfg([a, b]), [withWeeklyReset(state(a, 50, 60), 5), withWeeklyReset(state(b, 0, 10), 5.5)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "a");
+  assert.match(r.reason, /week resets soonest among workers with room \(in 5\.0 d\)/);
+});
+
+test("same weekly reset: the 5h window that resets soonest wins, then the most 5h room", () => {
+  const [a, b, c] = [acct("a"), acct("b"), acct("c")];
+  const five = (s: AccountState, hours: number) => {
+    if (s.usage?.fiveHour) s.usage.fiveHour.resetsAt = NOW + hours * 3600;
+    return s;
+  };
+  const r = pick(cfg([a, b, c]), [five(state(a, 10, 20), 4), five(state(b, 40, 20), 1), five(state(c, 0, 20), 3)], req, NOW, HOME);
   assert.ok(r.ok && r.account.id === "b");
-  assert.match(r.reason, /most room/);
+  assert.match(r.reason, /5h window resets soonest among workers with room/);
+  // Equal resets everywhere: the most 5h room.
+  const tie = pick(cfg([a, b]), [state(a, 30, 20), state(b, 10, 20)], req, NOW, HOME);
+  assert.ok(tie.ok && tie.account.id === "b");
+  assert.match(tie.reason, /same resets as a, most 5h room/);
+});
+
+test("a worker out of 5h room stays out until its reset, however soon its week resets", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const blocked = withWeeklyReset(state(a, 89, 10), 0.2);
+  const r = pick(cfg([a, b]), [blocked, withWeeklyReset(state(b, 30, 10), 6)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "b");
+  // Past its 5h reset, the window is empty again and its soon week wins.
+  const later = pick(cfg([a, b]), [blocked, withWeeklyReset(state(b, 30, 10), 6)], req, NOW + 3600, HOME);
+  assert.ok(later.ok && later.account.id === "a");
+});
+
+test("an account with no weekly reading counts as a fresh week: it resets last", () => {
+  const [a, b] = [acct("a"), acct("b")];
+  const fresh = state(a, 0, 0);
+  if (fresh.usage) fresh.usage.sevenDay = undefined;
+  const r = pick(cfg([a, b]), [fresh, withWeeklyReset(state(b, 50, 50), 6.5)], req, NOW, HOME);
+  assert.ok(r.ok && r.account.id === "b");
 });
 
 test("a soon reset does not override a full 5h window", () => {

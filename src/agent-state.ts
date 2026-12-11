@@ -42,11 +42,11 @@ export function orchTranscript(o: { sessionId: string }): string | undefined {
  * "background": not done, Claude Code resumes by itself when they report (Le Hub counts it among
  * the working agents, with its own colour).
  */
-export function checkedState(state: string, transcript: string | undefined): string {
+export function checkedState(state: string, transcript: string | undefined, now = Date.now() / 1000): string {
   if (state !== "working" || !transcript) return state;
   try {
     const end = turnEnd(transcript);
-    if (end === "done" && backgroundRunning(transcript).length) return "background";
+    if (end === "done" && backgroundRunning(transcript, now).length) return "background";
     return end ?? state;
   } catch {
     return state;
