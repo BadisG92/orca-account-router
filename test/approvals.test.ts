@@ -141,6 +141,13 @@ test("askerFolder: the launch's project first, then the scope, the main reposito
   );
   assert.equal(askerFolder({ gitRoot: "/Users/me/Projects/ink-slayer", cwd }), "/Users/me/Projects/ink-slayer");
   assert.equal(askerFolder({ cwd }), cwd);
+  // Jarvis's terminal (registered orchestrator, no ACR_SCOPE) in ~/Projects/revery-silk: still Jarvis's.
+  const silk = "/Users/me/Projects/revery-silk";
+  assert.equal(askerFolder({ orchestrator: "/Users/me", gitRoot: silk, cwd: silk }), "/Users/me");
+  assert.equal(
+    askerFolder({ scope: "/Users/me/Projects/ryze", orchestrator: "/Users/me", gitRoot: silk, cwd: silk }),
+    "/Users/me/Projects/ryze",
+  );
   const orchestrators = [
     { name: "jarvis", project: "/Users/me" },
     { name: "ink-slayer", project: "/Users/me/Projects/ink-slayer" },

@@ -83,8 +83,15 @@ export function parseOptions(raw: string | undefined): string[] {
  * Never the bare folder when better is known: an ink-slayer agent working in a worktree under
  * ~/orca/workspaces was filed under « jarvis » (whose folder is the home) and its answer was lost.
  */
-export function askerFolder(k: { explicit?: string; launched?: string; scope?: string; gitRoot?: string; cwd: string }): string {
-  return k.explicit ?? k.launched ?? k.scope ?? k.gitRoot ?? k.cwd;
+export function askerFolder(k: {
+  explicit?: string;
+  launched?: string;
+  scope?: string;
+  orchestrator?: string;
+  gitRoot?: string;
+  cwd: string;
+}): string {
+  return k.explicit ?? k.launched ?? k.scope ?? k.orchestrator ?? k.gitRoot ?? k.cwd;
 }
 
 /** Short name of the asker's project: its orchestrator's name, else the folder under ~/Projects. */

@@ -1160,10 +1160,14 @@ function cmdAsk(): void {
     : undefined;
   // An orchestrator asks for its own project, whatever folder it is in (Jarvis works all over ~/Projects).
   const scope = process.env.ACR_ROLE === "orchestrator" ? process.env.ACR_SCOPE : undefined;
+  // Same from a registered orchestrator's terminal started without acr's environment (Jarvis's
+  // home terminal, opened by Orca): its folder never decides (2026-12-12, filed under revery-silk).
+  const registered = terminal ? loadOrchestrators().find((o) => o.terminal === terminal) : undefined;
   const cwd = askerFolder({
     explicit: v.project ? realpathSync(resolve(v.project as string)) : undefined,
     launched: launch?.project,
     scope,
+    orchestrator: registered?.project,
     gitRoot: mainRepoOf(process.cwd()),
     cwd: process.cwd(),
   });
