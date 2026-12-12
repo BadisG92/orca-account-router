@@ -19,10 +19,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
-import { missionTerminal } from "./actions.ts";
+import { answerDeliveries, missionTerminal, recordAnswerDelivery } from "./actions.ts";
 import { agentTranscript, orchTranscript, projectsDir } from "./agent-state.ts";
 import { type ApnsConfig, apnsJwt, lineToPem, pemToLine, sendApns } from "./apns.ts";
-import { answerApproval, answerText, loadApprovals, oneLine, pendingApprovals, updateApprovals } from "./approvals.ts";
+import { answerApproval, loadApprovals, oneLine, pendingApprovals, updateApprovals } from "./approvals.ts";
 import { type FableWeek, fableReplies, readSeen, tallyFable } from "./fable.ts";
 import { knownTerminals } from "./facts.ts";
 import {
@@ -340,7 +340,7 @@ function orcaWasDown(e: unknown): boolean {
   return /"code"\s*:\s*"runtime_(unavailable|open_timeout)"/.test(out);
 }
 
-function typeBehind(terminal: string, text: string, what: string): void {
+function typeBehind(terminal: string, text: string, what: string, done?: (typed: boolean) => void): void {
   const prev = typing.get(terminal) ?? Promise.resolve();
   const send = () =>
     run("orca", ["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter", "--json"], { timeout: 60_000 });
@@ -350,6 +350,7 @@ function typeBehind(terminal: string, text: string, what: string): void {
         try {
           await send();
           log(`${what}: typed${attempt ? ` after ${attempt} retries` : ""}`);
+          done?.(true);
           return;
         } catch (e) {
           const delay = RETRY_DELAYS_S[attempt];
@@ -359,7 +360,10 @@ function typeBehind(terminal: string, text: string, what: string): void {
         }
       }
     })
-    .catch((e) => log(`${what}: not typed: ${(e as Error).message.split("\n")[0]}`));
+    .catch((e) => {
+      log(`${what}: not typed: ${(e as Error).message.split("\n")[0]}`);
+      done?.(false);
+    });
   typing.set(terminal, next);
   void next.finally(() => {
     if (typing.get(terminal) === next) typing.delete(terminal);
@@ -375,9 +379,24 @@ function answer(id: string, text: string): string {
     throw new HubError(409, (e as Error).message); // answered in the meantime, or invalid text
   }
   changed();
-  if (!a.terminal) return `réponse enregistrée ; ${a.project} la lira avec acr approvals`;
-  typeBehind(a.terminal, answerText(a), `answer ${id}`);
-  return `réponse transmise à ${a.project}`;
+  // To the asker while it is open, and to its orchestrator when it is an agent or gone. Typed
+  // behind; where it landed is recorded, and `acr tick` retries an answer that reached no one.
+  const live = new Set(knownTerminals() ?? []);
+  const deliveries = answerDeliveries(a, live);
+  if (!deliveries.length) {
+    recordAnswerDelivery(id, []);
+    return `réponse enregistrée ; terminal de ${a.project} fermé, acr la retransmettra à son orchestrateur`;
+  }
+  const typed: string[] = [];
+  let left = deliveries.length;
+  for (const d of deliveries)
+    typeBehind(d.terminal, d.text, `answer ${id}`, (ok) => {
+      if (ok) typed.push(d.terminal);
+      if (--left === 0) recordAnswerDelivery(id, typed);
+    });
+  return deliveries.some((d) => d.terminal === a.terminal)
+    ? `réponse transmise à ${a.project}`
+    : `réponse transmise à l'orchestrateur de ${a.project}`;
 }
 
 /** Store an image from the app (0600, in a 0700 folder) and drop those older than UPLOAD_KEEP. */

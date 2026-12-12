@@ -6,7 +6,10 @@ import { test } from "node:test";
 import {
   type Approval,
   answerApproval,
+  answerTargets,
   answerText,
+  answerTextForOrchestrator,
+  askerFolder,
   loadApprovals,
   MAX_DETAIL,
   newApproval,
@@ -15,6 +18,7 @@ import {
   projectOf,
   questionText,
   roleFor,
+  undeliveredAnswers,
   updateApprovals,
   withdrawApproval,
 } from "../src/approvals.ts";
@@ -121,4 +125,57 @@ test("a question may carry a detail on several lines, read in full on the phone"
   assert.equal(newApproval({ ...base, detail: "  \n " }, [], 1).detail, undefined);
   assert.equal(newApproval(base, [], 1).detail, undefined);
   assert.throws(() => newApproval({ ...base, detail: "x".repeat(MAX_DETAIL + 1) }, [], 1), /detail is longer/);
+});
+
+// 2026-12-12: questions of ink-slayer agents were filed under « jarvis » or « ink-slayer-etats »
+// (their worktree folder) and Badis's answers to closed agents were lost.
+test("askerFolder: the launch's project first, then the scope, the main repository, the folder last", () => {
+  const cwd = "/Users/me/orca/workspaces/ink-slayer/etats";
+  assert.equal(
+    askerFolder({ launched: "/Users/me/Projects/ink-slayer", gitRoot: "/Users/me/Projects/ink-slayer", cwd }),
+    "/Users/me/Projects/ink-slayer",
+  );
+  assert.equal(
+    askerFolder({ explicit: "/Users/me/Projects/ryze", launched: "/Users/me/Projects/ink-slayer", cwd }),
+    "/Users/me/Projects/ryze",
+  );
+  assert.equal(askerFolder({ gitRoot: "/Users/me/Projects/ink-slayer", cwd }), "/Users/me/Projects/ink-slayer");
+  assert.equal(askerFolder({ cwd }), cwd);
+  const orchestrators = [
+    { name: "jarvis", project: "/Users/me" },
+    { name: "ink-slayer", project: "/Users/me/Projects/ink-slayer" },
+  ];
+  assert.equal(projectOf(askerFolder({ gitRoot: "/Users/me/Projects/ink-slayer", cwd }), orchestrators, "/Users/me"), "ink-slayer");
+  assert.equal(projectOf(cwd, orchestrators, "/Users/me"), "jarvis"); // what happened before
+});
+
+test("answerTargets: the asker while open; its orchestrator too when it is an agent, alone when it is gone", () => {
+  const live = new Set(["t-agent", "t-orch", "t-proj"]);
+  // An agent launched by an orchestrator: both.
+  assert.deepEqual(answerTargets({ terminal: "t-agent", parent: "t-orch" }, live, "t-proj"), [
+    { terminal: "t-agent", asker: true },
+    { terminal: "t-orch", asker: false },
+  ]);
+  // A plain terminal (no launch): only itself.
+  assert.deepEqual(answerTargets({ terminal: "t-agent" }, live, "t-proj"), [{ terminal: "t-agent", asker: true }]);
+  // The asker closed: its launcher, else the project's orchestrator.
+  assert.deepEqual(answerTargets({ terminal: "t-gone", parent: "t-orch" }, live, "t-proj"), [{ terminal: "t-orch", asker: false }]);
+  assert.deepEqual(answerTargets({ terminal: "t-gone", parent: "t-closed" }, live, "t-proj"), [{ terminal: "t-proj", asker: false }]);
+  // Nobody up: nothing now, `acr tick` retries.
+  assert.deepEqual(answerTargets({ terminal: "t-gone" }, new Set(), "t-proj"), []);
+});
+
+test("an answer that reached no terminal stays listed for a week, and the orchestrator gets the whole context", () => {
+  const list: Approval[] = [];
+  const a = newApproval({ question: "Le rendu te va ?", project: "ink-slayer", terminal: "t-agent", parent: "t-orch" }, list, 1000);
+  assert.equal(a.parent, "t-orch");
+  list.push(a);
+  answerApproval(list, a.id, "Oui, plus lent", "badis", 2000);
+  assert.deepEqual(undeliveredAnswers(list, 3000), []); // not tried yet (or before this field existed)
+  a.answerDelivered = false;
+  assert.deepEqual(undeliveredAnswers(list, 3000), [a]);
+  assert.deepEqual(undeliveredAnswers(list, 2000 + 8 * 86400), []);
+  const text = answerTextForOrchestrator(a, false);
+  assert.match(text, /Réponse de Badis à q-[0-9a-f]{6}, posée par un agent de ink-slayer \(« Le rendu te va \? »\) : Oui, plus lent/);
+  assert.match(text, /terminal t-agent est fermé/);
 });

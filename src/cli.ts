@@ -1,8 +1,8 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { applyAnswer, typeInto } from "./actions.ts";
+import { applyAnswer, deliverAnswer, typeInto } from "./actions.ts";
 import {
   admission,
   liveItems,
@@ -21,6 +21,7 @@ import {
 import {
   type Answerer,
   type Approval,
+  askerFolder,
   loadApprovals,
   loadRoles,
   newApproval,
@@ -30,6 +31,7 @@ import {
   questionText,
   roleFor,
   saveRoles,
+  undeliveredAnswers,
   updateApprovals,
   withdrawApproval,
   withLock,
@@ -917,9 +919,21 @@ function deliver(a: Approval, live = liveTerminals()): boolean {
 function cmdAsk(): void {
   const question = positionals.slice(1).join(" ");
   const terminal = (v.terminal as string) ?? process.env.ORCA_TERMINAL_HANDLE ?? "";
+  // An acr agent asks for the project it was launched for; its orchestrator gets the answer too.
+  const launch = terminal
+    ? readSessions()
+        .reverse()
+        .find((s) => s.mode === "terminal" && s.terminal === terminal)
+    : undefined;
   // An orchestrator asks for its own project, whatever folder it is in (Jarvis works all over ~/Projects).
   const scope = process.env.ACR_ROLE === "orchestrator" ? process.env.ACR_SCOPE : undefined;
-  const cwd = v.project ? realpathSync(resolve(v.project as string)) : (scope ?? process.cwd());
+  const cwd = askerFolder({
+    explicit: v.project ? realpathSync(resolve(v.project as string)) : undefined,
+    launched: launch?.project,
+    scope,
+    gitRoot: mainRepoOf(process.cwd()),
+    cwd: process.cwd(),
+  });
   const replaces = v.replaces as string | undefined;
   const detailFile = v["detail-file"] as string | undefined;
   if (detailFile && !existsSync(detailFile)) fail(`no such detail file: ${detailFile}`);
@@ -947,6 +961,7 @@ function cmdAsk(): void {
         detail,
         project: projectOf(cwd, loadOrchestrators()),
         terminal,
+        parent: launch?.parent,
       },
       list,
       now(),
@@ -999,7 +1014,8 @@ function cmdApprovals(): void {
   if (!list.length) return void console.log(v.pending ? "no pending question" : "no question");
   for (const a of list) {
     const head = `${a.id}\t${a.status}${a.critical ? " CRITICAL" : ""}${a.status === "pending" && !a.delivered ? " (not delivered)" : ""}\t${a.project}`;
-    const tail = a.status !== "pending" ? `\t-> ${a.answer} (${a.by})` : a.options.length ? `\t[${a.options.join(" | ")}]` : "";
+    const lost = a.status === "answered" && a.answerDelivered === false ? " (answer not delivered yet)" : "";
+    const tail = a.status !== "pending" ? `\t-> ${a.answer} (${a.by})${lost}` : a.options.length ? `\t[${a.options.join(" | ")}]` : "";
     console.log(`${head}\t${a.question}${tail}`);
   }
 }
@@ -1026,6 +1042,22 @@ function redeliver(): void {
   const live = liveTerminals();
   if (!live.size) return;
   for (const a of pendingApprovals(loadApprovals())) if (!a.delivered) deliver(a, live);
+  // Answers that reached no terminal (the asker had closed): to its orchestrator once it is up.
+  for (const a of undeliveredAnswers(loadApprovals(), now())) deliverAnswer(a, live);
+}
+
+/** The main repository of the git folder `dir` is in (a worktree's own repository), if any. */
+function mainRepoOf(dir: string): string | undefined {
+  try {
+    const common = execFileSync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+    }).trim();
+    return common.endsWith("/.git") ? dirname(common) : undefined;
+  } catch {
+    return undefined; // not in a git folder
+  }
 }
 
 const commands: Record<string, () => void> = {

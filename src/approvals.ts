@@ -38,6 +38,9 @@ export interface Approval {
   by?: Answerer;
   answeredAt?: number;
   delivered?: boolean; // the question reached Jarvis's or Friday's terminal (retried by `acr tick`)
+  parent?: string; // terminal of the orchestrator that launched the asker (an acr agent): it gets the answer too
+  answerDelivered?: boolean; // the answer was typed somewhere (false: retried by `acr tick`); absent before 2026-12-12
+  answerTo?: string[]; // terminals the answer was typed into
 }
 
 export type Roles = Partial<Record<RoleName, string>>;
@@ -71,6 +74,17 @@ export function parseOptions(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
+/**
+ * The folder a question belongs to, by what is known of the asker, best first: an explicit
+ * --project, the project an acr agent was launched for, an orchestrator's scope, the main
+ * repository of the git folder it works in (a worktree belongs to its repository), else its folder.
+ * Never the bare folder when better is known: an ink-slayer agent working in a worktree under
+ * ~/orca/workspaces was filed under « jarvis » (whose folder is the home) and its answer was lost.
+ */
+export function askerFolder(k: { explicit?: string; launched?: string; scope?: string; gitRoot?: string; cwd: string }): string {
+  return k.explicit ?? k.launched ?? k.scope ?? k.gitRoot ?? k.cwd;
+}
+
 /** Short name of the asker's project: its orchestrator's name, else the folder under ~/Projects. */
 export function projectOf(cwd: string, orchestrators: { project: string; name: string }[], home = HOME): string {
   const root = join(home, "Projects");
@@ -94,6 +108,7 @@ export function newApproval(
     detail?: string;
     project: string;
     terminal: string;
+    parent?: string;
   },
   existing: Approval[],
   now: number,
@@ -116,6 +131,7 @@ export function newApproval(
     at: now,
     project: input.project,
     terminal: input.terminal,
+    ...(input.parent && input.parent !== input.terminal ? { parent: input.parent } : {}),
     question,
     options,
     critical: !!input.critical,
@@ -181,6 +197,37 @@ export function questionText(a: Approval): string {
 /** Message typed into the asker's terminal once answered. */
 export function answerText(a: Approval): string {
   return `[acr] Réponse à ${a.id} : ${a.answer} (${a.by === "badis" ? "Badis" : "Jarvis"})`;
+}
+
+/** Message typed into the asker's orchestrator: it may have to pass the answer on, or act on it. */
+export function answerTextForOrchestrator(a: Approval, askerLive: boolean): string {
+  const who = a.by === "badis" ? "Badis" : "Jarvis";
+  const asker = askerLive
+    ? `elle a aussi été tapée dans son terminal ${a.terminal}`
+    : `son terminal ${a.terminal || "?"} est fermé : reprends ou relance ce travail avec cette réponse`;
+  return `[acr] Réponse de ${who} à ${a.id}, posée par un agent de ${a.project} (« ${a.question} ») : ${a.answer}. Pour info, ${asker}.`;
+}
+
+/**
+ * Where an answer is typed: the asker's terminal while it is open; and the orchestrator in charge
+ * (the one that launched the asker, else the project's) when the asker is an agent or is gone.
+ */
+export function answerTargets(
+  a: Pick<Approval, "terminal" | "parent">,
+  live: Set<string>,
+  projectOrchestrator: string | undefined,
+): { terminal: string; asker: boolean }[] {
+  const askerLive = !!a.terminal && live.has(a.terminal);
+  const orch = [a.parent, projectOrchestrator].find((t) => !!t && live.has(t) && t !== a.terminal);
+  const out: { terminal: string; asker: boolean }[] = [];
+  if (askerLive) out.push({ terminal: a.terminal, asker: true });
+  if (orch && (!askerLive || a.parent)) out.push({ terminal: orch, asker: false });
+  return out;
+}
+
+/** Answers that reached no terminal yet (retried by `acr tick`, shown on the phone). */
+export function undeliveredAnswers(list: Approval[], now: number): Approval[] {
+  return list.filter((a) => a.status === "answered" && a.answerDelivered === false && (a.answeredAt ?? 0) > now - 7 * 86400);
 }
 
 // --- files ---------------------------------------------------------------------------------

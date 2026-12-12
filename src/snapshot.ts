@@ -9,7 +9,7 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { liveItems, loadQueue, pidAlive } from "./admission.ts";
 import { agentTranscript, checkStates, orchTranscript } from "./agent-state.ts";
-import { loadApprovals, loadRoles, pendingApprovals, withLock } from "./approvals.ts";
+import { loadApprovals, loadRoles, pendingApprovals, undeliveredAnswers, withLock } from "./approvals.ts";
 import type { FableWeek } from "./fable.ts";
 import { facts } from "./facts.ts";
 import { readHudLog } from "./hud.ts";
@@ -112,6 +112,9 @@ export interface Snapshot {
     images?: string[];
     detail?: string;
   }[];
+  // Answers that reached no terminal yet (the asker had closed, no orchestrator up): `acr tick`
+  // retries them to the project's orchestrator.
+  undeliveredAnswers: { id: string; project: string; question: string; answer: string; answeredAt: number }[];
   hud: { id: string; at: number; kind: string; target: string; ok: boolean; note: string }[]; // last HUD actions applied
   jarvis: boolean; // Jarvis's terminal is up: the page offers it as a mission target
   agents: {
@@ -199,6 +202,13 @@ export function buildSnapshot(
       at: a.at,
       ...(a.images?.length ? { images: a.images } : {}),
       ...(a.detail ? { detail: a.detail } : {}),
+    })),
+    undeliveredAnswers: undeliveredAnswers(loadApprovals(), now).map((a) => ({
+      id: a.id,
+      project: a.project,
+      question: a.question,
+      answer: a.answer ?? "",
+      answeredAt: a.answeredAt ?? 0,
     })),
     hud: readHudLog()
       .filter((r) => r.at > now - 48 * 3600)

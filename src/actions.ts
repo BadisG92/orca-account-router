@@ -2,24 +2,69 @@
 // Orca terminal, answering an approval as someone, sending a mission to an orchestrator.
 // All text typed into a terminal is one line (oneLine), so Enter is pressed only once.
 
-import { type Answerer, answerApproval, answerText, loadRoles, oneLine, updateApprovals } from "./approvals.ts";
+import {
+  type Answerer,
+  type Approval,
+  answerApproval,
+  answerTargets,
+  answerText,
+  answerTextForOrchestrator,
+  loadRoles,
+  oneLine,
+  updateApprovals,
+} from "./approvals.ts";
 import { missionText } from "./hud.ts";
 import { liveTerminals, orca } from "./launch.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
 
 const now = () => Math.floor(Date.now() / 1000);
 
-/** Type text into a terminal if it is still open. */
+/** Type text into a terminal if it is still open; false when it is closed or Orca refuses. */
 export function typeInto(terminal: string | undefined, text: string, live = liveTerminals()): boolean {
   if (!terminal || !live.has(terminal)) return false;
-  orca(["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter"]);
-  return true;
+  try {
+    orca(["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter"]);
+    return true;
+  } catch {
+    return false; // closed in the meantime (« Command failed »): the caller keeps it to retry
+  }
 }
 
-/** Record an answer and type it into the asker's terminal. Returns a French note for the HUD. */
+/** The terminal of the orchestrator registered for a project (by its short name). */
+export function projectOrchestratorTerminal(project: string): string | undefined {
+  return loadOrchestrators().find((o) => o.name === project)?.terminal;
+}
+
+/** The texts to type for an answer, by terminal (see answerTargets). */
+export function answerDeliveries(a: Approval, live: Set<string>): { terminal: string; text: string }[] {
+  const targets = answerTargets(a, live, projectOrchestratorTerminal(a.project));
+  const askerLive = targets.some((t) => t.asker);
+  return targets.map((t) => ({ terminal: t.terminal, text: t.asker ? answerText(a) : answerTextForOrchestrator(a, askerLive) }));
+}
+
+/** Record where an answer was typed (none: kept for `acr tick` to retry). */
+export function recordAnswerDelivery(id: string, typed: string[]): void {
+  updateApprovals((list) => {
+    const a = list.find((x) => x.id === id);
+    if (a) Object.assign(a, { answerDelivered: typed.length > 0, answerTo: [...new Set([...(a.answerTo ?? []), ...typed])] });
+  });
+}
+
+/** Type an answer wherever it should go now; returns the terminals it reached. */
+export function deliverAnswer(a: Approval, live = liveTerminals()): string[] {
+  const typed = answerDeliveries(a, live)
+    .filter((d) => typeInto(d.terminal, d.text, live))
+    .map((d) => d.terminal);
+  recordAnswerDelivery(a.id, typed);
+  return typed;
+}
+
+/** Record an answer and type it to the asker (and its orchestrator). Returns a French note for the HUD. */
 export function applyAnswer(id: string, answer: string, by: Answerer): string {
   const a = updateApprovals((list) => answerApproval(list, id, answer, by, now()));
-  return typeInto(a.terminal, answerText(a)) ? `réponse transmise à ${a.project}` : `réponse enregistrée ; terminal de ${a.project} fermé`;
+  const typed = deliverAnswer(a);
+  if (!typed.length) return `réponse enregistrée ; terminal de ${a.project} fermé, acr la retransmettra à son orchestrateur`;
+  return typed.includes(a.terminal) ? `réponse transmise à ${a.project}` : `réponse transmise à l'orchestrateur de ${a.project}`;
 }
 
 /** Terminal of a mission target: "jarvis" / "friday" (roles.json) or an orchestrator's name. */
