@@ -86,6 +86,17 @@ import {
 import { effectivePct, eligible, pick } from "./pick.ts";
 import { launchAllowed } from "./roles.ts";
 import { currentSnapshot, readAgentStates, recordSample, writeAgentState } from "./snapshot.ts";
+import {
+  claudeStatus,
+  fridayDue,
+  fridayText,
+  knownDegraded,
+  readFailures,
+  recordFailure,
+  STATUS_TTL,
+  saveStatus,
+  statusNote,
+} from "./status.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import { backgroundRunning, findByPrompt, findBySessionId, lastApiError, lastMessages, lastTurnEnd, modelLimit } from "./transcript.ts";
 import type { AccountState, Effort, Orchestrator, PickRequest, Session, Size } from "./types.ts";
@@ -290,7 +301,10 @@ function cmdLaunch(headless: boolean): void {
     logSession(session);
     refresh();
     const budget = v.budget ? Number(v.budget) : undefined;
-    const out = runHeadless({ account: r.account, model: req.model, effort, prompt, project: req.project, budgetUsd: budget });
+    const run = () => runHeadless({ account: r.account, model: req.model, effort, prompt, project: req.project, budgetUsd: budget });
+    let out = run();
+    // Failed: if Claude itself is down (status.claude.com), wait for it on the same account and try once more.
+    if (!out.ok && waitOutIncident(id, `sous-tâche « ${task} »`)) out = run();
     console.log(out.output);
     if (!out.ok) process.exit(1);
     return;
@@ -312,6 +326,69 @@ function cmdLaunch(headless: boolean): void {
   if (trust === "timeout") console.error(`acr: could not confirm the agent started; check terminal ${session.terminal}`);
   if (v.json) console.log(JSON.stringify({ ...session, trust }));
   else console.log(`${id} on ${r.account.id} (${r.reason}); terminal ${session.terminal || "?"}`);
+}
+
+// --- Claude's own status (status.ts) -------------------------------------------------------
+
+const INCIDENT_WAIT = 30 * 60; // a failed headless run waits at most this long for the incident to end
+
+/**
+ * After a failure: when status.claude.com says Claude Code or the API is not operational, record it
+ * on the failure's line of the dashboard and wait (polling no faster than the 2-minute cache) for
+ * it to be operational again. Returns true when it is, so the caller retries on the same account.
+ * Returns false at once when Claude is fine (the failure is ours) or the page cannot be read.
+ */
+function waitOutIncident(id: string, what: string): boolean {
+  let s = claudeStatus();
+  if (s.ok !== false) {
+    recordFailure(id, what, s.ok === null ? "échec (status.claude.com illisible)" : "échec (Claude opérationnel)");
+    refresh();
+    return false;
+  }
+  recordFailure(id, what, `échec : ${statusNote(s)}, acr attend au lieu de changer de compte`);
+  refresh();
+  console.error(`acr: ${statusNote(s)}; waiting for it to end, then trying again on the same account`);
+  const until = now() + INCIDENT_WAIT;
+  while (s.ok === false && now() < until) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, STATUS_TTL * 1000);
+    s = claudeStatus();
+  }
+  if (s.ok !== true) return false;
+  recordFailure(id, what, "échec pendant un incident Claude, relancée à la fin de l'incident");
+  refresh();
+  return true;
+}
+
+/**
+ * Each tick: an orchestrator whose last turn stopped on an API error in the last 30 minutes has
+ * stalled. Then (and while a known incident lasts) status.claude.com is read, at most every 2 min:
+ * the stall goes on the dashboard with the incident, and Friday is told once it lasted 30 min.
+ */
+function watchClaudeStatus(): void {
+  const t = now();
+  const stalled = loadOrchestrators().filter((o) => {
+    if (o.paused) return false;
+    try {
+      const file = orchTranscript(o);
+      const end = file ? lastTurnEnd(file) : null;
+      return end?.end === "blocked" && end.at > t - 1800;
+    } catch {
+      return false;
+    }
+  });
+  if (!stalled.length && !knownDegraded(t)) return;
+  const s = claudeStatus(t);
+  if (s.ok === false)
+    for (const o of stalled)
+      recordFailure(`orch:${o.name}`, `orchestrateur ${o.name}`, `calé : ${statusNote(s)}, acr attend au lieu de changer de compte`, t);
+  const failures = readFailures(t);
+  if (fridayDue(s, failures, t)) {
+    const friday = loadRoles().friday;
+    const typed = typeInto(friday, fridayText(s, failures, t));
+    logNotify({ source: "claude-status", outcome: typed ? "told friday" : "friday not reachable", note: statusNote(s) });
+    if (typed) saveStatus({ ...s, told: s.since });
+  }
+  if (stalled.length) refresh();
 }
 
 // --- admission queue (admission.ts) ------------------------------------------------------
@@ -616,6 +693,7 @@ function ensureOrchestrators(): void {
   const orchState = states.find((s) => s.account.id === orch.id);
   const t = now();
   const usage = { five: effectivePct(orchState?.usage?.fiveHour, t), seven: effectivePct(orchState?.usage?.sevenDay, t) };
+  const incident = knownDegraded(t);
   let changed = false;
   for (const o of list) {
     if (o.paused) continue; // stopped from Le Hub: wait for a restart
@@ -624,6 +702,8 @@ function ensureOrchestrators(): void {
     const want = desiredAccount(orch.id, o.account, usage, fallback);
     const running = !!o.terminal && live.has(o.terminal);
     if (running && (o.account ?? orch.id) === want) continue;
+    // Claude itself is down (status.claude.com): another account would not help, wait it out.
+    if (running && incident) continue;
     if (running && o.terminal) {
       if (!isIdle(o.terminal)) continue; // never interrupt a turn; try again next tick
       orca(["terminal", "close", "--terminal", o.terminal]);
@@ -1258,6 +1338,7 @@ const commands: Record<string, () => void> = {
         () => recordSample(accountStates(loadConfig()), now()),
         redeliver, // questions Jarvis or Friday could not receive yet
         catchMissedTurnEnds, // agents whose end of turn Orca did not report
+        watchClaudeStatus, // stalled orchestrators: is Claude itself down?
         () => {
           // orchestrators that left a question to Badis in their terminal, without acr ask
           const live = liveTerminals();

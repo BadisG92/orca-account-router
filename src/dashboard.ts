@@ -4,6 +4,7 @@
 
 import { join } from "node:path";
 import { effectivePct } from "./pick.ts";
+import { type ClaudeStatus, type Failures, knownDegraded, readFailures, statusNote } from "./status.ts";
 import { DATA, writeAtomic } from "./store.ts";
 import type { AccountState, Session } from "./types.ts";
 
@@ -47,13 +48,21 @@ export function accountViews(states: AccountState[], sessions: Session[], live: 
   });
 }
 
-export function renderMarkdown(views: AccountView[], sessions: Session[], live: Set<string>, now: number): string {
+export function renderMarkdown(
+  views: AccountView[],
+  sessions: Session[],
+  live: Set<string>,
+  now: number,
+  claude: { failures?: Failures; incident?: ClaudeStatus } = {},
+): string {
+  const failures = claude.failures ?? {};
   const pct = (v: number | null) => (v === null ? "?" : `${Math.round(v)} %`);
   const lines = [
     "# Comptes Claude",
     "",
     `Mis à jour à ${hhmm(now)}. Usage lu en local (barre de statut de Claude Code).`,
     "",
+    ...(claude.incident ? [`**Incident Claude** : ${statusNote(claude.incident)}. acr attend au lieu de changer de compte.`, ""] : []),
     "| Compte | Rôle | Connecté | 5 h | Reset | 7 j | Reset | Agents actifs | Donnée |",
     "|---|---|---|---|---|---|---|---|---|",
   ];
@@ -72,8 +81,10 @@ export function renderMarkdown(views: AccountView[], sessions: Session[], live: 
   else {
     lines.push("| Lancée | Compte | Projet | Tâche | Modèle | État | Pourquoi ce compte |", "|---|---|---|---|---|---|---|");
     for (const s of recent) {
-      const state =
-        s.mode === "headless"
+      const failed = failures[s.id];
+      const state = failed
+        ? `**${failed.note.replace(/\|/g, "/")}**`
+        : s.mode === "headless"
           ? "sous-tâche"
           : s.mode === "orca"
             ? "depuis Orca"
@@ -86,11 +97,21 @@ export function renderMarkdown(views: AccountView[], sessions: Session[], live: 
       );
     }
   }
+  // Failures that are not tasks (stalled orchestrators).
+  const others = Object.entries(failures).filter(([id]) => id.startsWith("orch:"));
+  if (others.length) {
+    lines.push("", "## Échecs (48 h)", "", "| Heure | Quoi | Échec |", "|---|---|---|");
+    for (const [, f] of others.sort((a, b) => b[1].at - a[1].at))
+      lines.push(`| ${hhmm(f.at)} | ${f.what} | ${f.note.replace(/\|/g, "/")} |`);
+  }
   return `${lines.join("\n")}\n`;
 }
 
 export function writeDashboard(states: AccountState[], sessions: Session[], live: Set<string>, now = Math.floor(Date.now() / 1000)): void {
   const views = accountViews(states, sessions, live, now);
-  writeAtomic(join(DATA, "DASHBOARD.md"), renderMarkdown(views, sessions, live, now));
+  writeAtomic(
+    join(DATA, "DASHBOARD.md"),
+    renderMarkdown(views, sessions, live, now, { failures: readFailures(now), incident: knownDegraded(now) }),
+  );
   writeAtomic(join(DATA, "dashboard.json"), `${JSON.stringify({ ts: now, accounts: views }, null, 2)}\n`);
 }
