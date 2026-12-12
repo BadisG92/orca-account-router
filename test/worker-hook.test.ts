@@ -79,6 +79,15 @@ test("an orchestrator's turn ending on a question with no acr ask in that turn g
     "Tu préfères laquelle ? Sans réponse, je la laisse.",
   );
   assert.equal(unaskedQuestion("Je ne relance rien tant que tu ne me dis pas laquelle.", 1000, []), true);
+  // Naming an answer is not asking for one (le-hub, 2026-12-12).
+  for (const no of [
+    "La passe 25 démarre dès que la passe 24 libère le simulateur. Rien n'attend ta réponse.",
+    "Aucune question n'attend ta réponse pour l'instant, donc je n'envoie rien.",
+    "J'ai noté la règle : tout ce qui attend ta réponse ou ta décision passe par acr ask. Rien n'attend ta décision en dehors du test (q-c18ba8).",
+    "Je t'envoie le bilan quand il a fini, avec une question acr ask s'il y a une décision à prendre.",
+    "- la question qui remonte quand tu écris ;\n- le grand texte.\nJe t'enverrai un seul test.",
+  ])
+    assert.equal(endsOnQuestion(no), false, no);
   // A question quoted in a report is not asked.
   assert.equal(endsOnQuestion("Elle reprend la réponse à « ça va prendre beaucoup d'espace ? » et propose oui ou non."), false);
   assert.match(

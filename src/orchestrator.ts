@@ -258,20 +258,27 @@ export function askReminderText(lastReply: string | undefined): string {
 }
 
 /**
- * Does the report end on a question (to Badis, written in the terminal instead of acr ask)? Its
- * last lines hold a « ? » or ask for an answer (« Sans réponse, je la laisse à gauche », « Réponds
- * oui pour… »: how the questions of the night of 2026-12-12 were written); quoted text and code do not count.
+ * Does the report end on a question to Badis (written in the terminal instead of acr ask)? One of
+ * its last 4 lines has a sentence ending in « ? », or plainly asks for an answer (« Réponds oui… »,
+ * « Si tu ne réponds pas, je pars sur le 1 », « Sans réponse, je la laisse à gauche », « tant que
+ * tu ne me dis pas laquelle »: how the questions of the night of 2026-12-12 were written). Merely
+ * naming an answer does not count (« Rien n'attend ta réponse »), nor quoted text or code.
  */
 export function endsOnQuestion(text: string | undefined): boolean {
   const lines = (text ?? "")
     .split("\n")
     .map((l) => l.replace(/«[^»]*»|`[^`]*`|"[^"]*"/g, "").trim())
     .filter(Boolean)
-    .slice(-6);
-  return lines.some((l) => /\?/.test(l) || ANSWER_WANTED.test(l));
+    .slice(-4);
+  return lines.some((l) => !NO_ANSWER_WANTED.test(l) && (ASKS.test(l) || ANSWER_WANTED.test(l)));
 }
+/** A sentence ending in « ? » (end of line, or followed by the next sentence). */
+const ASKS = /\?[*_)»"]*(\s*$|\s+[A-ZÀ-Ý«*])/;
 const ANSWER_WANTED =
-  /\b(réponds|sans réponse|dis-moi|tu préfères|tu valides|ton feu vert|ton accord|ta réponse|ta décision|ton avis|ton choix|me dis\b|me dire)/i;
+  /\b(réponds|si tu ne réponds pas|sans réponse,|sans réponse de ta part|dis-moi|tant que tu ne me dis pas|avant ta réponse|j'attends ta (réponse|décision|validation)|ton feu vert)/i;
+/** « Rien n'attend ta réponse », « Aucune question n'attend ta décision », « pas de décision à prendre ». */
+const NO_ANSWER_WANTED =
+  /\b(rien|aucune?)\b[^.?]*\bn['’]attend|\bn['’]attend (rien|pas)|\bpas de (question|décision)|\brien à (décider|valider)/i;
 
 /**
  * Message typed into the orchestrator's session when one of its agents changes state, with the
