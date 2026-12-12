@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { shq, terminalCommand, workerSettings } from "../src/launch.ts";
-import { endsOnQuestion, notificationText, reportTail } from "../src/orchestrator.ts";
+import { ASK_RULE, CHILD_LANGUAGE, shq, terminalCommand, workerSettings } from "../src/launch.ts";
+import {
+  askReminderText,
+  endsOnQuestion,
+  notificationText,
+  orchestratorCommand,
+  questionLine,
+  reportTail,
+  unaskedQuestion,
+} from "../src/orchestrator.ts";
 import type { Session } from "../src/types.ts";
 
 const session = { id: "20261212-8418c5", task: "Images des cartes : bom", account: "support", terminal: "term_abc" } as Session;
@@ -46,4 +54,43 @@ test("reportTail keeps the end of a long report; endsOnQuestion reads its last l
   assert.equal(endsOnQuestion("Tu veux A ou B ?**"), true);
   assert.equal(endsOnQuestion("Fait, tout est commité."), false);
   assert.equal(endsOnQuestion(undefined), false);
+});
+
+test("an orchestrator's turn ending on a question with no acr ask in that turn gets a reminder", () => {
+  const reply = "Les deux pistes sont prêtes.\nBadis, on part sur la piste A ou la B ?";
+  assert.equal(unaskedQuestion(reply, 1000, []), true);
+  const ask = (id: string, at: number, pending: boolean, own = true) => ({ id, at, pending, own });
+  assert.equal(unaskedQuestion(reply, 1000, [ask("q-1", 900, false)]), true); // an older, answered question does not cover it
+  assert.equal(unaskedQuestion(reply, 1000, [ask("q-2", 1010, false)]), false); // asked through acr during the turn
+  assert.equal(unaskedQuestion(reply, 1000, [ask("q-2", 1010, false, false)]), true); // by another terminal: not this one's
+  assert.equal(unaskedQuestion(reply, 1000, [ask("q-3", 500, true)]), true); // another pending question does not cover it
+  assert.equal(unaskedQuestion("J'attends ta réponse sur le nom (q-3).", 1000, [ask("q-3", 500, true, false)]), false); // a reminder of it does
+  assert.equal(unaskedQuestion("J'attends :\n- ta réponse sur le dragon, dans Le Hub ;", 1000, [ask("q-4", 500, true)]), false);
+  assert.equal(unaskedQuestion("Fait et commité.", 1000, []), false);
+  // How ryze and nuagi wrote them in the night of 2026-12-12.
+  for (const night of [
+    "Tu préfères laquelle ? Sans réponse, je la laisse à gauche.",
+    "Je l'active ce soir à 3 h 30 ? Réponds « oui » pour la sauvegarde chaque nuit sur ce Mac.",
+    "1. Le pastel.\n2. Le vinyle.\n3. Les deux.\nSi tu ne réponds pas, je pars sur le 1.",
+  ])
+    assert.equal(unaskedQuestion(night, 1000, []), true, night);
+  assert.equal(
+    questionLine("A.\nTu préfères laquelle ? Sans réponse, je la laisse.\nJarvis est prévenu."),
+    "Tu préfères laquelle ? Sans réponse, je la laisse.",
+  );
+  assert.equal(unaskedQuestion("Je ne relance rien tant que tu ne me dis pas laquelle.", 1000, []), true);
+  // A question quoted in a report is not asked.
+  assert.equal(endsOnQuestion("Elle reprend la réponse à « ça va prendre beaucoup d'espace ? » et propose oui ou non."), false);
+  assert.match(
+    askReminderText(reply),
+    /^\[acr\] Ton tour se termine sur une question \(« Badis, on part sur la piste A ou la B \? »\) sans acr ask : Badis ne sera pas notifié\./,
+  );
+});
+
+test("workers and orchestrators are told that only acr ask --badis notifies Badis (not Friday)", () => {
+  assert.match(CHILD_LANGUAGE, /acr ask --badis/);
+  const a = { id: "perso", label: "p", configDir: "/c", role: "orchestrator" as const, models: ["*"], projects: ["*"] };
+  const o = { project: "/p/ryze", name: "ryze", model: "opus", sessionId: "s1", startedAt: 0 };
+  assert.ok(orchestratorCommand(o, a, true).includes(`--append-system-prompt ${shq(ASK_RULE)} --resume s1`));
+  assert.doesNotMatch(orchestratorCommand({ ...o, name: "friday" }, a, true), /append-system-prompt/);
 });

@@ -10,7 +10,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { applyAnswer, deliverAnswer, typeInto } from "./actions.ts";
 import {
@@ -28,6 +28,7 @@ import {
   savePrompt,
   updateQueue,
 } from "./admission.ts";
+import { orchTranscript } from "./agent-state.ts";
 import {
   type Answerer,
   type Approval,
@@ -65,6 +66,7 @@ import {
 } from "./launch.ts";
 import { hasModelLimit, limitsFor, modelLimitFull } from "./limits.ts";
 import {
+  askReminderText,
   desiredAccount,
   fallbackModel,
   followRoles,
@@ -75,16 +77,18 @@ import {
   notificationText,
   orchestratorAccount,
   parseEnv,
+  questionLine,
   saveOrchestrators,
   splitArgs,
   startTerminal,
+  unaskedQuestion,
 } from "./orchestrator.ts";
 import { effectivePct, eligible, pick } from "./pick.ts";
 import { launchAllowed } from "./roles.ts";
 import { currentSnapshot, readAgentStates, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import { backgroundRunning, findByPrompt, findBySessionId, lastApiError, lastMessages, lastTurnEnd, modelLimit } from "./transcript.ts";
-import type { AccountState, Effort, PickRequest, Session, Size } from "./types.ts";
+import type { AccountState, Effort, Orchestrator, PickRequest, Session, Size } from "./types.ts";
 import { MAX_VIDEOS, probeVideo } from "./video.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
@@ -1001,6 +1005,38 @@ function recordOrchestratorState(state: string): void {
   }
   const o = handle ? list.find((x) => x.terminal === handle) : undefined;
   if (o) writeAgentState(`orch:${o.name}`, state, now());
+  if (o && state === "done") remindUnaskedQuestion(o);
+}
+
+/**
+ * An orchestrator that ends its turn on a question to Badis without acr ask leaves it unseen: he is
+ * only notified of acr questions. acr types a reminder into it, once per question (from Orca's "done"
+ * and from acr tick, whichever sees it first).
+ */
+function remindUnaskedQuestion(o: Orchestrator, live?: Set<string>): void {
+  // Friday asks on Telegram; Jarvis's terminal is where Badis talks to it directly.
+  if (o.name === "friday" || o.name === "jarvis" || !o.terminal) return;
+  try {
+    const file = orchTranscript(o);
+    const end = file ? lastTurnEnd(file) : null;
+    if (!file || !end || end.end !== "done" || end.at < now() - 1800) return;
+    const msgs = lastMessages(file, 20);
+    const reply = msgs.findLast((m) => m.role === "assistant")?.text;
+    const turnStart = msgs.findLast((m) => m.role === "user")?.at ?? end.at - 3600;
+    const asked = loadApprovals().map((a) => ({
+      id: a.id,
+      at: a.at,
+      pending: a.status === "pending",
+      own: a.terminal === o.terminal || a.project === basename(o.project),
+    }));
+    if (!unaskedQuestion(reply, turnStart, asked)) return;
+    // Once per question: an orchestrator repeating the same question each turn is reminded once.
+    if (!markOnce(`orch:${o.name}:unasked`, questionLine(reply) || end.turn)) return;
+    const typed = typeInto(o.terminal, askReminderText(reply), live);
+    logNotify({ source: "ask-reminder", orchestrator: o.name, outcome: typed ? "reminded" : "not typed" });
+  } catch {
+    // unreadable transcript: next tick
+  }
 }
 
 /** Reset the dedupe mark when an agent starts working again, so its next "done" is reported. */
@@ -1222,6 +1258,11 @@ const commands: Record<string, () => void> = {
         () => recordSample(accountStates(loadConfig()), now()),
         redeliver, // questions Jarvis or Friday could not receive yet
         catchMissedTurnEnds, // agents whose end of turn Orca did not report
+        () => {
+          // orchestrators that left a question to Badis in their terminal, without acr ask
+          const live = liveTerminals();
+          for (const o of loadOrchestrators()) if (o.terminal && live.has(o.terminal) && !o.paused) remindUnaskedQuestion(o, live);
+        },
         () => {
           // launches waiting for the Mac to have room: one start now, and a drainer for the rest
           drainOnce();

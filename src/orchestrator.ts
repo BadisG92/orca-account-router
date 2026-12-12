@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { effortFlag, NO_ACCOUNT_DIALOG, orca, savePrompt, shq } from "./launch.ts";
+import { ASK_RULE, effortFlag, NO_ACCOUNT_DIALOG, orca, savePrompt, shq } from "./launch.ts";
 import { DATA, HOME, writeAtomic } from "./store.ts";
 import type { Account, Config, Orchestrator, Session } from "./types.ts";
 
@@ -81,7 +81,9 @@ export function orchestratorCommand(o: Orchestrator, account: Account, resume: b
   const extra = splitArgs(o.extraArgs ?? "")
     .map((a) => ` ${shq(a)}`)
     .join("");
-  return `${env} claude --model ${shq(o.model)}${effortFlag(o.effort)} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
+  // Friday talks to Badis on Telegram: the acr ask rule is for the others.
+  const rule = o.name === "friday" ? "" : ` --append-system-prompt ${shq(ASK_RULE)}`;
+  return `${env} claude --model ${shq(o.model)}${effortFlag(o.effort)}${rule} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
 }
 
 /**
@@ -218,14 +220,58 @@ export function reportTail(text: string | undefined, max = 1200): string {
   return joined.length > max ? `…${joined.slice(joined.length - max + 1)}` : joined;
 }
 
-/** Does the report end on a question (to Badis, written in the terminal instead of acr ask)? */
-export function endsOnQuestion(text: string | undefined): boolean {
-  const lines = (text ?? "")
+/**
+ * Did an orchestrator end its turn on a question with no acr ask asked during that turn? Badis
+ * would never be notified of it. `turnStart`: when the turn's user message came (epoch s).
+ */
+export function unaskedQuestion(
+  lastReply: string | undefined,
+  turnStart: number,
+  asks: { id: string; at: number; pending: boolean; own: boolean }[],
+): boolean {
+  if (!endsOnQuestion(lastReply)) return false;
+  const reply = lastReply ?? "";
+  const covered = (a: (typeof asks)[number]) =>
+    (a.own && a.at >= turnStart - 5) || // asked through acr during this turn (by it or its agents)
+    (a.pending && reply.includes(a.id)) || // refers to a pending question (« q-… »), whoever asked it
+    (a.own && a.pending && /\bLe Hub\b/i.test(reply)); // « ta réponse… dans Le Hub »: a pending question of its project
+  return !asks.some(covered);
+}
+
+/** The line of a reply that asks: its last line with a « ? », else its last line. */
+export function questionLine(reply: string | undefined): string {
+  const lines = (reply ?? "")
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
-  return lines.slice(-6).some((l) => /\?\s*[*_)»"]*$/.test(l));
+  return lines.filter((l) => /\?/.test(l)).pop() ?? lines.at(-1) ?? "";
 }
+
+/** Typed into such an orchestrator: it asks again through acr, or ignores it when the question was not for Badis. */
+export function askReminderText(lastReply: string | undefined): string {
+  const q = questionLine(lastReply);
+  const quoted = q.length > 200 ? `${q.slice(0, 199)}…` : q;
+  return (
+    `[acr] Ton tour se termine sur une question${quoted ? ` (« ${quoted} »)` : ""} sans acr ask : Badis ne sera pas notifié. ` +
+    'Si elle attend sa décision ou sa réponse, pose-la avec acr ask --badis "…" ; sinon ignore ce message.'
+  );
+}
+
+/**
+ * Does the report end on a question (to Badis, written in the terminal instead of acr ask)? Its
+ * last lines hold a « ? » or ask for an answer (« Sans réponse, je la laisse à gauche », « Réponds
+ * oui pour… »: how the questions of the night of 2026-12-12 were written); quoted text and code do not count.
+ */
+export function endsOnQuestion(text: string | undefined): boolean {
+  const lines = (text ?? "")
+    .split("\n")
+    .map((l) => l.replace(/«[^»]*»|`[^`]*`|"[^"]*"/g, "").trim())
+    .filter(Boolean)
+    .slice(-6);
+  return lines.some((l) => /\?/.test(l) || ANSWER_WANTED.test(l));
+}
+const ANSWER_WANTED =
+  /\b(réponds|sans réponse|dis-moi|tu préfères|tu valides|ton feu vert|ton accord|ta réponse|ta décision|ton avis|ton choix|me dis\b|me dire)/i;
 
 /**
  * Message typed into the orchestrator's session when one of its agents changes state, with the

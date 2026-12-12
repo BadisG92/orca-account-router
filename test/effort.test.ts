@@ -55,10 +55,16 @@ test("headless args: --effort only when given", () => {
 test("orchestrator command: stored effort is passed on first start and on resume, absent otherwise", () => {
   const o = { project: "/p/x", name: "x", model: "opus", sessionId: "s1", startedAt: 0 };
   const orch = { ...account, role: "orchestrator" as const };
-  assert.match(orchestratorCommand({ ...o, effort: "max" }, orch, true), / claude --model 'opus' --effort 'max' --resume s1 /);
+  assert.match(
+    orchestratorCommand({ ...o, effort: "max" }, orch, true),
+    / claude --model 'opus' --effort 'max' --append-system-prompt '[^']*' --resume s1 /,
+  );
   assert.doesNotMatch(orchestratorCommand(o, orch, true), /--effort/);
   // extra args still come last
-  assert.match(orchestratorCommand({ ...o, effort: "low", extraArgs: "--foo" }, orch, true), /--effort 'low' --resume s1 .* '--foo'$/);
+  assert.match(
+    orchestratorCommand({ ...o, effort: "low", extraArgs: "--foo" }, orch, true),
+    /--effort 'low' --append-system-prompt '[^']*' --resume s1 .* '--foo'$/,
+  );
 });
 
 test("resuming on another account does not stop on Claude Code's account screen (orchestrators, headless runs)", () => {

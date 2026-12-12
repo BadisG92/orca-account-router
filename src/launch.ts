@@ -77,8 +77,12 @@ function saveWorkerSettings(id: string): string {
 
 // What an agent writes between tool calls shows on Badis's phone (Le Hub's feed and conversations): French,
 // whatever language its brief, the code or its own thinking are in.
-export const CHILD_LANGUAGE =
-  "Badis reads your messages on his phone: write every message to him, including the short progress lines between tool calls, in plain French. Code, commits and files stay in English.";
+// Badis is only notified of what goes through acr ask: a question left in a terminal waits unseen
+// (four times in the night of 2026-12-12, from orchestrators).
+export const ASK_RULE =
+  'Anything that waits for a decision or an answer from Badis, including your answer to a question he asked you through acr, goes through `acr ask --badis "…"`: it is the only way he is notified. Your terminal is for your report.';
+
+export const CHILD_LANGUAGE = `Badis reads your messages on his phone: write every message to him, including the short progress lines between tool calls, in plain French. Code, commits and files stay in English. ${ASK_RULE}`;
 
 export function savePrompt(id: string, prompt: string): string {
   ensureData();
