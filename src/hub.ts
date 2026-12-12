@@ -9,7 +9,13 @@ import type { Pending } from "./transcript.ts";
 
 export const HUB_PORT = 8787;
 export const API_VERSION = 1;
-export const MAX_BODY = 16 * 1024; // bytes; the largest legitimate body is a 4000-char mission
+// What Badis says (missions, answers) has no practical limit: he dictates (owner's request 2026-12-12).
+export const MAX_SPOKEN = 50_000; // characters
+export const MAX_BODY = 256 * 1024; // bytes; the largest legitimate body is a 50 000-character mission
+// Longer than this, the text is not typed into a terminal: it is saved whole in a file
+// (~/.acr/hub-uploads/<uuid>.md) and the terminal gets its beginning and the file's path.
+export const TYPED_MAX = 3000;
+const TYPED_HEAD = 300;
 export const MAX_UPLOAD = 10 * 1024 * 1024; // bytes; one image (the app sends JPEG, longest side 2048 px)
 /** A log the app sends: its last few thousand lines, JSON. */
 export const MAX_LOG = 4 * 1024 * 1024;
@@ -138,7 +144,7 @@ function text(v: unknown, field: string, max: number): string {
 export function parseAnswerBody(body: unknown): { answer: string; attachments: string[] } {
   const b = obj(body);
   const attachments = parseAttachments(b.attachments);
-  const answer = attachments.length && (b.answer === undefined || b.answer === "") ? "" : text(b.answer, "answer", 1500);
+  const answer = attachments.length && (b.answer === undefined || b.answer === "") ? "" : text(b.answer, "answer", MAX_SPOKEN);
   return { answer, attachments };
 }
 
@@ -212,7 +218,7 @@ export function parseMissionBody(body: unknown): { requestId: string; target: st
   const target = text(b.target, "target", 64);
   if (!NAME_RE.test(target)) throw new HubError(400, "target invalide");
   const attachments = parseAttachments(b.attachments);
-  const t = attachments.length && (b.text === undefined || b.text === "") ? "" : text(b.text, "text", 4000);
+  const t = attachments.length && (b.text === undefined || b.text === "") ? "" : text(b.text, "text", MAX_SPOKEN);
   return { requestId: requestId.toLowerCase(), target, text: t, attachments };
 }
 
@@ -235,6 +241,18 @@ export function imageExtension(b: Buffer): "jpg" | "png" | undefined {
 }
 
 /** The mission line typed into the agent's terminal: the text, then where the images are on the Mac. */
+/**
+ * What is typed for a mission or an answer: the text itself, or past TYPED_MAX characters its
+ * beginning (about 300 characters, cut between words) and the file `save` wrote it to, untouched.
+ */
+export function typedText(text: string, save: (text: string) => string): string {
+  if (text.length <= TYPED_MAX) return text;
+  const flat = text.replace(/\s+/g, " ").trim();
+  const cut = flat.lastIndexOf(" ", TYPED_HEAD);
+  const head = flat.slice(0, cut > TYPED_HEAD / 2 ? cut : TYPED_HEAD);
+  return `${head}… [Message complet de Badis : ${save(text)}]`;
+}
+
 export function missionWithImages(text: string, paths: string[]): string {
   if (!paths.length) return text;
   const list = `[Images jointes : ${paths.join(", ")}]`;

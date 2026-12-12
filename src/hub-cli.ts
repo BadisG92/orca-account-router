@@ -15,7 +15,7 @@
 // exercised with temporary data without touching the keychain or Tailscale.
 
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   chmodSync,
   createReadStream,
@@ -411,7 +411,7 @@ function answer(id: string, text: string): string {
 }
 
 /** Store an image from the app (0600, in a 0700 folder) and drop those older than UPLOAD_KEEP. */
-function saveUpload(id: string, ext: "jpg" | "png", data: Buffer): void {
+function saveUpload(id: string, ext: "jpg" | "png" | "md", data: Buffer): void {
   mkdirSync(UPLOADS, { recursive: true, mode: 0o700 });
   chmodSync(UPLOADS, 0o700);
   const cutoff = Date.now() - UPLOAD_KEEP * 1000;
@@ -438,6 +438,13 @@ function saveLog(id: string, data: Buffer): string {
   writeFileSync(tmp, data, { mode: 0o600 });
   renameSync(tmp, path);
   return path;
+}
+
+/** Keep a long message from Badis whole, next to his images (same folder, same retention). */
+function saveText(text: string): string {
+  const id = randomUUID();
+  saveUpload(id, "md", Buffer.from(text, "utf8"));
+  return join(UPLOADS, `${id}.md`);
 }
 
 function uploadPath(id: string): string | undefined {
@@ -745,6 +752,7 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     saveUpload,
     saveLog,
     uploadPath,
+    saveText,
     readFile: (p) => safe(() => (statSync(p).size <= 20 * 1024 * 1024 ? readFileSync(p) : undefined), undefined),
     fileSize: (p) => safe(() => statSync(p).size, undefined),
     fileStream: (p, start, end) => createReadStream(p, { start, end }),

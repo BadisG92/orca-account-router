@@ -47,7 +47,8 @@ export interface Approval {
 
 export type Roles = Partial<Record<RoleName, string>>;
 
-const MAX_TEXT = 2000;
+const MAX_TEXT = 2000; // a question
+const MAX_ANSWER = 50_000; // an answer: Badis dictates; a long one reaches terminals as a file (hub.ts typedText)
 export const MAX_DETAIL = 6000;
 
 /** A question's detail: its lines kept, trailing spaces and runs of blank lines dropped; "" when there is none. */
@@ -171,7 +172,7 @@ export function answerApproval(list: Approval[], id: string, answer: string, by:
   if (a.forBadis && by !== "badis") throw new Error(`${id} was asked to Badis: only he may answer it (--by badis)`);
   const text = oneLine(answer);
   if (!text) throw new Error("the answer is empty");
-  if (text.length > MAX_TEXT) throw new Error(`the answer is longer than ${MAX_TEXT} characters`);
+  if (text.length > MAX_ANSWER) throw new Error(`the answer is longer than ${MAX_ANSWER} characters`);
   Object.assign(a, { status: "answered", answer: text, by, answeredAt: now });
   return a;
 }

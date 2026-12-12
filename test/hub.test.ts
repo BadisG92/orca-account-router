@@ -87,7 +87,7 @@ test("validation: bodies", () => {
     {},
     { answer: "" },
     { answer: 3 },
-    { answer: "x".repeat(1501) },
+    { answer: "x".repeat(50_001) },
     { answer: "", attachments: [] },
   ]) {
     assert.equal(
@@ -109,7 +109,7 @@ test("validation: bodies", () => {
     { ...ok, target: "a b" },
     { ...ok, target: "x;touch y" },
     { ...ok, text: "" },
-    { ...ok, text: "x".repeat(4001) },
+    { ...ok, text: "x".repeat(50_001) },
   ]) {
     assert.equal(
       status(() => parseMissionBody(b)),

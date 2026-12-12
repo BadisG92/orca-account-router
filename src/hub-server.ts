@@ -33,6 +33,7 @@ import {
   parseMissionBody,
   parseRange,
   tokenMatches,
+  typedText,
   UUID_RE,
   urgentKey,
 } from "./hub.ts";
@@ -79,6 +80,8 @@ export interface HubDeps {
   /** Store a log the app sends (JSON); returns where it is on the Mac. */
   saveLog: (id: string, data: Buffer) => string;
   uploadPath: (id: string) => string | undefined;
+  /** Save a long text from Badis whole (0600); returns its path. */
+  saveText: (text: string) => string;
   readFile: (path: string) => Buffer | undefined; // a picture an agent sent to Badis
   // A video joined to a question: its size (undefined when gone) and a stream of bytes start..end (inclusive).
   fileSize: (path: string) => number | undefined;
@@ -387,15 +390,15 @@ export function createHubServer(deps: HubDeps): Server {
         const id = ans[1];
         if (!APPROVAL_RE.test(id)) throw new HubError(400, "identifiant de question invalide");
         const body = parseAnswerBody(await readBody(req));
-        const answer = missionWithImages(body.answer, uploadPaths(body.attachments));
+        const answer = missionWithImages(typedText(body.answer, deps.saveText), uploadPaths(body.attachments));
         return action(res, actionId(), "answer", id, () => deps.answer(id, answer));
       }
       if (path === "/v1/missions") {
         const m = parseMissionBody(await readBody(req));
-        const line = missionWithImages(m.text, uploadPaths(m.attachments));
         const done = deps.hudLog().find((r) => r.id === m.requestId && r.ok);
         if (done) return send(res, 200, { ok: true, note: `déjà appliquée : ${done.note}` });
         if (inFlight.has(m.requestId)) throw new HubError(409, "mission déjà en cours d'envoi");
+        const line = missionWithImages(typedText(m.text, deps.saveText), uploadPaths(m.attachments));
         inFlight.add(m.requestId);
         try {
           return action(res, m.requestId, "mission", m.target, () => deps.mission(m.target, line));

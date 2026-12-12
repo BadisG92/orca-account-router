@@ -17,6 +17,7 @@ const typed: string[] = [];
 const answered: string[] = [];
 const logs = new Map<string, number>();
 const uploads = new Map<string, { ext: string; size: number }>();
+const savedTexts: string[] = [];
 const devices: unknown[] = [];
 const activityTokens: unknown[] = [];
 const orchState: Record<string, { running: boolean; idle: boolean }> = {
@@ -108,6 +109,10 @@ const server = createHubServer({
     return `/logs/${id}.json`;
   },
   uploadPath: (id) => (uploads.has(id) ? `/up/${id}.${uploads.get(id)?.ext}` : undefined),
+  saveText: (text) => {
+    savedTexts.push(text);
+    return `/up/long-${savedTexts.length}.md`;
+  },
   hudLog: () => hud,
   logHud: (r) => void hud.push(r),
   log: () => {},
@@ -182,7 +187,7 @@ test("validation: malformed, oversized and invalid bodies", async () => {
   assert.equal((await call("POST", "/v1/approvals/q-abc123/answer", { answer: "" })).status, 400);
   assert.equal((await call("POST", "/v1/approvals/bad;id/answer", { answer: "oui" })).status, 400);
   assert.equal((await call("POST", "/v1/missions", { requestId: "x", target: "ryze", text: "a" })).status, 400);
-  assert.equal((await call("POST", "/v1/missions", { text: "x".repeat(20_000) })).status, 413);
+  assert.equal((await call("POST", "/v1/missions", { text: "x".repeat(300_000) })).status, 413);
   assert.equal((await call("POST", "/v1/orchestrators/a%20b/stop")).status, 400);
   assert.equal((await call("POST", "/v1/devices", { token: "nothex", environment: "sandbox" })).status, 400);
   const d = await call("POST", "/v1/devices", { token: "ab".repeat(32), environment: "production" });
@@ -407,4 +412,35 @@ test("choose: answers the dialog the conversation shows, nothing else", async ()
   assert.equal((await call("POST", path, { pending: "toolu_q1", choice: 1.5 })).status, 400);
   assert.equal((await call("POST", "/v1/agents/nope/choose", { pending: "toolu_q1", choice: 1 })).status, 404);
   assert.equal(pressed.length, 1);
+});
+
+test("Badis's long messages: up to 50 000 characters, typed as a beginning and the file holding the whole text", async () => {
+  // Dictated: several paragraphs, accents, line breaks; 12 000 characters.
+  const para = "Bon alors Jarvis, voilà ce que je veux pour la suite du projet, écoute bien.\n\n";
+  const long = para.repeat(Math.ceil(12_000 / para.length));
+  const body = { requestId: "0e0f2b3c-1111-4222-8333-944455550001", target: "jarvis", text: long };
+  assert.equal((await call("POST", "/v1/missions", body)).status, 200);
+  assert.equal(savedTexts.at(-1), long); // whole and untouched
+  const line = typed.at(-1) ?? "";
+  assert.match(
+    line,
+    /^jarvis: Bon alors Jarvis, voilà ce que je veux pour la suite du projet, écoute bien\. Bon alors .*… \[Message complet de Badis : \/up\/long-\d+\.md\]$/,
+  );
+  assert.ok(line.length < 400);
+  // A short mission is typed as is, without a file.
+  const before = savedTexts.length;
+  await call("POST", "/v1/missions", { ...body, requestId: "0e0f2b3c-1111-4222-8333-944455550002", text: "x".repeat(3000) });
+  assert.equal(savedTexts.length, before);
+  assert.equal(typed.at(-1), `jarvis: ${"x".repeat(3000)}`);
+  // An answer the same way; the limits are 50 000 characters.
+  assert.equal((await call("POST", "/v1/approvals/q-abc123/answer", { answer: long })).status, 200);
+  assert.match(answered.at(-1) ?? "", /^q-abc123: Bon alors .*… \[Message complet de Badis : \/up\/long-\d+\.md\]$/);
+  assert.equal(
+    (await call("POST", "/v1/missions", { ...body, requestId: "0e0f2b3c-1111-4222-8333-944455550003", text: "é".repeat(50_000) })).status,
+    200,
+  );
+  assert.equal(
+    (await call("POST", "/v1/missions", { ...body, requestId: "0e0f2b3c-1111-4222-8333-944455550004", text: "x".repeat(50_001) })).status,
+    400,
+  );
 });
