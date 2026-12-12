@@ -16,7 +16,18 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { answerDeliveries, missionTerminal, recordAnswerDelivery } from "./actions.ts";
@@ -735,6 +746,8 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     saveLog,
     uploadPath,
     readFile: (p) => safe(() => (statSync(p).size <= 20 * 1024 * 1024 ? readFileSync(p) : undefined), undefined),
+    fileSize: (p) => safe(() => statSync(p).size, undefined),
+    fileStream: (p, start, end) => createReadStream(p, { start, end }),
     hudLog: () => readHudLog(),
     logHud,
     log,

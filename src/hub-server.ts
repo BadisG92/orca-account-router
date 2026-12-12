@@ -31,12 +31,14 @@ import {
   parseChooseBody,
   parseDeviceBody,
   parseMissionBody,
+  parseRange,
   tokenMatches,
   UUID_RE,
   urgentKey,
 } from "./hub.ts";
 import type { HudResult } from "./hud.ts";
 import type { Pending, TextMessage } from "./transcript.ts";
+import { type VideoInfo, videoType } from "./video.ts";
 
 export interface AgentDetail {
   id: string;
@@ -78,6 +80,9 @@ export interface HubDeps {
   saveLog: (id: string, data: Buffer) => string;
   uploadPath: (id: string) => string | undefined;
   readFile: (path: string) => Buffer | undefined; // a picture an agent sent to Badis
+  // A video joined to a question: its size (undefined when gone) and a stream of bytes start..end (inclusive).
+  fileSize: (path: string) => number | undefined;
+  fileStream: (path: string, start: number, end: number) => NodeJS.ReadableStream;
   hudLog: () => HudResult[];
   logHud: (r: HudResult) => void;
   log: (line: string) => void;
@@ -159,6 +164,25 @@ export function createHubServer(deps: HubDeps): Server {
     return { id, name: path.split("/").pop() ?? "image" };
   }
 
+  const sentVideos = new Map<string, string>(); // video id -> path, filled when a snapshot is sent
+
+  /** An opaque id the app can play a video by (GET /v1/videos/{id}), with what it shows before playing. */
+  function videoRef(v: VideoInfo) {
+    const id = createHash("sha256").update(`video:${v.path}`).digest("hex").slice(0, 32);
+    sentVideos.delete(id);
+    sentVideos.set(id, v.path);
+    if (sentVideos.size > 200) sentVideos.delete(sentVideos.keys().next().value as string);
+    return {
+      id,
+      name: v.path.split("/").pop() ?? "video",
+      size: v.size,
+      duration: v.duration,
+      width: v.width,
+      height: v.height,
+      poster: v.poster ? imageRef(v.poster) : null,
+    };
+  }
+
   /** Replace the paths of the pictures an agent sent by opaque ids the app can fetch. */
   function withImageIds(a: AgentDetail) {
     return {
@@ -172,7 +196,11 @@ export function createHubServer(deps: HubDeps): Server {
     const s = await deps.snapshot();
     const snap = {
       ...s,
-      approvals: s.approvals.map(({ images, ...a }) => (images?.length ? { ...a, images: images.map(imageRef) } : a)),
+      approvals: s.approvals.map(({ images, videos, ...a }) => ({
+        ...a,
+        ...(images?.length ? { images: images.map(imageRef) } : {}),
+        ...(videos?.length ? { videos: videos.map(videoRef) } : {}),
+      })),
     };
     return { key: changeKey(s), urgent: urgentKey(s), snap };
   }
@@ -271,6 +299,29 @@ export function createHubServer(deps: HubDeps): Server {
     }
 
     if (!tokenMatches(req.headers.authorization, deps.token)) throw new HubError(401, "non autorisé");
+
+    const vid = /^\/v1\/videos\/([0-9a-f]{32})$/.exec(path);
+    if (vid && (method === "GET" || method === "HEAD")) {
+      const file = sentVideos.get(vid[1]);
+      const size = file ? deps.fileSize(file) : undefined;
+      if (!file || size === undefined) throw new HubError(404, "vidéo introuvable : rouvre la question");
+      const range = parseRange(req.headers.range, size);
+      const head = { "content-type": videoType(file), "accept-ranges": "bytes", "cache-control": "private, max-age=86400" };
+      if (range === "unsatisfiable") {
+        res.writeHead(416, { ...head, "content-range": `bytes */${size}` });
+        return void res.end();
+      }
+      const { start, end } = range ?? { start: 0, end: size - 1 };
+      res.writeHead(range ? 206 : 200, {
+        ...head,
+        "content-length": size ? end - start + 1 : 0,
+        ...(range ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
+      });
+      if (method === "HEAD" || size === 0) return void res.end();
+      const stream = deps.fileStream(file, start, end);
+      stream.on("error", () => res.destroy());
+      return void stream.pipe(res);
+    }
 
     if (method === "GET") {
       if (path === "/v1/health") return send(res, 200, { ok: true, version: API_VERSION });

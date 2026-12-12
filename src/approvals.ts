@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
 import { DATA, HOME, writeAtomic } from "./store.ts";
+import { MAX_VIDEO_BYTES, MAX_VIDEOS, VIDEO_RE, type VideoInfo } from "./video.ts";
 
 export const APPROVALS_FILE = join(DATA, "approvals.json");
 export const ROLES_FILE = join(DATA, "roles.json");
@@ -32,6 +33,7 @@ export interface Approval {
   critical: boolean;
   forBadis?: boolean; // asked straight to Badis (on the phone), not delivered to Jarvis or Friday
   images?: string[]; // absolute paths of PNG/JPEG pictures the question is about (shown with it on the phone)
+  videos?: VideoInfo[]; // short MP4/MOV videos the question is about (played on the phone)
   detail?: string; // what the question is about, Markdown on several lines (read in full on the phone)
   status: "pending" | "answered" | "withdrawn"; // withdrawn: the asker closed it (answered elsewhere, moot)
   answer?: string;
@@ -105,6 +107,7 @@ export function newApproval(
     critical?: boolean;
     forBadis?: boolean;
     images?: string[];
+    videos?: VideoInfo[];
     detail?: string;
     project: string;
     terminal: string;
@@ -121,6 +124,12 @@ export function newApproval(
   const images = input.images ?? [];
   if (images.length > 4) throw new Error("at most 4 images");
   for (const p of images) if (!/^\/.+\.(png|jpe?g)$/i.test(p)) throw new Error(`not an absolute PNG/JPEG path: ${p}`);
+  const videos = input.videos ?? [];
+  if (videos.length > MAX_VIDEOS) throw new Error(`at most ${MAX_VIDEOS} videos`);
+  for (const v of videos) {
+    if (!VIDEO_RE.test(v.path)) throw new Error(`not an absolute MP4/MOV path: ${v.path}`);
+    if (v.size > MAX_VIDEO_BYTES) throw new Error(`${v.path}: at most ${MAX_VIDEO_BYTES / 1048576} MB per video`);
+  }
   const detail = cleanDetail(input.detail);
   if (detail.length > MAX_DETAIL) throw new Error(`the detail is longer than ${MAX_DETAIL} characters`);
   let id: string;
@@ -137,6 +146,7 @@ export function newApproval(
     critical: !!input.critical,
     ...(input.forBadis ? { forBadis: true } : {}),
     ...(images.length ? { images } : {}),
+    ...(videos.length ? { videos } : {}),
     ...(detail ? { detail } : {}),
     status: "pending",
     delivered: !!input.forBadis,

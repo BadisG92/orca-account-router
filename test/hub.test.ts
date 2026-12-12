@@ -14,6 +14,7 @@ import {
   parseDeviceBody,
   parseJournal,
   parseMissionBody,
+  parseRange,
   parseWhois,
   pushPayload,
   resolveBind,
@@ -251,4 +252,15 @@ test("urgentKey: activity, times and working/done can wait; needing Badis cannot
   assert.equal(urgentKey(moved as unknown as HubSnapshot), urgentKey(base), "working to done can wait");
   moved.orchestrators[0].state = "waiting";
   assert.notEqual(urgentKey(moved as unknown as HubSnapshot), urgentKey(base));
+});
+
+test("parseRange: one byte range of a file, as AVPlayer asks", () => {
+  assert.equal(parseRange(undefined, 1000), null);
+  assert.deepEqual(parseRange("bytes=0-1", 1000), { start: 0, end: 1 });
+  assert.deepEqual(parseRange("bytes=500-", 1000), { start: 500, end: 999 });
+  assert.deepEqual(parseRange("bytes=900-5000", 1000), { start: 900, end: 999 });
+  assert.deepEqual(parseRange("bytes=-10", 1000), { start: 990, end: 999 });
+  assert.equal(parseRange("bytes=1000-", 1000), "unsatisfiable");
+  assert.equal(parseRange("bytes=5-2", 1000), "unsatisfiable");
+  assert.equal(parseRange("bytes=0-1,5-6", 1000), null); // several ranges: the whole file
 });

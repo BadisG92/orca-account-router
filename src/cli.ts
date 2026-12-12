@@ -75,6 +75,7 @@ import { currentSnapshot, readAgentStates, recordSample, writeAgentState } from 
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import { backgroundRunning, findByPrompt, findBySessionId, lastApiError, lastTurnEnd, modelLimit } from "./transcript.ts";
 import type { AccountState, Effort, PickRequest, Session, Size } from "./types.ts";
+import { MAX_VIDEOS, probeVideo } from "./video.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
 // parseArgs: rewrite "--extra-args V" as "--extra-args=V".
@@ -112,6 +113,7 @@ const { positionals, values: v } = parseArgs({
     "extra-args": { type: "string" },
     env: { type: "string", multiple: true },
     image: { type: "string", multiple: true },
+    video: { type: "string", multiple: true },
     host: { type: "string" },
     port: { type: "string" },
     "key-id": { type: "string" },
@@ -938,6 +940,17 @@ function cmdAsk(): void {
   const detailFile = v["detail-file"] as string | undefined;
   if (detailFile && !existsSync(detailFile)) fail(`no such detail file: ${detailFile}`);
   const detail = detailFile ? readFileSync(detailFile, "utf8") : (v.detail as string | undefined);
+  // Videos are probed (duration, size, poster) before the lock: ffmpeg can take a second.
+  const videos = (v.video ?? []).map((p) => {
+    const abs = resolve(p);
+    if (!existsSync(abs)) fail(`no such video: ${p}`);
+    try {
+      return probeVideo(realpathSync(abs));
+    } catch (e) {
+      return fail((e as Error).message);
+    }
+  });
+  if (videos.length > MAX_VIDEOS) fail(`at most ${MAX_VIDEOS} videos`);
   const a = updateApprovals((list) => {
     // A corrected question replaces the old one: Badis never answers both.
     if (replaces) {
@@ -958,6 +971,7 @@ function cmdAsk(): void {
           if (!existsSync(abs)) fail(`no such image: ${p}`);
           return realpathSync(abs);
         }),
+        videos,
         detail,
         project: projectOf(cwd, loadOrchestrators()),
         terminal,

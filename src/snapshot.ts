@@ -19,6 +19,7 @@ import { effectivePct } from "./pick.ts";
 import { accountStates, DATA, loadConfig, loggedInDirs, readJsonl, readSessions, writeAtomic } from "./store.ts";
 import { quickStats, type SystemStats, systemStats } from "./system.ts";
 import type { AccountState, Orchestrator, Session } from "./types.ts";
+import type { VideoInfo } from "./video.ts";
 
 const HISTORY = join(DATA, "usage-history.jsonl");
 const AGENT_STATES = join(DATA, "agent-states.json");
@@ -110,6 +111,7 @@ export interface Snapshot {
     critical: boolean;
     at: number;
     images?: string[];
+    videos?: VideoInfo[]; // paths on the Mac: Le Hub serves them by id
     detail?: string;
   }[];
   // Answers that reached no terminal yet (the asker had closed, no orchestrator up): `acr tick`
@@ -201,6 +203,7 @@ export function buildSnapshot(
       critical: a.critical,
       at: a.at,
       ...(a.images?.length ? { images: a.images } : {}),
+      ...(a.videos?.length ? { videos: a.videos } : {}),
       ...(a.detail ? { detail: a.detail } : {}),
     })),
     undeliveredAnswers: undeliveredAnswers(loadApprovals(), now).map((a) => ({

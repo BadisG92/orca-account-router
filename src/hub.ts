@@ -672,3 +672,22 @@ export function liveOnToken(prev: LiveState, kind: ActivityKind, hadUpdate: bool
   if (kind !== "update" || hadUpdate) return prev;
   return { ...prev, startedAt: prev.startSentAt ?? now, startSentAt: undefined };
 }
+
+/**
+ * The byte range a GET asks for (AVPlayer plays a video by ranges): null for the whole file,
+ * "unsatisfiable" for a range outside it (416). Only one range; "bytes=a-b", "bytes=a-", "bytes=-n".
+ */
+export function parseRange(header: string | undefined, size: number): { start: number; end: number } | null | "unsatisfiable" {
+  if (!header) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!m || (!m[1] && !m[2])) return null; // several ranges or odd syntax: the whole file (allowed by RFC 9110)
+  if (!m[1]) {
+    const n = Number(m[2]);
+    if (n === 0 || size === 0) return "unsatisfiable";
+    return { start: Math.max(0, size - n), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  const end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+  if (start >= size || end < start) return "unsatisfiable";
+  return { start, end };
+}

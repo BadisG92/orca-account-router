@@ -1,6 +1,7 @@
 // The Le Hub HTTP server with fake effects on 127.0.0.1: no terminal, keychain or ~/.acr is touched.
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
+import { Readable } from "node:stream";
 import { after, before, test } from "node:test";
 import { HubError, type HubSnapshot, orchestratorGuard, type PairState, type Peer } from "../src/hub.ts";
 import { createHubServer } from "../src/hub-server.ts";
@@ -35,6 +36,7 @@ const snap = {
   history: [],
 } as unknown as HubSnapshot;
 
+const VIDEO = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 256));
 const pressed: string[] = [];
 const server = createHubServer({
   token: TOKEN,
@@ -97,6 +99,8 @@ const server = createHubServer({
     activityTokens.push({ kind, ...t });
     return kind === "start" ? "jeton de démarrage enregistré" : "jeton de mise à jour enregistré";
   },
+  fileSize: (p) => (p === "/x/clip.mp4" ? VIDEO.length : undefined),
+  fileStream: (_p, start, end) => Readable.from([VIDEO.subarray(start, end + 1)]),
   readFile: (p) => (p === "/x/board-B.png" ? Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]) : undefined),
   saveUpload: (id, ext, data) => void uploads.set(id, { ext, size: data.length }),
   saveLog: (id, data) => {
@@ -271,6 +275,56 @@ test("a question's pictures reach the app as ids, never as paths", async () => {
     const img = (r.json.approvals as { images: { id: string; name: string }[] }[])[0].images[0];
     assert.equal(img.name, "board-B.png");
     assert.equal((await fetch(`${base}/v1/images/${img.id}`, { headers: auth })).status, 200);
+  } finally {
+    (snap as { approvals: unknown[] }).approvals = saved;
+  }
+});
+
+test("a question's videos: ids with their facts and poster, played by byte ranges", async () => {
+  const saved = snap.approvals;
+  (snap as { approvals: unknown[] }).approvals = [
+    {
+      id: "q-abc123",
+      project: "ink-slayer",
+      question: "Ce rendu ?",
+      options: [],
+      critical: false,
+      at: 1,
+      videos: [{ path: "/x/clip.mp4", size: 1000, duration: 4.2, width: 1080, height: 1920, poster: "/x/board-B.png" }],
+    },
+  ];
+  try {
+    const r = await call("GET", "/v1/snapshot");
+    assert.equal(JSON.stringify(r.json).includes("/x/"), false);
+    const v = (r.json.approvals as { videos: Record<string, unknown>[] }[])[0].videos[0] as {
+      id: string;
+      poster: { id: string };
+    } & Record<string, unknown>;
+    assert.deepEqual(
+      { name: v.name, size: v.size, duration: v.duration, width: v.width, height: v.height },
+      { name: "clip.mp4", size: 1000, duration: 4.2, width: 1080, height: 1920 },
+    );
+    assert.equal((await fetch(`${base}/v1/images/${v.poster.id}`, { headers: auth })).status, 200);
+    const whole = await fetch(`${base}/v1/videos/${v.id}`, { headers: auth });
+    assert.equal(whole.status, 200);
+    assert.equal(whole.headers.get("accept-ranges"), "bytes");
+    assert.equal(whole.headers.get("content-type"), "video/mp4");
+    assert.deepEqual(Buffer.from(await whole.arrayBuffer()), VIDEO);
+    // AVPlayer's first probe, then a middle range, then the tail.
+    const probe = await fetch(`${base}/v1/videos/${v.id}`, { headers: { ...auth, range: "bytes=0-1" } });
+    assert.equal(probe.status, 206);
+    assert.equal(probe.headers.get("content-range"), "bytes 0-1/1000");
+    assert.deepEqual(Buffer.from(await probe.arrayBuffer()), VIDEO.subarray(0, 2));
+    const mid = await fetch(`${base}/v1/videos/${v.id}`, { headers: { ...auth, range: "bytes=500-" } });
+    assert.equal(mid.headers.get("content-length"), "500");
+    assert.deepEqual(Buffer.from(await mid.arrayBuffer()), VIDEO.subarray(500));
+    const tail = await fetch(`${base}/v1/videos/${v.id}`, { headers: { ...auth, range: "bytes=-10" } });
+    assert.equal(tail.headers.get("content-range"), "bytes 990-999/1000");
+    const head = await fetch(`${base}/v1/videos/${v.id}`, { method: "HEAD", headers: auth });
+    assert.equal(head.headers.get("content-length"), "1000");
+    assert.equal((await fetch(`${base}/v1/videos/${v.id}`, { headers: { ...auth, range: "bytes=1000-" } })).status, 416);
+    assert.equal((await fetch(`${base}/v1/videos/${v.id}`)).status, 401);
+    assert.equal((await fetch(`${base}/v1/videos/${"0".repeat(32)}`, { headers: auth })).status, 404);
   } finally {
     (snap as { approvals: unknown[] }).approvals = saved;
   }
