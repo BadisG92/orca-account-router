@@ -1,5 +1,15 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { applyAnswer, deliverAnswer, typeInto } from "./actions.ts";
@@ -73,7 +83,7 @@ import { effectivePct, eligible, pick } from "./pick.ts";
 import { launchAllowed } from "./roles.ts";
 import { currentSnapshot, readAgentStates, recordSample, writeAgentState } from "./snapshot.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
-import { backgroundRunning, findByPrompt, findBySessionId, lastApiError, lastTurnEnd, modelLimit } from "./transcript.ts";
+import { backgroundRunning, findByPrompt, findBySessionId, lastApiError, lastMessages, lastTurnEnd, modelLimit } from "./transcript.ts";
 import type { AccountState, Effort, PickRequest, Session, Size } from "./types.ts";
 import { MAX_VIDEOS, probeVideo } from "./video.ts";
 
@@ -114,6 +124,8 @@ const { positionals, values: v } = parseArgs({
     env: { type: "string", multiple: true },
     image: { type: "string", multiple: true },
     video: { type: "string", multiple: true },
+    agent: { type: "string" },
+    run: { type: "boolean" },
     host: { type: "string" },
     port: { type: "string" },
     "key-id": { type: "string" },
@@ -669,20 +681,29 @@ function notifyAgentParent(): Record<string, unknown> {
   let turn: string | undefined;
   if (state === "done") {
     const end = confirmedTurnEnd(session, v.session as string | undefined);
-    if (!end) return { ...event, outcome: "skipped: turn not closed in the transcript" };
-    // Turn closed, but its background tasks still run: Claude Code resumes by itself when they
-    // report. Not finished: Orca's "working" is kept (the snapshot shows "background"), parent not told.
-    const bg = end.end === "done" && end.file ? safeList(() => backgroundRunning(end.file as string)) : [];
-    if (bg.length) {
+    if (!end) {
+      // Not closed yet: keep it working, so that the worker's Stop hook or acr tick reports the end.
       writeAgentState(session.id, "working", now());
-      return { ...event, outcome: `skipped: ${bg.length} background task(s) still running` };
+      return { ...event, outcome: "skipped: turn not closed in the transcript" };
     }
     told = end.end;
     transcript = end.file;
-    turn = end.uuid;
+    turn = end.turn;
   }
   if (told === "blocked") transcript ??= findTranscript(session, v.session as string | undefined);
-  return { ...event, ...reportTurnEnd(session, told, transcript, turn) };
+  return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told)) };
+}
+
+/** What the orchestrator is told along with a turn end read from the transcript: last lines, background tasks. */
+function transcriptReport(file: string | undefined, told: string): { report?: string; background?: string[] } {
+  if (!file) return {};
+  let report: string | undefined;
+  try {
+    report = lastMessages(file, 10).findLast((m) => m.role === "assistant")?.text;
+  } catch {
+    // unreadable: no lines
+  }
+  return { report, background: told === "done" ? safeList(() => backgroundRunning(file)) : [] };
 }
 
 /**
@@ -691,10 +712,16 @@ function notifyAgentParent(): Record<string, unknown> {
  * closed the turn, when known: each turn end is told once, even when Orca repeats a status or
  * when `acr tick` sees the end before (or instead of) Orca.
  */
-function reportTurnEnd(session: Session, told: string, transcript: string | undefined, turn?: string): Record<string, unknown> {
+function reportTurnEnd(
+  session: Session,
+  told: string,
+  transcript: string | undefined,
+  turn?: string,
+  extra: { report?: string; background?: string[] } = {},
+): Record<string, unknown> {
   const event: Record<string, unknown> = {};
   if (told === "blocked") {
-    if (!turn && transcript) turn = lastTurnEnd(transcript)?.uuid || undefined;
+    if (!turn && transcript) turn = lastTurnEnd(transcript)?.turn || undefined;
     const switched = switchModelOnLimit(session, transcript);
     // Switched (or already handled): nothing more to tell. A failed switch is reported as blocked.
     if (switched && !String(switched.outcome).startsWith("failed")) return { ...event, ...switched };
@@ -706,16 +733,15 @@ function reportTurnEnd(session: Session, told: string, transcript: string | unde
   // change and write the marks, and lose one another's.
   const key = told === "done" ? "done" : "waiting";
   if (!markTold(session.id, key, turn)) return { ...event, outcome: "skipped: already told" };
-  orca(["terminal", "send", "--terminal", session.parent, "--text", notificationText(session, told), "--enter"]);
-  return { ...event, outcome: `told ${told}` };
+  orca(["terminal", "send", "--terminal", session.parent, "--text", notificationText(session, told, extra), "--enter"]);
+  return { ...event, outcome: `told ${told}${extra.background?.length ? " (background tasks running)" : ""}` };
 }
 
 /**
- * Orca sometimes sends no "done" when a turn ends (idle prompt after a final message, background
- * tasks left running, an idle compaction): the agent stays « working » for Orca and its parent is
- * never told. Each tick, a live agent Orca still shows working is reported as if Orca had sent
- * "done" when its transcript closed the turn in the last half hour (older ends predate this check)
- * and its screen shows no turn running (no « esc to interrupt »).
+ * Backup of the worker's Stop hook and of Orca's events (Orca sometimes sends no "done", or sends it
+ * before the transcript closed the turn). Each tick, a live agent whose transcript closed a turn in
+ * the last half hour (older ends predate this check) and whose screen shows no turn running (no
+ * « esc to interrupt ») is reported; each turn end is told once whoever sees it first.
  */
 function catchMissedTurnEnds(): void {
   const states = readAgentStates();
@@ -723,7 +749,7 @@ function catchMissedTurnEnds(): void {
   const t = now();
   for (const s of readSessions()) {
     if (s.mode !== "terminal" || !s.terminal || !live.has(s.terminal) || s.ts < t - 48 * 3600) continue;
-    if ((states[s.id]?.state ?? "working") !== "working") continue;
+    if (!["working", "done"].includes(states[s.id]?.state ?? "working")) continue;
     const file = findTranscript(s, undefined);
     const end = file ? lastTurnEnd(file) : null;
     if (!end || end.at < t - 1800) continue;
@@ -734,17 +760,106 @@ function catchMissedTurnEnds(): void {
       continue; // unreadable now: next tick
     }
     if (!tail.length || turnRunningOnScreen(tail)) continue;
-    // Waiting on its own background tasks (shell, monitor): not finished.
-    if (backgroundOnScreen(tail) || (end.end === "done" && file && safeList(() => backgroundRunning(file)).length)) continue;
+    const extra = transcriptReport(file, end.end);
+    // Its background tasks (shell, monitor) may only show on screen: the message says it is not finished.
+    if (end.end === "done" && !extra.background?.length && backgroundOnScreen(tail)) extra.background = ["visibles à l'écran"];
     logNotify({
       source: "tick",
       state: "working",
       terminal: s.terminal,
       matched: s.id,
       missed: end.end,
-      ...reportTurnEnd(s, end.end, file, end.uuid),
+      ...reportTurnEnd(s, end.end, file, end.turn, extra),
     });
   }
+}
+
+// --- worker hooks ------------------------------------------------------------------------------
+// An acr worker runs with `claude --settings ~/.acr/hooks/<id>.json` (launch.ts workerSettings):
+// Claude Code calls `acr worker-hook stop|notification --agent <id>` at each end of turn and each
+// dialog waiting for an answer, with the event as JSON on stdin. The hook must return at once: it
+// saves the event and leaves the telling to a detached `acr worker-hook <event> --agent <id> --run`.
+
+const HOOKS_DIR = join(DATA, "hooks");
+const STOP_SETTLE_MS = 10_000; // a worker that chains turns (a background task answering) is told once, at the last end
+
+function cmdWorkerHook(): void {
+  const event = positionals[1];
+  const id = v.agent as string | undefined;
+  if ((event !== "stop" && event !== "notification") || !id || !/^[\w-]+$/.test(id))
+    fail("usage: acr worker-hook stop|notification --agent <id>");
+  const saved = join(HOOKS_DIR, `${id}.${event}.json`);
+  if (!v.run) {
+    let input = "";
+    try {
+      input = readFileSync(0, "utf8");
+    } catch {
+      // no stdin: nothing to tell
+    }
+    mkdirSync(HOOKS_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(saved, input, { mode: 0o600 });
+    spawn(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", import.meta.filename, "worker-hook", event as string, "--agent", id as string, "--run"],
+      {
+        detached: true,
+        stdio: "ignore",
+      },
+    ).unref();
+    return;
+  }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, event === "stop" ? STOP_SETTLE_MS : 2000);
+  const session = readSessions().findLast((s) => s.id === id);
+  if (!session) return;
+  let h: {
+    transcript_path?: string;
+    last_assistant_message?: string;
+    background_tasks?: unknown[];
+    notification_type?: string;
+    message?: string;
+  };
+  try {
+    h = JSON.parse(readFileSync(saved, "utf8"));
+  } catch {
+    return;
+  }
+  const file =
+    typeof h.transcript_path === "string" && existsSync(h.transcript_path) ? h.transcript_path : findTranscript(session, undefined);
+  if (event === "notification") {
+    // A permission or a question dialog waits in its terminal (an idle reminder is not news).
+    if (h.notification_type === "idle_prompt" || h.notification_type === "auth_success") return;
+    writeAgentState(session.id, "waiting", now());
+    logNotify({
+      source: "hook",
+      state: "waiting",
+      matched: id,
+      ...reportTurnEnd(session, "waiting", file, undefined, { report: h.message }),
+    });
+    return;
+  }
+  // Stop: told once per end of turn, unless a new turn started meanwhile (its own Stop will tell).
+  const end = file ? lastTurnEnd(file) : null;
+  if (!end) {
+    logNotify({ source: "hook", state: "done", matched: id, outcome: "skipped: a new turn started" });
+    return;
+  }
+  const background = end.end === "done" ? (h.background_tasks ?? []).map(taskLabel) : [];
+  // With background tasks it is not finished: kept working (the snapshot shows it "background").
+  writeAgentState(session.id, end.end === "blocked" ? "blocked" : background.length ? "working" : "done", now());
+  logNotify({
+    source: "hook",
+    state: "done",
+    matched: id,
+    ...reportTurnEnd(session, end.end, file, end.turn, { report: h.last_assistant_message, background }),
+  });
+}
+
+/** A background task as the Stop hook lists it, in a few words. */
+function taskLabel(t: unknown): string {
+  if (typeof t === "string") return t.slice(0, 60);
+  const o = (t ?? {}) as Record<string, unknown>;
+  const label = [o.description, o.command, o.type, o.id].find((x) => typeof x === "string" && x) as string | undefined;
+  return (label ?? "tâche").replace(/\s+/g, " ").slice(0, 60);
 }
 
 const NOTIFIED = join(DATA, "notified.json");
@@ -851,12 +966,12 @@ function readNotified(file: string): Record<string, string> {
 function confirmedTurnEnd(
   s: Session,
   claudeSession: string | undefined,
-): { end: "done" | "blocked"; file?: string; uuid?: string } | undefined {
+): { end: "done" | "blocked"; file?: string; turn?: string } | undefined {
   for (let i = 0; i < 7; i++) {
     const f = findTranscript(s, claudeSession);
     if (!f) break;
     const end = lastTurnEnd(f);
-    if (end) return { end: end.end, file: f, uuid: end.uuid || undefined };
+    if (end) return { end: end.end, file: f, turn: end.turn || undefined };
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
   }
   if (findTranscript(s, claudeSession)) return undefined;
@@ -1086,6 +1201,7 @@ const commands: Record<string, () => void> = {
     void hubCommand(positionals.slice(1), { host: v.host, port: v.port, keyId: v["key-id"], team: v.team }).catch((e) =>
       fail((e as Error).message),
     ),
+  "worker-hook": cmdWorkerHook,
   notify: () => {
     if (v.state === "working") cmdNotifyWorking();
     cmdNotify();

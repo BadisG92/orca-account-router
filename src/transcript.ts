@@ -380,12 +380,20 @@ export function turnEnd(file: string): "done" | "blocked" | null {
  * one are looked past: an idle compaction (its summary comes as a user entry) and local commands
  * such as /model (the command and its output are user entries too).
  */
-export function lastTurnEnd(file: string): { end: "done" | "blocked"; uuid: string; at: number } | null {
+export function lastTurnEnd(file: string): { end: "done" | "blocked"; uuid: string; at: number; turn: string } | null {
   const entries = tailLines(file, 256 * 1024);
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i];
     if (e.isSidechain) continue;
-    const found = (end: "done" | "blocked") => ({ end, uuid: String(e.uuid ?? ""), at: Date.parse(String(e.timestamp ?? "")) / 1000 || 0 });
+    // `turn`: the turn's last assistant message, the same whichever end marker is read first (the
+    // Stop hook, Orca and acr tick each see the turn end at another moment): the key to tell it once.
+    const lastReply = () => entries.slice(0, i + 1).findLast((x) => x.type === "assistant" && !x.isSidechain);
+    const found = (end: "done" | "blocked") => ({
+      end,
+      uuid: String(e.uuid ?? ""),
+      at: Date.parse(String(e.timestamp ?? "")) / 1000 || 0,
+      turn: String(lastReply()?.uuid ?? e.uuid ?? ""),
+    });
     if (e.type === "system" && (e.subtype === "turn_duration" || e.subtype === "stop_hook_summary")) return found("done");
     if (e.type === "assistant") return e.isApiErrorMessage === true ? found("blocked") : null;
     if (e.type === "user" && !outsideTurn(e)) return null;

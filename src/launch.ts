@@ -3,7 +3,7 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DATA, ensureData, HOME } from "./store.ts";
 import type { Account, Config, Effort } from "./types.ts";
@@ -49,8 +49,30 @@ const CHILD_ENV = "JARVIS_CHILD=1 ACR_ROLE=worker";
  * The shell command an Orca terminal runs. The prompt is kept in a file so that no quoting of
  * user text is needed, and an explicit CLAUDE_CONFIG_DIR wins over Orca's selected account.
  */
-export function terminalCommand(a: Account, model: string, promptFile: string, effort?: Effort): string {
-  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)}${effortFlag(effort)} --append-system-prompt ${shq(CHILD_LANGUAGE)} "$(cat ${shq(promptFile)})"`;
+export function terminalCommand(a: Account, model: string, promptFile: string, effort?: Effort, settingsFile?: string): string {
+  const settings = settingsFile ? ` --settings ${shq(settingsFile)}` : "";
+  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)}${effortFlag(effort)}${settings} --append-system-prompt ${shq(CHILD_LANGUAGE)} "$(cat ${shq(promptFile)})"`;
+}
+
+const ACR_BIN = join(import.meta.dirname, "..", "bin", "acr");
+
+/**
+ * Hooks of one acr worker, loaded with `claude --settings` on top of the owner's settings (which are
+ * not changed): at each end of turn (Stop) and each dialog waiting for an answer (Notification),
+ * Claude Code itself calls `acr worker-hook`, which tells the orchestrator that launched it.
+ */
+export function workerSettings(id: string, bin = ACR_BIN): string {
+  const hook = (event: string) => [
+    { hooks: [{ type: "command", command: `${shq(bin)} worker-hook ${event} --agent ${shq(id)}`, timeout: 10 }] },
+  ];
+  return JSON.stringify({ hooks: { Stop: hook("stop"), Notification: hook("notification") } });
+}
+
+function saveWorkerSettings(id: string): string {
+  mkdirSync(join(DATA, "hooks"), { recursive: true, mode: 0o700 });
+  const file = join(DATA, "hooks", `${id}.json`);
+  writeFileSync(file, workerSettings(id), { mode: 0o600 });
+  return file;
 }
 
 // What an agent writes between tool calls shows on Badis's phone (Le Hub's feed and conversations): French,
@@ -84,7 +106,7 @@ export function launchTerminal(opts: {
     "--title",
     opts.title,
     "--command",
-    terminalCommand(opts.account, opts.model, file, opts.effort),
+    terminalCommand(opts.account, opts.model, file, opts.effort, saveWorkerSettings(opts.id)),
     "--keep-open",
   ]);
   return result?.terminal?.handle ?? result?.handle ?? "";

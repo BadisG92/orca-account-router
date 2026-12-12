@@ -313,7 +313,7 @@ test("turnEnd: an idle compaction or a local command after a closed turn keeps i
     { flag: "a" },
   );
   assert.equal(turnEnd(file), "done");
-  assert.deepEqual(lastTurnEnd(file), { end: "done", uuid: "end-1", at: Date.parse("2026-12-10T11:06:32.890Z") / 1000 });
+  assert.deepEqual(lastTurnEnd(file), { end: "done", uuid: "end-1", at: Date.parse("2026-12-10T11:06:32.890Z") / 1000, turn: "end-1" });
   // /model typed into an idle session: the command and its output are user entries, not a new turn.
   writeFileSync(
     file,
@@ -439,4 +439,20 @@ test("backgroundOnScreen: Claude Code's footer while background work goes on", (
   assert.equal(backgroundOnScreen(["✻ Worked for 2m · 2 shells, 1 monitor still running"]), true);
   assert.equal(backgroundOnScreen(["  ⏵⏵ bypass permissions on · 2 background tasks · ↓ to manage"]), true);
   assert.equal(backgroundOnScreen(["✻ Baked for 55s · done 12:40 AM", "❯", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]), false);
+});
+
+test("lastTurnEnd: the turn key is the turn's last reply, whichever end marker is written yet", () => {
+  const { file } = transcript();
+  writeFileSync(
+    file,
+    line({ ...asst([{ type: "text", text: "Rapport final." }], "2026-12-12T03:12:00.000Z"), uuid: "reply-9" }) +
+      line({ type: "system", subtype: "stop_hook_summary", uuid: "hooks-9", timestamp: "2026-12-12T03:12:01.000Z" }),
+    { flag: "a" },
+  );
+  assert.equal(lastTurnEnd(file)?.turn, "reply-9"); // what Orca or the hook may read first
+  writeFileSync(file, line({ type: "system", subtype: "turn_duration", uuid: "dur-9", timestamp: "2026-12-12T03:12:01.500Z" }), {
+    flag: "a",
+  });
+  assert.equal(lastTurnEnd(file)?.turn, "reply-9"); // and later: the same key, told once
+  assert.equal(lastTurnEnd(file)?.uuid, "dur-9");
 });

@@ -207,11 +207,45 @@ export function modelSwitchNote(s: Session, limited: string, to: string): string
   );
 }
 
-/** Message typed into the orchestrator's session when one of its agents changes state. */
-export function notificationText(s: Session, state: string): string {
-  const what = state === "done" ? "a terminé son tour" : "attend une réponse";
+/** The last lines of an agent's report, on one line, at most `max` characters (the end is kept). */
+export function reportTail(text: string | undefined, max = 1200): string {
+  const lines = (text ?? "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(-12);
+  const joined = lines.join(" ⏎ ");
+  return joined.length > max ? `…${joined.slice(joined.length - max + 1)}` : joined;
+}
+
+/** Does the report end on a question (to Badis, written in the terminal instead of acr ask)? */
+export function endsOnQuestion(text: string | undefined): boolean {
+  const lines = (text ?? "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.slice(-6).some((l) => /\?\s*[*_)»"]*$/.test(l));
+}
+
+/**
+ * Message typed into the orchestrator's session when one of its agents changes state, with the
+ * last lines of its report. A turn closed on background tasks is not « terminé »: the agent
+ * resumes by itself when they answer.
+ */
+export function notificationText(s: Session, state: string, extra: { report?: string; background?: string[] } = {}): string {
+  const bg = extra.background ?? [];
+  const what =
+    state !== "done"
+      ? "attend une réponse"
+      : bg.length
+        ? `a fini son tour mais ${bg.length} tâche(s) de fond tournent encore (${bg.slice(0, 3).join(" ; ")}) : il reprendra seul quand elles répondront`
+        : "a terminé son tour";
+  const tail = reportTail(extra.report);
+  const question = endsOnQuestion(extra.report)
+    ? " Il pose une question dans son terminal (pas par acr ask) : réponds-lui ou relaie-la à Badis."
+    : "";
   return (
-    `[acr] L'agent « ${s.task} » (compte ${s.account}) ${what}. ` +
+    `[acr] L'agent « ${s.task} » (compte ${s.account}) ${what}.${tail ? ` Ses dernières lignes : « ${tail} ».` : ""}${question} ` +
     `Lis son écran : orca terminal read --terminal ${s.terminal} --screen --json | jq -r '.result.terminal.tail[]' ` +
     `(ou réponds-lui : orca terminal send --terminal ${s.terminal} --text "…" --enter). ` +
     "Vérifie le travail puis rends compte à Badis."
