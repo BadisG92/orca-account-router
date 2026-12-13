@@ -711,7 +711,8 @@ function cmdOrchestrator(): void {
   o.terminal = startTerminal(o, account);
   updateRoles(previous, o.terminal);
   o.account = account.id;
-  if (o.terminal) answerStartupScreens(o.terminal, isTrusted(project, loadConfig().trustedRoots));
+  // Restarting a registered orchestrator: its folder was accepted when it was registered.
+  if (o.terminal) answerStartupScreens(o.terminal, !!existing || isTrusted(project, loadConfig().trustedRoots));
   saveOrchestrators([...list.filter((x) => x !== existing), o]);
   console.log(
     `${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}${o.effort ? `, effort: ${o.effort}` : ""}${o.extraArgs ? `, extra args: ${o.extraArgs}` : ""}`,
@@ -763,7 +764,10 @@ function ensureOrchestrators(): void {
     o.terminal = startTerminal(o, account);
     updateRoles(previous, o.terminal);
     o.account = account.id;
-    if (o.terminal) answerStartupScreens(o.terminal, isTrusted(o.project, cfg.trustedRoots));
+    // A registered orchestrator's folder was accepted when it was registered. Claude Code asks again
+    // at every start in the home folder (« Yes lasts for this session only »): Jarvis's restart on
+    // another account waited on that screen, unanswered, on 2026-12-13.
+    if (o.terminal) answerStartupScreens(o.terminal, true);
     changed = true;
   }
   if (changed) saveOrchestrators(list);
