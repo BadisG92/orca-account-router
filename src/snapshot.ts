@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { liveItems, loadQueue, pidAlive } from "./admission.ts";
 import { agentTranscript, checkStates, orchTranscript } from "./agent-state.ts";
 import { loadApprovals, loadRoles, pendingApprovals, undeliveredAnswers, withLock } from "./approvals.ts";
+import { accountBurns, type Burn } from "./burn.ts";
 import type { FableWeek } from "./fable.ts";
 import { facts } from "./facts.ts";
 import { readHudLog } from "./hud.ts";
@@ -99,6 +100,7 @@ export interface Snapshot {
     fable?: FableWeek | null; // added by the hub: Fable used this week (null until first counted)
     limits?: ScopedLimit[] | null; // added by the hub: per-model weekly limits the plan reports (Fable…)
     limitsAt?: number | null; // when those limits were read (before a Fable launch, at most hourly)
+    burn?: Burn | null; // weekly pace over 24 h and projected exhaustion (burn.ts)
   }[];
   // state: last status Orca reported for its terminal (working | waiting | done), "stopped" when
   // the terminal is gone, "running" when no status was seen yet.
@@ -166,6 +168,11 @@ export function buildSnapshot(
     reason: s.reason,
     parent: !!s.parent,
   }));
+  const seven = (id: string) => {
+    const w = states.find((x) => x.account.id === id)?.usage?.sevenDay;
+    return w ? effectivePct(w, now) : null;
+  };
+  const burns = attempt(() => accountBurns(states, seven, now)) ?? {};
   return {
     ts: now,
     accounts: states.map((s) => {
@@ -181,6 +188,7 @@ export function buildSnapshot(
         sevenReset: w && w.resetsAt > now ? w.resetsAt : null,
         seenAt: s.usage?.ts ?? null,
         agents: agents.filter((a) => a.account === s.account.id && ["working", "waiting", "blocked", "done"].includes(a.state)).length,
+        burn: burns[s.account.id] ?? null,
       };
     }),
     orchestrators: orchestrators.map((o) => {

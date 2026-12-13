@@ -3,6 +3,7 @@
 // dashboard.json feeds the Orca status bar plugin. Both stay on this Mac.
 
 import { join } from "node:path";
+import { accountBurns, type Burn, burnLabel } from "./burn.ts";
 import { effectivePct } from "./pick.ts";
 import { type ClaudeStatus, type Failures, knownDegraded, readFailures, statusNote } from "./status.ts";
 import { DATA, writeAtomic } from "./store.ts";
@@ -26,6 +27,7 @@ export interface AccountView {
   sevenDayResetsAt: number | null;
   snapshotAge: number | null; // seconds
   running: number;
+  burn?: Burn | null; // weekly pace over 24 h (burn.ts)
 }
 
 export function accountViews(states: AccountState[], sessions: Session[], live: Set<string>, now: number): AccountView[] {
@@ -63,8 +65,8 @@ export function renderMarkdown(
     `Mis à jour à ${hhmm(now)}. Usage lu en local (barre de statut de Claude Code).`,
     "",
     ...(claude.incident ? [`**Incident Claude** : ${statusNote(claude.incident)}. acr attend au lieu de changer de compte.`, ""] : []),
-    "| Compte | Rôle | Connecté | 5 h | Reset | 7 j | Reset | Agents actifs | Donnée |",
-    "|---|---|---|---|---|---|---|---|---|",
+    "| Compte | Rôle | Connecté | 5 h | Reset | 7 j | Reset | Agents actifs | Donnée | Rythme 7 j (24 h) |",
+    "|---|---|---|---|---|---|---|---|---|---|",
   ];
   for (const v of views) {
     lines.push(
@@ -72,7 +74,7 @@ export function renderMarkdown(
         v.fiveHourResetsAt ? hhmm(v.fiveHourResetsAt) : "–"
       } | ${pct(v.sevenDay)} | ${v.sevenDayResetsAt ? new Date(v.sevenDayResetsAt * 1000).toLocaleDateString("fr-FR", { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "–"} | ${v.running} | ${
         v.snapshotAge === null ? "aucune" : `il y a ${ago(now - v.snapshotAge, now)}`
-      } |`,
+      } | ${burnLabel(v.burn)} |`,
     );
   }
   const recent = sessions.filter((s) => s.ts > now - 48 * 3600).reverse();
@@ -108,7 +110,9 @@ export function renderMarkdown(
 }
 
 export function writeDashboard(states: AccountState[], sessions: Session[], live: Set<string>, now = Math.floor(Date.now() / 1000)): void {
-  const views = accountViews(states, sessions, live, now);
+  const base = accountViews(states, sessions, live, now);
+  const burns = accountBurns(states, (id) => base.find((x) => x.id === id)?.sevenDay ?? null, now);
+  const views = base.map((x) => ({ ...x, burn: burns[x.id] ?? null }));
   writeAtomic(
     join(DATA, "DASHBOARD.md"),
     renderMarkdown(views, sessions, live, now, { failures: readFailures(now), incident: knownDegraded(now) }),

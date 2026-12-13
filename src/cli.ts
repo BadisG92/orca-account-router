@@ -47,6 +47,7 @@ import {
   withdrawApproval,
   withLock,
 } from "./approvals.ts";
+import { accountBurns, type Burn, burnAlertText, mechanicalModel } from "./burn.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
 import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.ts";
@@ -141,6 +142,7 @@ const { positionals, values: v } = parseArgs({
     video: { type: "string", multiple: true },
     agent: { type: "string" },
     run: { type: "boolean" },
+    mechanical: { type: "boolean" },
     host: { type: "string" },
     port: { type: "string" },
     "key-id": { type: "string" },
@@ -279,9 +281,19 @@ function cmdLaunch(headless: boolean): void {
     }
     if (wait) waitInQueue(req, task, prompt, wait);
   }
-  const r = choose(req, true);
+  let r = choose(req, true);
   if (!r.ok) fail(`refused: ${r.reason}`);
   if (!r.ok) return;
+  // A task marked mechanical (builds, readings, screenshots) goes to Sonnet on an account heading
+  // for its weekly wall before the reset (burn.ts); code stays on the model asked for.
+  if (v.mechanical) {
+    const chosen = r.account.id;
+    const slower = mechanicalModel(req.model, burnOfAccount(chosen));
+    if (slower) {
+      r = { ...r, reason: `${r.reason}; mechanical task in ${slower}: ${chosen}'s week runs out before its reset` };
+      req.model = slower;
+    }
+  }
   const id = newSessionId();
   const session: Session = {
     id,
@@ -326,6 +338,44 @@ function cmdLaunch(headless: boolean): void {
   if (trust === "timeout") console.error(`acr: could not confirm the agent started; check terminal ${session.terminal}`);
   if (v.json) console.log(JSON.stringify({ ...session, trust }));
   else console.log(`${id} on ${r.account.id} (${r.reason}); terminal ${session.terminal || "?"}`);
+}
+
+// --- weekly pace (burn.ts) ---------------------------------------------------------------------
+
+/** One account's weekly pace over the last 24 h, from the local readings. */
+function burnOfAccount(id: string): Burn | null {
+  const t = now();
+  const states = accountStates(loadConfig());
+  const pct = (x: string) => {
+    const w = states.find((s) => s.account.id === x)?.usage?.sevenDay;
+    return w ? effectivePct(w, t) : null;
+  };
+  return accountBurns(states, pct, t)[id] ?? null;
+}
+
+/**
+ * Each tick: accounts that will run out of their week before its reset at the last 24 h's pace.
+ * Friday tells Badis once per account and per weekly window, in one message for all new ones.
+ */
+function warnBurn(): void {
+  const t = now();
+  const states = accountStates(loadConfig());
+  const pct = (x: string) => {
+    const w = states.find((s) => s.account.id === x)?.usage?.sevenDay;
+    return w ? effectivePct(w, t) : null;
+  };
+  const burns = accountBurns(states, pct, t);
+  const seen = readNotified(NOTIFIED);
+  const fresh = states.flatMap((s) => {
+    const burn = burns[s.account.id];
+    const resetAt = s.usage?.sevenDay?.resetsAt;
+    if (!burn?.beforeReset || !resetAt || seen[`burn:${s.account.id}`] === String(resetAt)) return [];
+    return [{ id: s.account.id, burn, current: pct(s.account.id), resetAt }];
+  });
+  if (!fresh.length) return;
+  const typed = typeInto(loadRoles().friday, burnAlertText(fresh));
+  logNotify({ source: "burn", accounts: fresh.map((f) => f.id), outcome: typed ? "told friday" : "friday not reachable" });
+  if (typed) for (const f of fresh) markOnce(`burn:${f.id}`, String(f.resetAt));
 }
 
 // --- Claude's own status (status.ts) -------------------------------------------------------
@@ -1343,6 +1393,7 @@ const commands: Record<string, () => void> = {
         redeliver, // questions Jarvis or Friday could not receive yet
         catchMissedTurnEnds, // agents whose end of turn Orca did not report
         watchClaudeStatus, // stalled orchestrators: is Claude itself down?
+        warnBurn, // accounts heading for their weekly wall before the reset: Friday tells Badis
         () => {
           // orchestrators that left a question to Badis in their terminal, without acr ask
           const live = liveTerminals();
