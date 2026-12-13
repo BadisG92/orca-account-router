@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
 import { after, before, test } from "node:test";
 import { HubError, type HubSnapshot, orchestratorGuard, type PairState, type Peer } from "../src/hub.ts";
-import { createHubServer } from "../src/hub-server.ts";
+import { createHubServer, type Journal } from "../src/hub-server.ts";
 import type { HudResult } from "../src/hud.ts";
 
 const TOKEN = "test-token-123";
@@ -18,6 +18,7 @@ const answered: string[] = [];
 const logs = new Map<string, number>();
 const uploads = new Map<string, { ext: string; size: number }>();
 const savedTexts: string[] = [];
+let journalData: Journal = { actions: [], entries: [], proposals: [] };
 const devices: unknown[] = [];
 const activityTokens: unknown[] = [];
 const orchState: Record<string, { running: boolean; idle: boolean }> = {
@@ -72,7 +73,7 @@ const server = createHubServer({
           },
         }
       : undefined,
-  journal: async () => ({ actions: [], entries: [], proposals: [] }),
+  journal: async () => journalData,
   answer: (id, text) => {
     if (id === "q-000000") throw new HubError(409, "déjà répondu");
     if (id !== "q-abc123") throw new HubError(404, "inconnue");
@@ -443,4 +444,35 @@ test("Badis's long messages: up to 50 000 characters, typed as a beginning and t
     (await call("POST", "/v1/missions", { ...body, requestId: "0e0f2b3c-1111-4222-8333-944455550004", text: "x".repeat(50_001) })).status,
     400,
   );
+});
+
+test("journal: an ETag, and 304 without a body while it has not changed", async () => {
+  journalData = {
+    actions: [],
+    entries: [{ project: "ryze", date: "2026-12-12", markdown: "x".repeat(5000) }],
+    proposals: [],
+  } as unknown as Journal;
+  const first = await fetch(`${base}/v1/journal`, { headers: { ...auth, "accept-encoding": "gzip" } });
+  const tag = first.headers.get("etag") ?? "";
+  assert.equal(first.status, 200);
+  assert.match(tag, /^"[\w-]{27}"$/);
+  assert.equal(first.headers.get("cache-control"), "no-cache");
+  await first.arrayBuffer();
+  const same = await fetch(`${base}/v1/journal`, { headers: { ...auth, "if-none-match": tag } });
+  assert.equal(same.status, 304);
+  assert.equal(same.headers.get("etag"), tag);
+  assert.equal((await same.arrayBuffer()).byteLength, 0);
+  assert.equal((await fetch(`${base}/v1/journal`, { headers: { ...auth, "if-none-match": `W/${tag}` } })).status, 304);
+  // Changed: 200 with the new body and a new tag.
+  journalData = {
+    ...journalData,
+    entries: [...journalData.entries, { project: "nuagi", date: "2026-12-13", markdown: "y" }],
+  } as unknown as Journal;
+  const changed = await fetch(`${base}/v1/journal`, { headers: { ...auth, "if-none-match": tag } });
+  assert.equal(changed.status, 200);
+  assert.notEqual(changed.headers.get("etag"), tag);
+  assert.equal(((await changed.json()) as { entries: unknown[] }).entries.length, 2);
+  // Still behind the token.
+  assert.equal((await fetch(`${base}/v1/journal`, { headers: { "if-none-match": tag } })).status, 401);
+  journalData = { actions: [], entries: [], proposals: [] };
 });

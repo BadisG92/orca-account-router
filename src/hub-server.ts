@@ -97,18 +97,36 @@ export interface HubDeps {
 
 const MAX_SSE_CLIENTS = 8;
 
-function send(res: ServerResponse, status: number, body: unknown): void {
+function send(res: ServerResponse, status: number, body: unknown, etag?: boolean): void {
   const json = JSON.stringify(body);
+  // A large answer that rarely changes (the journal, ~240 KB): the phone sends back the ETag it has and
+  // gets 304 without a body while nothing changed.
+  const tag = etag ? `"${createHash("sha256").update(json).digest("base64url").slice(0, 27)}"` : undefined;
+  if (tag && ifNoneMatch(res.req?.headers["if-none-match"], tag)) {
+    res.writeHead(304, { etag: tag, "cache-control": "no-cache" });
+    res.end();
+    return;
+  }
   // A snapshot or a conversation is 15-45 KB of JSON: gzipped about a sixth, for the phone's battery and data.
   const gzip = json.length >= 1024 && /\bgzip\b/.test(String(res.req?.headers["accept-encoding"] ?? ""));
   const data = gzip ? gzipSync(json) : json;
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(data),
-    "cache-control": "no-store",
+    "cache-control": tag ? "no-cache" : "no-store",
+    ...(tag ? { etag: tag } : {}),
     ...(gzip ? { "content-encoding": "gzip", vary: "accept-encoding" } : {}),
   });
   res.end(data);
+}
+
+/** Does an If-None-Match header name this ETag (a list, `*`, or a weak W/ form all count)? */
+export function ifNoneMatch(header: string | string[] | undefined, tag: string): boolean {
+  if (!header) return false;
+  const tags = String(header)
+    .split(",")
+    .map((t) => t.trim().replace(/^W\//, ""));
+  return tags.includes("*") || tags.includes(tag);
 }
 
 /** Read a body of at most `max` bytes. */
@@ -330,7 +348,7 @@ export function createHubServer(deps: HubDeps): Server {
       if (path === "/v1/health") return send(res, 200, { ok: true, version: API_VERSION });
       if (path === "/v1/snapshot") return send(res, 200, (await appSnapshot()).snap);
       if (path === "/v1/events") return events(req, res);
-      if (path === "/v1/journal") return send(res, 200, await deps.journal());
+      if (path === "/v1/journal") return send(res, 200, await deps.journal(), true);
       const img = /^\/v1\/images\/([0-9a-f]{32})$/.exec(path);
       if (img) {
         const file = sentImages.get(img[1]);
