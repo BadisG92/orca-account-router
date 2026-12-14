@@ -1,8 +1,7 @@
 // Weekly pace per account: how many points of its 7-day window it used over the last 24 h, from the
 // readings `acr tick` keeps in ~/.acr/usage-history.jsonl (local only), and when the window would
-// reach 100 % at that pace. Before the window's reset, the account will hit the wall: acr runs its
-// tasks marked mechanical in Sonnet instead of Opus, and Friday tells Badis once a week (owner's
-// decision 2026-12-13, q-0d7def).
+// reach 100 % at that pace. Before the window's reset, the account will hit the wall: Friday tells
+// Badis once a week (owner's decision 2026-12-13, q-0d7def).
 
 import { join } from "node:path";
 import { DATA, readJsonl } from "./store.ts";
@@ -40,9 +39,13 @@ export function burnOf(
   return { perDay, exhaustAt, beforeReset: exhaustAt !== null && resetAt !== null && exhaustAt < resetAt };
 }
 
-/** A task marked mechanical (builds, readings, screenshots) runs in Sonnet on an account heading for the wall; code stays in Opus. */
-export function mechanicalModel(model: string, burn: Burn | null | undefined): string | undefined {
-  return burn?.beforeReset && /opus/i.test(model) ? "sonnet" : undefined;
+/**
+ * A task marked mechanical (builds, screenshots, TestFlight checks, readings: no quality to lose)
+ * runs in Sonnet instead of Opus or Fable, on any account (token plan, q-2b0c17, 2026-12-14; it was
+ * only on accounts heading for their wall before). Code is never marked mechanical.
+ */
+export function mechanicalModel(model: string): string | undefined {
+  return /opus|fable/i.test(model) ? "sonnet" : undefined;
 }
 
 const day = (t: number) => new Date(t * 1000).toLocaleString("fr-FR", { weekday: "short", hour: "2-digit", minute: "2-digit" });
@@ -63,7 +66,7 @@ export function burnAlertText(accounts: { id: string; burn: Burn; current: numbe
   );
   return (
     `[acr] Quota hebdo : au rythme des dernières 24 h, ${accounts.length > 1 ? "ces comptes seront vides" : "ce compte sera vide"} avant la remise à zéro : ${lines.join(" ; ")}. ` +
-    "acr y lance désormais les tâches mécaniques en Sonnet (le code reste en Opus). Préviens Badis."
+    "Préviens Badis."
   );
 }
 

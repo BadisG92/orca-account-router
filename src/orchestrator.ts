@@ -43,8 +43,24 @@ export function orchestratorPrompt(o: Orchestrator): string {
     '- Une question pour Badis : pose-la avec `acr ask --badis "<question>"` (une commande par question, options possibles avec --options "a|b", et --image <fichier.png> pour chaque image dont la décision dépend, 4 au plus). Elle s’affiche dans Le Hub, dans « À toi », et sa réponse revient ici en « [acr] Réponse à q-… ». Une question écrite seulement dans un message passe inaperçue. Si Badis te répond autrement (ici, dans ce terminal) ou si la question n’a plus lieu d’être, retire-la avec `acr withdraw <q-…>` ; pour corriger une question, repose-la avec `--replaces <q-…>` : sinon elle reste posée dans Le Hub.',
     "- Réponds en français, de façon concise. Statut clair : fait, vérifié, reste à faire.",
     "",
-    `Pour l'instant, réponds seulement : « Orchestrateur ${o.name} prêt » et attends les instructions de Badis.`,
+    o.fresh
+      ? `Session neuve (acr orchestrator restart --fresh) : lis d'abord l'état noté dans ${existsSync(brain) ? brain : "la fiche du projet dans ~/Brain/Projects/"} (section « État actuel ») et la fin de son Journal.md, regarde \`acr status\` pour les agents en cours, puis reprends le travail là où il en était, sans relancer ce qui tourne déjà. Dis en une ligne ce que tu reprends.`
+      : `Pour l'instant, réponds seulement : « Orchestrateur ${o.name} prêt » et attends les instructions de Badis.`,
   ].join("\n");
+}
+
+/**
+ * Token plan (Badis, 2026-12-14, q-2b0c17): save by practice, never by lowering models. Given to
+ * every orchestrator but Friday with ASK_RULE.
+ */
+export function economyRule(o: Orchestrator): string {
+  const brain = join(HOME, "Brain/Projects", o.name, `${o.name}.md`);
+  return [
+    "Save tokens by how you work, never by lowering the model.",
+    "Fable only for design (acr gives it effort medium) or a task explicitly marked very hard; code in Opus at its default effort;",
+    "builds, screenshots, TestFlight checks and other purely mechanical work with `acr launch|run --mechanical` (Sonnet); small searches in a Haiku subagent.",
+    `Keep your own session short: after each big step, write the state in ${brain} (État actuel), then run \`acr orchestrator restart ${o.project} --fresh\`: once your turn has ended, acr restarts you in a new session that starts by reading that state.`,
+  ].join(" ");
 }
 
 /** Has Claude Code already saved this session (so it can be resumed)? */
@@ -81,8 +97,8 @@ export function orchestratorCommand(o: Orchestrator, account: Account, resume: b
   const extra = splitArgs(o.extraArgs ?? "")
     .map((a) => ` ${shq(a)}`)
     .join("");
-  // Friday talks to Badis on Telegram: the acr ask rule is for the others.
-  const rule = o.name === "friday" ? "" : ` --append-system-prompt ${shq(ASK_RULE)}`;
+  // Friday talks to Badis on Telegram: the acr ask and token rules are for the others.
+  const rule = o.name === "friday" ? "" : ` --append-system-prompt ${shq(`${ASK_RULE} ${economyRule(o)}`)}`;
   return `${env} claude --model ${shq(o.model)}${effortFlag(o.effort)}${rule} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
 }
 
@@ -207,6 +223,13 @@ export function modelSwitchNote(s: Session, limited: string, to: string): string
     `[acr] L'agent « ${s.task} » (compte ${s.account}) a atteint sa limite ${limited} : ` +
     `acr l'a passé en ${modelName(to)} (même compte, même session) et il reprend son travail. Rien à faire.`
   );
+}
+
+/** Several notifications for an idle orchestrator, typed as one message (one turn instead of several). */
+export function groupedText(messages: string[]): string {
+  if (messages.length === 1) return messages[0];
+  const body = messages.map((m, i) => `(${i + 1}) ${m.replace(/^\[acr\]\s*/, "")}`).join(" ");
+  return `[acr] ${messages.length} messages groupés (arrivés pendant que tu étais inactif) : ${body}`;
 }
 
 /** The last lines of an agent's report, on one line, at most `max` characters (the end is kept). */

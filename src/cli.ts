@@ -47,13 +47,14 @@ import {
   withdrawApproval,
   withLock,
 } from "./approvals.ts";
-import { accountBurns, type Burn, burnAlertText, mechanicalModel } from "./burn.ts";
+import { accountBurns, burnAlertText, mechanicalModel } from "./burn.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
 import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.ts";
 import { hubCommand } from "./hub-cli.ts";
 import {
   answerStartupScreens,
+  defaultEffort,
   discoverAccounts,
   isIdle,
   isTrusted,
@@ -71,6 +72,7 @@ import {
   desiredAccount,
   fallbackModel,
   followRoles,
+  groupedText,
   loadOrchestrators,
   modelSwitchNote,
   modelSwitchText,
@@ -143,6 +145,8 @@ const { positionals, values: v } = parseArgs({
     agent: { type: "string" },
     run: { type: "boolean" },
     mechanical: { type: "boolean" },
+    fresh: { type: "boolean" },
+    "when-idle": { type: "boolean" },
     host: { type: "string" },
     port: { type: "string" },
     "key-id": { type: "string" },
@@ -254,8 +258,9 @@ const queueLine = (q: Queued) =>
   `- ${q.id} « ${q.task} » (${q.project.split("/").pop()}, ${q.mode}) depuis ${new Date(q.ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })} : ${q.reason}`;
 
 function cmdPick(): void {
-  const effort = effortOption();
-  const r = choose(request(), true);
+  const req = request();
+  const effort = effortOption() ?? defaultEffort(req.model);
+  const r = choose(req, true);
   if (v.json) {
     console.log(JSON.stringify(r.ok ? { ok: true, account: r.account.id, configDir: r.account.configDir, reason: r.reason, effort } : r));
   } else console.log(r.ok ? `${r.account.id}: ${r.reason}${effort ? ` (effort ${effort})` : ""}` : `refused: ${r.reason}`);
@@ -264,7 +269,7 @@ function cmdPick(): void {
 
 function cmdLaunch(headless: boolean): void {
   const req = request();
-  const effort = effortOption();
+  const effort = effortOption() ?? defaultEffort(req.model);
   const allowed = launchAllowed(process.env, req.project);
   if (!allowed.ok) fail(allowed.reason);
   const task = (v.task as string) ?? fail("--task is required (a short title)");
@@ -284,13 +289,12 @@ function cmdLaunch(headless: boolean): void {
   let r = choose(req, true);
   if (!r.ok) fail(`refused: ${r.reason}`);
   if (!r.ok) return;
-  // A task marked mechanical (builds, readings, screenshots) goes to Sonnet on an account heading
-  // for its weekly wall before the reset (burn.ts); code stays on the model asked for.
+  // A task marked mechanical (builds, screenshots, TestFlight checks) runs in Sonnet; code stays
+  // on the model asked for (burn.ts mechanicalModel).
   if (v.mechanical) {
-    const chosen = r.account.id;
-    const slower = mechanicalModel(req.model, burnOfAccount(chosen));
+    const slower = mechanicalModel(req.model);
     if (slower) {
-      r = { ...r, reason: `${r.reason}; mechanical task in ${slower}: ${chosen}'s week runs out before its reset` };
+      r = { ...r, reason: `${r.reason}; mechanical task in ${slower}` };
       req.model = slower;
     }
   }
@@ -342,17 +346,6 @@ function cmdLaunch(headless: boolean): void {
 
 // --- weekly pace (burn.ts) ---------------------------------------------------------------------
 
-/** One account's weekly pace over the last 24 h, from the local readings. */
-function burnOfAccount(id: string): Burn | null {
-  const t = now();
-  const states = accountStates(loadConfig());
-  const pct = (x: string) => {
-    const w = states.find((s) => s.account.id === x)?.usage?.sevenDay;
-    return w ? effectivePct(w, t) : null;
-  };
-  return accountBurns(states, pct, t)[id] ?? null;
-}
-
 /**
  * Each tick: accounts that will run out of their week before its reset at the last 24 h's pace.
  * Friday tells Badis once per account and per weekly window, in one message for all new ones.
@@ -376,6 +369,55 @@ function warnBurn(): void {
   const typed = typeInto(loadRoles().friday, burnAlertText(fresh));
   logNotify({ source: "burn", accounts: fresh.map((f) => f.id), outcome: typed ? "told friday" : "friday not reachable" });
   if (typed) for (const f of fresh) markOnce(`burn:${f.id}`, String(f.resetAt));
+}
+
+// --- keep-warm experiment (token plan, 2026-12-14) ----------------------------------------------
+// A session idle for over an hour pays a full cache write at its next turn. Experiment asked by
+// Jarvis (q-2b0c17): for 48 h, two active orchestrators listed in ~/.acr/keepwarm.json
+// {"names": [...], "until": <epoch>} get a minimal ping when they have been idle 50 to 58 min
+// (one tick every 5 min hits that window once), only from 8:00 to 1:00, never while they wait on
+// Badis for a question pending over 12 h. The others are left alone; usage is compared after.
+
+const KEEPWARM = join(DATA, "keepwarm.json");
+const PING = "[acr] Ping cache (expérience « garder chaud », 48 h) : réponds seulement « ok », sans rien faire d'autre.";
+
+function keepWarm(): void {
+  if (!existsSync(KEEPWARM)) return;
+  const cfg = JSON.parse(readFileSync(KEEPWARM, "utf8")) as { names: string[]; until: number };
+  const t = now();
+  const list = loadOrchestrators();
+  if (t > cfg.until) {
+    // Over: tell this project's orchestrator once that the "after" reading is due.
+    const me = list.find((o) => o.name === "orca-account-router");
+    if (markOnce("keepwarm:over", String(cfg.until)))
+      typeInto(
+        me?.terminal,
+        "[acr] L'expérience « garder chaud » (48 h) est terminée : fais le relevé « après » (token-audit.py 2, usage par compte) et rends le résultat à Jarvis.",
+      );
+    return;
+  }
+  const hour = new Date(t * 1000).getHours();
+  if (hour < 8 && hour >= 1) return;
+  const pending = loadApprovals().filter((a) => a.status === "pending" && a.at < t - 12 * 3600);
+  for (const o of list.filter((x) => cfg.names.includes(x.name) && !x.paused && x.terminal)) {
+    try {
+      const file = orchTranscript(o);
+      if (!file) continue;
+      const idle = t - statSync(file).mtimeMs / 1000;
+      if (idle < 50 * 60 || idle > 58 * 60) continue;
+      if (pending.some((a) => a.terminal === o.terminal || a.project === o.name)) continue;
+      const tail: string[] = orca(["terminal", "read", "--terminal", o.terminal as string, "--screen"]).terminal?.tail ?? [];
+      if (!tail.length || turnRunningOnScreen(tail)) continue;
+      const typed = typeInto(o.terminal, PING);
+      appendFileSync(
+        join(DATA, "keepwarm.log"),
+        `${JSON.stringify({ at: new Date().toISOString(), name: o.name, idleMin: Math.round(idle / 60), typed })}\n`,
+        { mode: 0o600 },
+      );
+    } catch {
+      // unreadable transcript or screen: next tick
+    }
+  }
 }
 
 // --- Claude's own status (status.ts) -------------------------------------------------------
@@ -666,9 +708,14 @@ function cmdOrchestrator(): void {
     return;
   }
   const target = positionals[2] ?? v.project;
-  if (!target || (sub !== "start" && sub !== "stop")) fail("usage: acr orchestrator start|stop <project> | list");
+  if (!target || !["start", "stop", "restart"].includes(sub ?? ""))
+    fail("usage: acr orchestrator start|stop|restart <project> [--fresh] | list");
   const project = realpathSync(resolve(target as string));
   const existing = list.find((o) => o.project === project);
+  if (sub === "restart") {
+    restartOrchestrator(project, !!v.fresh, !!v["when-idle"]);
+    return;
+  }
   if (sub === "stop") {
     if (!existing) fail(`no orchestrator for ${project}`);
     if (existing?.terminal) orca(["terminal", "close", "--terminal", existing.terminal]);
@@ -717,6 +764,66 @@ function cmdOrchestrator(): void {
   console.log(
     `${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}${o.effort ? `, effort: ${o.effort}` : ""}${o.extraArgs ? `, extra args: ${o.extraArgs}` : ""}`,
   );
+}
+
+const RESTART_WAIT = 2 * 3600; // a deferred restart gives up when the turn never ends
+
+/**
+ * `acr orchestrator restart <project> [--fresh]`: close the orchestrator's terminal and start it
+ * again on the account it runs on. --fresh starts a new Claude Code session (a new session id)
+ * that first reads the state written in the Brain: sessions stay short instead of growing to
+ * thousands of calls (token plan, 2026-12-14). Never during a turn: asked from its own terminal
+ * (the usual case: the orchestrator restarts itself) or while it works, a detached process waits
+ * for the turn to end.
+ */
+function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean): void {
+  const find = () => loadOrchestrators().find((o) => o.project === project);
+  const o = find() ?? fail(`no orchestrator for ${project}`);
+  const live = liveTerminals();
+  const running = !!o.terminal && live.has(o.terminal);
+  const own = !!o.terminal && process.env.ORCA_TERMINAL_HANDLE === o.terminal;
+  if (running && !whenIdle && (own || !isIdle(o.terminal as string))) {
+    spawn(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", CLI, "orchestrator", "restart", project, ...(fresh ? ["--fresh"] : []), "--when-idle"],
+      {
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env, ORCA_TERMINAL_HANDLE: "" },
+      },
+    ).unref();
+    console.log(`${o.name} will restart${fresh ? " in a new session" : ""} once its turn has ended`);
+    return;
+  }
+  if (running && whenIdle) {
+    // Settled idle twice 20 s apart: the end of a turn, not a pause between two tool calls.
+    const until = now() + RESTART_WAIT;
+    let calm = 0;
+    while (calm < 2) {
+      if (now() > until) {
+        logNotify({ source: "restart", orchestrator: o.name, outcome: "gave up: turn never ended" });
+        return;
+      }
+      calm = isIdle(o.terminal as string) ? calm + 1 : 0;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20_000);
+    }
+  }
+  const list = loadOrchestrators();
+  const cur = list.find((x) => x.project === project) ?? o;
+  if (cur.terminal && liveTerminals().has(cur.terminal)) orca(["terminal", "close", "--terminal", cur.terminal]);
+  if (fresh) Object.assign(cur, { sessionId: newOrchestrator(project, cur.model).sessionId, fresh: true, startedAt: now() });
+  const cfg = loadConfig();
+  const account = cfg.accounts.find((a) => a.id === cur.account) ?? orchestratorAccount(cfg);
+  const previous = cur.terminal;
+  cur.paused = undefined;
+  cur.terminal = startTerminal(cur, account);
+  cur.account = account.id;
+  updateRoles(previous, cur.terminal);
+  if (cur.terminal) answerStartupScreens(cur.terminal, true);
+  cur.fresh = undefined; // later restarts resume this new session
+  saveOrchestrators(list.includes(cur) ? list : [...list, cur]);
+  logNotify({ source: "restart", orchestrator: cur.name, fresh, outcome: `started on ${account.id}, terminal ${cur.terminal}` });
+  console.log(`${cur.name} restarted${fresh ? " in a new session" : ""} on ${account.id}, terminal ${cur.terminal}`);
 }
 
 /** Keep ~/.acr/roles.json (jarvis, friday) on an orchestrator whose terminal was just replaced. */
@@ -871,8 +978,8 @@ function reportTurnEnd(
   // change and write the marks, and lose one another's.
   const key = told === "done" ? "done" : "waiting";
   if (!markTold(session.id, key, turn)) return { ...event, outcome: "skipped: already told" };
-  orca(["terminal", "send", "--terminal", session.parent, "--text", notificationText(session, told, extra), "--enter"]);
-  return { ...event, outcome: `told ${told}${extra.background?.length ? " (background tasks running)" : ""}` };
+  const how = tellParent(session.parent, notificationText(session, told, extra));
+  return { ...event, outcome: `${how} ${told}${extra.background?.length ? " (background tasks running)" : ""}` };
 }
 
 /**
@@ -1000,6 +1107,61 @@ function taskLabel(t: unknown): string {
   return (label ?? "tâche").replace(/\s+/g, " ").slice(0, 60);
 }
 
+// --- grouped notifications --------------------------------------------------------------------
+// Each message typed into an idle orchestrator starts a turn that rereads its whole context (and
+// rewrites the cache when it slept over an hour: a third of the cost, token audit 2026-12-13).
+// Messages for an idle orchestrator wait OUTBOX_WINDOW in ~/.acr/outbox/<terminal>.json and are
+// typed as one; a busy one gets them at once (Claude Code queues them into its next turn anyway).
+
+const OUTBOX = join(DATA, "outbox");
+const OUTBOX_WINDOW_MS = 90_000;
+
+/** Type a notification into an orchestrator, grouped with others while it is idle. Returns "told" or "queued". */
+function tellParent(terminal: string, text: string): string {
+  let busy = true;
+  try {
+    const tail: string[] = orca(["terminal", "read", "--terminal", terminal, "--screen"]).terminal?.tail ?? [];
+    busy = turnRunningOnScreen(tail);
+  } catch {
+    // unreadable screen: type at once, as before
+  }
+  if (busy || !/^term_[\w-]+$/.test(terminal)) {
+    orca(["terminal", "send", "--terminal", terminal, "--text", text, "--enter"]);
+    return "told";
+  }
+  mkdirSync(OUTBOX, { recursive: true, mode: 0o700 });
+  const file = join(OUTBOX, `${terminal}.json`);
+  const first = withLock(file, () => {
+    const pending: string[] = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+    pending.push(text);
+    writeAtomic(file, JSON.stringify(pending));
+    return pending.length === 1;
+  });
+  // The first message of a group starts the flusher; the others join it.
+  if (first)
+    spawn(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "flush-outbox", "--terminal", terminal], {
+      detached: true,
+      stdio: "ignore",
+    }).unref();
+  return "queued";
+}
+
+/** `acr flush-outbox --terminal T` (internal): after the window, type the waiting messages as one. */
+function cmdFlushOutbox(): void {
+  const terminal = v.terminal as string;
+  if (!terminal || !/^term_[\w-]+$/.test(terminal)) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, OUTBOX_WINDOW_MS);
+  const file = join(OUTBOX, `${terminal}.json`);
+  const pending = withLock(file, () => {
+    const list: string[] = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+    if (existsSync(file)) unlinkSync(file);
+    return list;
+  });
+  if (!pending?.length) return;
+  const typed = typeInto(terminal, groupedText(pending));
+  logNotify({ source: "outbox", terminal, messages: pending.length, outcome: typed ? "told grouped" : "parent gone" });
+}
+
 const NOTIFIED = join(DATA, "notified.json");
 
 /**
@@ -1055,7 +1217,7 @@ function switchModelOnLimit(s: Session, transcript: string | undefined): Record<
   const text = modelSwitchText(limited, to);
   if (!typeAndConfirm(s.terminal, text)) return { ...switchedFrom, outcome: `failed: now ${to}, but the resume line did not land` };
   const parentTold = !!s.parent && live.has(s.parent);
-  if (parentTold && s.parent) orca(["terminal", "send", "--terminal", s.parent, "--text", modelSwitchNote(s, limited, to), "--enter"]);
+  if (parentTold && s.parent) tellParent(s.parent, modelSwitchNote(s, limited, to));
   return { ...switchedFrom, outcome: `switched model: ${limited} limit, now ${to}`, parentTold };
 }
 
@@ -1376,6 +1538,7 @@ const commands: Record<string, () => void> = {
       fail((e as Error).message),
     ),
   "worker-hook": cmdWorkerHook,
+  "flush-outbox": cmdFlushOutbox,
   notify: () => {
     if (v.state === "working") cmdNotifyWorking();
     cmdNotify();
@@ -1398,6 +1561,7 @@ const commands: Record<string, () => void> = {
         catchMissedTurnEnds, // agents whose end of turn Orca did not report
         watchClaudeStatus, // stalled orchestrators: is Claude itself down?
         warnBurn, // accounts heading for their weekly wall before the reset: Friday tells Badis
+        keepWarm, // token plan experiment: two orchestrators kept warm for 48 h
         () => {
           // orchestrators that left a question to Badis in their terminal, without acr ask
           const live = liveTerminals();

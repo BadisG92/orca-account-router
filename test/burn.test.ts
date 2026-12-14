@@ -94,13 +94,12 @@ test("fewer than 2 hours of readings: unknown", () => {
   );
 });
 
-test("tasks marked mechanical go to Sonnet only on an account heading for the wall", () => {
-  const wall = { perDay: 24, exhaustAt: now + 6 * H, beforeReset: true };
-  assert.equal(mechanicalModel("opus", wall), "sonnet");
-  assert.equal(mechanicalModel("claude-opus-5-5", wall), "sonnet");
-  assert.equal(mechanicalModel("sonnet", wall), undefined);
-  assert.equal(mechanicalModel("opus", { ...wall, beforeReset: false }), undefined);
-  assert.equal(mechanicalModel("opus", null), undefined);
+test("tasks marked mechanical go to Sonnet on any account; Sonnet and Haiku stay as asked", () => {
+  assert.equal(mechanicalModel("opus"), "sonnet");
+  assert.equal(mechanicalModel("claude-opus-5-5"), "sonnet");
+  assert.equal(mechanicalModel("fable"), "sonnet");
+  assert.equal(mechanicalModel("sonnet"), undefined);
+  assert.equal(mechanicalModel("haiku"), undefined);
 });
 
 test("labels for the dashboard and Friday's message", () => {

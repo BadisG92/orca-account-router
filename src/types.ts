@@ -62,6 +62,9 @@ export interface Orchestrator {
   // Claude Code --effort level; absent = Claude Code's default. Kept for restarts like extraArgs.
   effort?: Effort;
   sessionId: string; // fixed Claude Code session id, so a restart resumes the same conversation
+  // Set by `acr orchestrator restart --fresh`: the new session starts by reading the state written
+  // in the Brain instead of greeting Badis. Cleared once that session exists.
+  fresh?: boolean;
   terminal?: string; // current Orca terminal handle
   account?: string; // account it currently runs on (the orchestrator account, or a worker while that one is full)
   startedAt: number;

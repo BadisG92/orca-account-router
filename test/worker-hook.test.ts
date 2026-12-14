@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { ASK_RULE, CHILD_LANGUAGE, shq, terminalCommand, workerSettings } from "../src/launch.ts";
 import {
   askReminderText,
+  economyRule,
   endsOnQuestion,
   notificationText,
   orchestratorCommand,
@@ -100,6 +101,6 @@ test("workers and orchestrators are told that only acr ask --badis notifies Badi
   assert.match(CHILD_LANGUAGE, /acr ask --badis/);
   const a = { id: "perso", label: "p", configDir: "/c", role: "orchestrator" as const, models: ["*"], projects: ["*"] };
   const o = { project: "/p/ryze", name: "ryze", model: "opus", sessionId: "s1", startedAt: 0 };
-  assert.ok(orchestratorCommand(o, a, true).includes(`--append-system-prompt ${shq(ASK_RULE)} --resume s1`));
+  assert.ok(orchestratorCommand(o, a, true).includes(`--append-system-prompt ${shq(`${ASK_RULE} ${economyRule(o)}`)} --resume s1`));
   assert.doesNotMatch(orchestratorCommand({ ...o, name: "friday" }, a, true), /append-system-prompt/);
 });

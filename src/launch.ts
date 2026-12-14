@@ -16,6 +16,14 @@ export function shq(s: string): string {
 export const EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max"];
 
 /** Check a `--effort` value; throws with the list of accepted levels. */
+/**
+ * Effort when none is asked for: Fable, kept for design and very hard tasks, runs at medium (its
+ * own default is high); every other model keeps Claude Code's default (token plan, q-2b0c17).
+ */
+export function defaultEffort(model: string): Effort | undefined {
+  return /fable/i.test(model) ? "medium" : undefined;
+}
+
 export function parseEffort(value: string): Effort {
   if (!(EFFORTS as readonly string[]).includes(value)) throw new Error(`--effort must be one of ${EFFORTS.join(", ")} (got "${value}")`);
   return value as Effort;
