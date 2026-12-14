@@ -67,6 +67,7 @@ import {
   terminalPlace,
 } from "./launch.ts";
 import { hasModelLimit, limitsFor, modelLimitFull } from "./limits.ts";
+import { refreshMediaBehind, refreshMediaOnce } from "./media-refresh.ts";
 import {
   askReminderText,
   desiredAccount,
@@ -1549,6 +1550,8 @@ const commands: Record<string, () => void> = {
       .catch((e) => fail((e as Error).message)),
   // internal: reread the slow facts behind a snapshot (see facts.ts)
   "refresh-facts": () => void refreshFacts(),
+  // the media index behind Le Hub « Media » (see media-refresh.ts)
+  "refresh-media": () => void refreshMediaOnce().catch((e) => fail((e as Error).message)),
   tick: () => {
     try {
       ensureOrchestrators();
@@ -1562,6 +1565,7 @@ const commands: Record<string, () => void> = {
         watchClaudeStatus, // stalled orchestrators: is Claude itself down?
         warnBurn, // accounts heading for their weekly wall before the reset: Friday tells Badis
         keepWarm, // token plan experiment: two orchestrators kept warm for 48 h
+        refreshMediaBehind, // Le Hub « Media »: new pictures, videos, files and artifacts (detached)
         () => {
           // orchestrators that left a question to Badis in their terminal, without acr ask
           const live = liveTerminals();

@@ -53,12 +53,11 @@ export function parseProbe(json: string): Pick<VideoInfo, "duration" | "width" |
 }
 
 /** Read a video's facts and make its poster (~0.3 s). Throws when the file is missing or too big. */
-export function probeVideo(path: string): VideoInfo {
+export function probeVideo(path: string, maxBytes = MAX_VIDEO_BYTES): VideoInfo {
   if (!VIDEO_RE.test(path)) throw new Error(`not an absolute MP4/MOV path: ${path}`);
   if (!existsSync(path)) throw new Error(`no such video: ${path}`);
   const size = statSync(path).size;
-  if (size > MAX_VIDEO_BYTES)
-    throw new Error(`${path} is ${Math.round(size / 1048576)} MB: at most ${MAX_VIDEO_BYTES / 1048576} MB per video`);
+  if (size > maxBytes) throw new Error(`${path} is ${Math.round(size / 1048576)} MB: at most ${maxBytes / 1048576} MB per video`);
   let facts: Pick<VideoInfo, "duration" | "width" | "height"> = { duration: null, width: null, height: null };
   try {
     facts = parseProbe(

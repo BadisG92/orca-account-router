@@ -8,6 +8,31 @@ import { createHubServer, type Journal } from "../src/hub-server.ts";
 import type { HudResult } from "../src/hud.ts";
 
 const TOKEN = "test-token-123";
+const PDF_ID = "a".repeat(32);
+const WEBP_ID = "b".repeat(32);
+const mediaItem = (id: string, kind: "image" | "file", name: string, at: number) => ({
+  id,
+  kind,
+  name,
+  at,
+  project: "le-hub",
+  source: { type: "message" as const, id: "orch:le-hub", title: "" },
+  width: null,
+  height: null,
+  size: 1000,
+  duration: null,
+  poster: null,
+  mime: null,
+  url: null,
+});
+const MEDIA = {
+  items: [mediaItem(PDF_ID, "file", "plan.pdf", 200), mediaItem(WEBP_ID, "image", "shot.webp", 100)],
+  files: {
+    [PDF_ID]: { path: "/x/plan.pdf", size: 1000, mime: "application/pdf", kind: "file" as const },
+    [WEBP_ID]: { path: "/x/shot.webp", size: 1000, mime: "image/webp", kind: "image" as const },
+    ["c".repeat(32)]: { path: "/x/changed.pdf", size: 5, mime: "application/pdf", kind: "file" as const },
+  },
+};
 const auth = { authorization: `Bearer ${TOKEN}` };
 let base = "";
 let peer: Peer | undefined;
@@ -101,7 +126,7 @@ const server = createHubServer({
     activityTokens.push({ kind, ...t });
     return kind === "start" ? "jeton de démarrage enregistré" : "jeton de mise à jour enregistré";
   },
-  fileSize: (p) => (p === "/x/clip.mp4" ? VIDEO.length : undefined),
+  fileSize: (p) => (p === "/x/clip.mp4" ? VIDEO.length : p === "/x/plan.pdf" || p === "/x/shot.webp" ? 1000 : undefined),
   fileStream: (_p, start, end) => Readable.from([VIDEO.subarray(start, end + 1)]),
   readFile: (p) => (p === "/x/board-B.png" ? Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]) : undefined),
   saveUpload: (id, ext, data) => void uploads.set(id, { ext, size: data.length }),
@@ -114,6 +139,7 @@ const server = createHubServer({
     savedTexts.push(text);
     return `/up/long-${savedTexts.length}.md`;
   },
+  media: async () => MEDIA,
   hudLog: () => hud,
   logHud: (r) => void hud.push(r),
   log: () => {},
@@ -475,4 +501,42 @@ test("journal: an ETag, and 304 without a body while it has not changed", async 
   // Still behind the token.
   assert.equal((await fetch(`${base}/v1/journal`, { headers: { "if-none-match": tag } })).status, 401);
   journalData = { actions: [], entries: [], proposals: [] };
+});
+
+test("media: projects, pages with ETag, files by indexed id only, with ranges", async () => {
+  const projects = await call("GET", "/v1/media/projects");
+  assert.equal(projects.status, 200);
+  assert.deepEqual(projects.json.projects, [
+    { project: "le-hub", images: 1, videos: 0, files: 1, links: 0, latestAt: 200, cover: { id: WEBP_ID } },
+  ]);
+  const page = await fetch(`${base}/v1/media?project=le-hub&limit=1`, { headers: auth });
+  const body = (await page.json()) as { items: { id: string; project?: string }[]; next: number | null };
+  assert.deepEqual(
+    body.items.map((i) => i.id),
+    [PDF_ID],
+  );
+  assert.equal(body.items[0].project, undefined); // the project is the query's
+  assert.equal(body.next, 200);
+  const tag = page.headers.get("etag") ?? "";
+  const again = await fetch(`${base}/v1/media?project=le-hub&limit=1`, { headers: { ...auth, "if-none-match": tag } });
+  assert.equal(again.status, 304);
+  assert.equal((await call("GET", "/v1/media?project=le-hub&before=200")).json.next, null);
+  assert.equal((await call("GET", "/v1/media")).status, 400);
+  assert.equal((await call("GET", "/v1/media?project=x&kind=gif")).status, 400);
+  assert.equal((await call("GET", "/v1/media?project=x&limit=500")).status, 400);
+
+  const pdf = await fetch(`${base}/v1/files/${PDF_ID}`, { headers: { ...auth, range: "bytes=0-9" } });
+  assert.equal(pdf.status, 206);
+  assert.equal(pdf.headers.get("content-type"), "application/pdf");
+  assert.equal(pdf.headers.get("content-disposition"), 'inline; filename="plan.pdf"');
+  assert.equal(pdf.headers.get("content-range"), "bytes 0-9/1000");
+  assert.equal((await pdf.arrayBuffer()).byteLength, 10);
+  assert.equal((await fetch(`${base}/v1/files/${PDF_ID}`, { method: "HEAD", headers: auth })).status, 200);
+  assert.equal((await fetch(`${base}/v1/files/${"c".repeat(32)}`, { headers: auth })).status, 404); // gone
+  assert.equal((await fetch(`${base}/v1/files/${"d".repeat(32)}`, { headers: auth })).status, 404); // never indexed
+  assert.equal((await fetch(`${base}/v1/files/..%2Fetc%2Fpasswd`, { headers: auth })).status, 404);
+  const webp = await fetch(`${base}/v1/images/${WEBP_ID}`, { headers: auth });
+  assert.equal(webp.status, 200);
+  assert.equal(webp.headers.get("content-type"), "image/webp");
+  assert.equal((await fetch(`${base}/v1/videos/${PDF_ID}`, { headers: auth })).status, 404); // not a video
 });

@@ -73,6 +73,7 @@ import { logHud, missionText, readHudLog } from "./hud.ts";
 import { APNS_SERVICE, keychainGet, keychainHas, keychainSet, TOKEN_SERVICE } from "./keychain.ts";
 import { isIdle, liveTerminals, orca } from "./launch.ts";
 import { readCache as readLimitsCache } from "./limits.ts";
+import { mediaIndex } from "./media-refresh.ts";
 import { loadOrchestrators, saveOrchestrators } from "./orchestrator.ts";
 import { currentSnapshot } from "./snapshot.ts";
 import { DATA, ensureData, HOME, loadConfig, readSessions, writeAtomic } from "./store.ts";
@@ -756,6 +757,7 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     readFile: (p) => safe(() => (statSync(p).size <= 20 * 1024 * 1024 ? readFileSync(p) : undefined), undefined),
     fileSize: (p) => safe(() => statSync(p).size, undefined),
     fileStream: (p, start, end) => createReadStream(p, { start, end }),
+    media: mediaIndex,
     hudLog: () => readHudLog(),
     logHud,
     log,

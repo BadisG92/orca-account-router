@@ -38,6 +38,7 @@ import {
   urgentKey,
 } from "./hub.ts";
 import type { HudResult } from "./hud.ts";
+import { disposition, type IndexedItem, MAX_FILE_BYTES, mediaPage, mediaProjects, parseMediaQuery, type ServedFile } from "./media.ts";
 import type { Pending, TextMessage } from "./transcript.ts";
 import { type VideoInfo, videoType } from "./video.ts";
 
@@ -86,6 +87,8 @@ export interface HubDeps {
   // A video joined to a question: its size (undefined when gone) and a stream of bytes start..end (inclusive).
   fileSize: (path: string) => number | undefined;
   fileStream: (path: string, start: number, end: number) => NodeJS.ReadableStream;
+  /** The media index (media.ts): undefined while the first one is being built. */
+  media: () => Promise<{ items: IndexedItem[]; files: Record<string, ServedFile> } | undefined>;
   hudLog: () => HudResult[];
   logHud: (r: HudResult) => void;
   log: (line: string) => void;
@@ -166,6 +169,42 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
   } catch {
     throw new HubError(400, "JSON invalide");
   }
+}
+
+/**
+ * Send a file's bytes, whole or one byte range (AVPlayer and the document viewer ask for ranges).
+ * `size` is what the file must measure: when it changed or the file is gone, 404.
+ */
+function sendFile(
+  deps: HubDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+  file: { path: string; size?: number; mime: string; name?: string },
+  missing: string,
+): void {
+  const size = deps.fileSize(file.path);
+  if (size === undefined || (file.size !== undefined && size !== file.size) || size > MAX_FILE_BYTES) throw new HubError(404, missing);
+  const range = parseRange(req.headers.range, size);
+  const head = {
+    "content-type": file.mime,
+    "accept-ranges": "bytes",
+    "cache-control": "private, max-age=86400",
+    ...(file.name ? { "content-disposition": disposition(file.name) } : {}),
+  };
+  if (range === "unsatisfiable") {
+    res.writeHead(416, { ...head, "content-range": `bytes */${size}` });
+    return void res.end();
+  }
+  const { start, end } = range ?? { start: 0, end: size - 1 };
+  res.writeHead(range ? 206 : 200, {
+    ...head,
+    "content-length": size ? end - start + 1 : 0,
+    ...(range ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
+  });
+  if (req.method === "HEAD" || size === 0) return void res.end();
+  const stream = deps.fileStream(file.path, start, end);
+  stream.on("error", () => res.destroy());
+  stream.pipe(res);
 }
 
 export function createHubServer(deps: HubDeps): Server {
@@ -321,27 +360,26 @@ export function createHubServer(deps: HubDeps): Server {
 
     if (!tokenMatches(req.headers.authorization, deps.token)) throw new HubError(401, "non autorisé");
 
+    // A media id (GET /v1/media) names a file as long as it exists with the same size, across restarts.
+    const indexed = async (id: string, kinds: ServedFile["kind"][]) => {
+      const f = (await deps.media())?.files[id];
+      return f && kinds.includes(f.kind) ? f : undefined;
+    };
+
     const vid = /^\/v1\/videos\/([0-9a-f]{32})$/.exec(path);
     if (vid && (method === "GET" || method === "HEAD")) {
-      const file = sentVideos.get(vid[1]);
-      const size = file ? deps.fileSize(file) : undefined;
-      if (!file || size === undefined) throw new HubError(404, "vidéo introuvable : rouvre la question");
-      const range = parseRange(req.headers.range, size);
-      const head = { "content-type": videoType(file), "accept-ranges": "bytes", "cache-control": "private, max-age=86400" };
-      if (range === "unsatisfiable") {
-        res.writeHead(416, { ...head, "content-range": `bytes */${size}` });
-        return void res.end();
-      }
-      const { start, end } = range ?? { start: 0, end: size - 1 };
-      res.writeHead(range ? 206 : 200, {
-        ...head,
-        "content-length": size ? end - start + 1 : 0,
-        ...(range ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
-      });
-      if (method === "HEAD" || size === 0) return void res.end();
-      const stream = deps.fileStream(file, start, end);
-      stream.on("error", () => res.destroy());
-      return void stream.pipe(res);
+      const known = sentVideos.get(vid[1]);
+      const file = known ? { path: known, mime: videoType(known) } : await indexed(vid[1], ["video"]);
+      if (!file) throw new HubError(404, "vidéo introuvable : rouvre la question");
+      return sendFile(deps, req, res, file, "vidéo introuvable : rouvre la question");
+    }
+
+    const doc = /^\/v1\/files\/([0-9a-f]{32})$/.exec(path);
+    if (doc && (method === "GET" || method === "HEAD")) {
+      // Only ids of the index: never a path from the request.
+      const file = await indexed(doc[1], ["file", "image", "video"]);
+      if (!file) throw new HubError(404, "fichier introuvable sur le Mac");
+      return sendFile(deps, req, res, { ...file, name: file.path.split("/").pop() }, "fichier introuvable sur le Mac");
     }
 
     if (method === "GET") {
@@ -349,7 +387,17 @@ export function createHubServer(deps: HubDeps): Server {
       if (path === "/v1/snapshot") return send(res, 200, (await appSnapshot()).snap);
       if (path === "/v1/events") return events(req, res);
       if (path === "/v1/journal") return send(res, 200, await deps.journal(), true);
+      if (path === "/v1/media/projects") return send(res, 200, { projects: mediaProjects((await deps.media())?.items ?? []) }, true);
+      if (path === "/v1/media") {
+        const q = parseMediaQuery(new URL(req.url ?? "/", "http://hub").searchParams);
+        return send(res, 200, mediaPage((await deps.media())?.items ?? [], q), true);
+      }
       const img = /^\/v1\/images\/([0-9a-f]{32})$/.exec(path);
+      if (img && !sentImages.has(img[1])) {
+        // A media picture or poster (PNG, JPEG, GIF, WebP, HEIC), by its stable id.
+        const file = await indexed(img[1], ["image"]);
+        if (file) return sendFile(deps, req, res, file, "image introuvable sur le Mac");
+      }
       if (img) {
         const file = sentImages.get(img[1]);
         const data = file ? deps.readFile(file) : undefined;
