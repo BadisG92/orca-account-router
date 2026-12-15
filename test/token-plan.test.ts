@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { defaultEffort, shq } from "../src/launch.ts";
+import { defaultEffort, shq, workerSettings } from "../src/launch.ts";
 import { economyRule, groupedText, orchestratorCommand, orchestratorPrompt } from "../src/orchestrator.ts";
 
 const account = { id: "perso", label: "p", configDir: "/c", role: "orchestrator" as const, models: ["*"], projects: ["*"] };
@@ -34,4 +34,11 @@ test("notifications that wait for an idle orchestrator are typed as one message"
     groupedText(["[acr] A a terminé.", "[acr] B attend une réponse."]),
     "[acr] 2 messages groupés (arrivés pendant que tu étais inactif) : (1) A a terminé. (2) B attend une réponse.",
   );
+});
+
+test("workers and orchestrators run without prompt suggestions; Jarvis keeps Badis's settings", () => {
+  assert.equal(JSON.parse(workerSettings("a1")).promptSuggestionEnabled, false);
+  assert.match(orchestratorCommand(o, account, true), /--settings '\{"promptSuggestionEnabled":false\}'/);
+  assert.match(orchestratorCommand({ ...o, name: "friday" }, account, true), /promptSuggestionEnabled/);
+  assert.doesNotMatch(orchestratorCommand({ ...o, name: "jarvis" }, account, true), /--settings/);
 });

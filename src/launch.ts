@@ -65,6 +65,13 @@ export function terminalCommand(a: Account, model: string, promptFile: string, e
 const ACR_BIN = join(import.meta.dirname, "..", "bin", "acr");
 
 /**
+ * Settings every agent acr starts runs with (workers and orchestrators, never Jarvis nor Badis's own
+ * sessions). Prompt suggestions reread the whole context at each end of turn, and nobody reads them
+ * in an agent's terminal (owner's decision 2026-12-15, q-ab6f57). Applied at the next launch.
+ */
+export const AGENT_SETTINGS = { promptSuggestionEnabled: false };
+
+/**
  * Hooks of one acr worker, loaded with `claude --settings` on top of the owner's settings (which are
  * not changed): at each end of turn (Stop) and each dialog waiting for an answer (Notification),
  * Claude Code itself calls `acr worker-hook`, which tells the orchestrator that launched it.
@@ -73,7 +80,7 @@ export function workerSettings(id: string, bin = ACR_BIN): string {
   const hook = (event: string) => [
     { hooks: [{ type: "command", command: `${shq(bin)} worker-hook ${event} --agent ${shq(id)}`, timeout: 10 }] },
   ];
-  return JSON.stringify({ hooks: { Stop: hook("stop"), Notification: hook("notification") } });
+  return JSON.stringify({ ...AGENT_SETTINGS, hooks: { Stop: hook("stop"), Notification: hook("notification") } });
 }
 
 function saveWorkerSettings(id: string): string {

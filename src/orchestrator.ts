@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { ASK_RULE, effortFlag, NO_ACCOUNT_DIALOG, orca, savePrompt, shq } from "./launch.ts";
+import { AGENT_SETTINGS, ASK_RULE, effortFlag, NO_ACCOUNT_DIALOG, orca, savePrompt, shq } from "./launch.ts";
 import { DATA, HOME, writeAtomic } from "./store.ts";
 import type { Account, Config, Orchestrator, Session } from "./types.ts";
 
@@ -99,7 +99,9 @@ export function orchestratorCommand(o: Orchestrator, account: Account, resume: b
     .join("");
   // Friday talks to Badis on Telegram: the acr ask and token rules are for the others.
   const rule = o.name === "friday" ? "" : ` --append-system-prompt ${shq(`${ASK_RULE} ${economyRule(o)}`)}`;
-  return `${env} claude --model ${shq(o.model)}${effortFlag(o.effort)}${rule} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
+  // Jarvis is Badis's own conversation: it keeps his settings as they are.
+  const settings = o.name === "jarvis" ? "" : ` --settings ${shq(JSON.stringify(AGENT_SETTINGS))}`;
+  return `${env} claude --model ${shq(o.model)}${effortFlag(o.effort)}${settings}${rule} ${session} --remote-control ${shq(`Jarvis · ${o.name}`)}${extra}${prompt}`;
 }
 
 /**

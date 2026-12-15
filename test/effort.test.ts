@@ -57,13 +57,13 @@ test("orchestrator command: stored effort is passed on first start and on resume
   const orch = { ...account, role: "orchestrator" as const };
   assert.match(
     orchestratorCommand({ ...o, effort: "max" }, orch, true),
-    / claude --model 'opus' --effort 'max' --append-system-prompt '[^']*' --resume s1 /,
+    / claude --model 'opus' --effort 'max' --settings '[^']*' --append-system-prompt '[^']*' --resume s1 /,
   );
   assert.doesNotMatch(orchestratorCommand(o, orch, true), /--effort/);
   // extra args still come last
   assert.match(
     orchestratorCommand({ ...o, effort: "low", extraArgs: "--foo" }, orch, true),
-    /--effort 'low' --append-system-prompt '[^']*' --resume s1 .* '--foo'$/,
+    /--effort 'low' --settings '[^']*' --append-system-prompt '[^']*' --resume s1 .* '--foo'$/,
   );
 });
 
