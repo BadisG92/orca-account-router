@@ -6,6 +6,7 @@ import {
   economyRule,
   endsOnQuestion,
   notificationText,
+  notifyTarget,
   orchestratorCommand,
   questionLine,
   reportTail,
@@ -103,4 +104,20 @@ test("workers and orchestrators are told that only acr ask --badis notifies Badi
   const o = { project: "/p/ryze", name: "ryze", model: "opus", sessionId: "s1", startedAt: 0 };
   assert.ok(orchestratorCommand(o, a, true).includes(`--append-system-prompt ${shq(`${ASK_RULE} ${economyRule(o)}`)} --resume s1`));
   assert.doesNotMatch(orchestratorCommand({ ...o, name: "friday" }, a, true), /append-system-prompt/);
+});
+
+test("an agent's end of turn goes to its project's orchestrator when its launching terminal is gone", () => {
+  const orchs = [
+    { project: "/Users/b/Projects/other", terminal: "term_other" },
+    { project: "/Users/b/Projects/faire-connaissance", terminal: "term_new" },
+  ];
+  const live = new Set(["term_old", "term_new", "term_other"]);
+  // Parent still open: it is told.
+  assert.equal(notifyTarget("term_old", "/Users/b/Projects/faire-connaissance", live, orchs), "term_old");
+  // Orchestrator restarted in a new terminal (2026-12-16): the project's live orchestrator is told.
+  live.delete("term_old");
+  assert.equal(notifyTarget("term_old", "/Users/b/Projects/faire-connaissance/", live, orchs), "term_new");
+  // No live orchestrator for the project: no one.
+  live.delete("term_new");
+  assert.equal(notifyTarget("term_old", "/Users/b/Projects/faire-connaissance", live, orchs), undefined);
 });

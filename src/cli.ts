@@ -79,6 +79,7 @@ import {
   modelSwitchText,
   newOrchestrator,
   notificationText,
+  notifyTarget,
   orchestratorAccount,
   parseEnv,
   questionLine,
@@ -602,11 +603,12 @@ function drainOnce(): void {
   const err = (r.stderr ?? "").trim().split("\n").pop() ?? (r.error?.message || "");
   const ok = r.status === 0;
   queueLog({ id: head.id, task: head.task, ok, out, err });
-  if (head.parent && liveTerminals().has(head.parent)) {
+  const parent = head.parent ? parentTerminal(head.parent, head.project, liveTerminals()) : undefined;
+  if (parent) {
     const text = ok
       ? `[acr] L'agent « ${head.task} » attendait en file (${head.reason}) : il a démarré. ${out}`
       : `[acr] L'agent « ${head.task} » attendait en file et n'a pas pu démarrer : ${err || out}`;
-    orca(["terminal", "send", "--terminal", head.parent, "--text", text, "--enter"]);
+    orca(["terminal", "send", "--terminal", parent, "--text", text, "--enter"]);
   }
 }
 
@@ -973,14 +975,21 @@ function reportTurnEnd(
     if (switched && !String(switched.outcome).startsWith("failed")) return { ...event, ...switched };
     if (switched) Object.assign(event, { switch: switched });
   }
-  if (!session.parent) return event;
-  if (!liveTerminals().has(session.parent)) return { ...event, outcome: "skipped: parent gone" };
+  if (!session.parent) return event; // launched by hand, outside an orchestrator: no one to tell
+  const parent = parentTerminal(session.parent, session.project, liveTerminals());
+  if (!parent) return { ...event, outcome: "skipped: parent gone" };
   // One message per agent and turn end. Under a lock: concurrent acr notify would each read,
   // change and write the marks, and lose one another's.
   const key = told === "done" ? "done" : "waiting";
   if (!markTold(session.id, key, turn)) return { ...event, outcome: "skipped: already told" };
-  const how = tellParent(session.parent, notificationText(session, told, extra));
-  return { ...event, outcome: `${how} ${told}${extra.background?.length ? " (background tasks running)" : ""}` };
+  const how = tellParent(parent, notificationText(session, told, extra));
+  const moved = parent === session.parent ? "" : ` (parent gone, told project orchestrator ${parent})`;
+  return { ...event, outcome: `${how} ${told}${extra.background?.length ? " (background tasks running)" : ""}${moved}` };
+}
+
+/** The agent's launching terminal, or its project's orchestrator once that terminal is gone (notifyTarget). */
+function parentTerminal(parent: string, project: string, live: Set<string>): string | undefined {
+  return notifyTarget(parent, project, live, loadOrchestrators());
 }
 
 /**
@@ -1217,8 +1226,9 @@ function switchModelOnLimit(s: Session, transcript: string | undefined): Record<
     return { ...switchedFrom, outcome: "failed: /model not confirmed on screen" };
   const text = modelSwitchText(limited, to);
   if (!typeAndConfirm(s.terminal, text)) return { ...switchedFrom, outcome: `failed: now ${to}, but the resume line did not land` };
-  const parentTold = !!s.parent && live.has(s.parent);
-  if (parentTold && s.parent) tellParent(s.parent, modelSwitchNote(s, limited, to));
+  const parent = s.parent ? parentTerminal(s.parent, s.project, live) : undefined;
+  const parentTold = !!parent;
+  if (parent) tellParent(parent, modelSwitchNote(s, limited, to));
   return { ...switchedFrom, outcome: `switched model: ${limited} limit, now ${to}`, parentTold };
 }
 

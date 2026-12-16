@@ -5,6 +5,7 @@
 import { join } from "node:path";
 import { accountBurns, type Burn, burnLabel } from "./burn.ts";
 import { effectivePct } from "./pick.ts";
+import { readAgentStates } from "./snapshot.ts";
 import { type ClaudeStatus, type Failures, knownDegraded, readFailures, statusNote } from "./status.ts";
 import { DATA, writeAtomic } from "./store.ts";
 import type { AccountState, Session } from "./types.ts";
@@ -55,7 +56,7 @@ export function renderMarkdown(
   sessions: Session[],
   live: Set<string>,
   now: number,
-  claude: { failures?: Failures; incident?: ClaudeStatus } = {},
+  claude: { failures?: Failures; incident?: ClaudeStatus; agentStates?: Record<string, { state: string }> } = {},
 ): string {
   const failures = claude.failures ?? {};
   const pct = (v: number | null) => (v === null ? "?" : `${Math.round(v)} %`);
@@ -91,7 +92,7 @@ export function renderMarkdown(
           : s.mode === "orca"
             ? "depuis Orca"
             : s.terminal && live.has(s.terminal)
-              ? "**en cours**"
+              ? openTerminalState(claude.agentStates?.[s.id]?.state)
               : "terminée";
       const project = s.project.split("/").pop();
       lines.push(
@@ -109,13 +110,25 @@ export function renderMarkdown(
   return `${lines.join("\n")}\n`;
 }
 
+/** An agent whose terminal is still open: its last known turn state, not just « en cours » (agent-states.json). */
+function openTerminalState(state: string | undefined): string {
+  if (state === "done") return "tour fini (terminal ouvert)";
+  if (state === "waiting") return "**attend une réponse**";
+  if (state === "blocked") return "**bloquée**";
+  return "**en cours**";
+}
+
 export function writeDashboard(states: AccountState[], sessions: Session[], live: Set<string>, now = Math.floor(Date.now() / 1000)): void {
   const base = accountViews(states, sessions, live, now);
   const burns = accountBurns(states, (id) => base.find((x) => x.id === id)?.sevenDay ?? null, now);
   const views = base.map((x) => ({ ...x, burn: burns[x.id] ?? null }));
   writeAtomic(
     join(DATA, "DASHBOARD.md"),
-    renderMarkdown(views, sessions, live, now, { failures: readFailures(now), incident: knownDegraded(now) }),
+    renderMarkdown(views, sessions, live, now, {
+      failures: readFailures(now),
+      incident: knownDegraded(now),
+      agentStates: readAgentStates(),
+    }),
   );
   writeAtomic(join(DATA, "dashboard.json"), `${JSON.stringify({ ts: now, accounts: views }, null, 2)}\n`);
 }

@@ -80,3 +80,12 @@ test("the dashboard writes the incident on the failure's line", () => {
   );
   assert.match(md, /## Échecs \(48 h\)[\s\S]*\| orchestrateur ryze \| calé : Claude Code : panne \|/);
 });
+
+test("an agent whose turn ended shows « tour fini », not « en cours », while its terminal stays open", () => {
+  const base = { ts: 1000, account: "badis", project: "/p/x", model: "opus", mode: "terminal", reason: "r" };
+  const done = { ...base, id: "a1", task: "Paiement", terminal: "term_a" } as Session;
+  const busy = { ...base, id: "a2", task: "Build", terminal: "term_b" } as Session;
+  const md = renderMarkdown([], [done, busy], new Set(["term_a", "term_b"]), 1200, { agentStates: { a1: { state: "done" } } });
+  assert.match(md, /\| Paiement \| opus \| tour fini \(terminal ouvert\) \|/);
+  assert.match(md, /\| Build \| opus \| \*\*en cours\*\* \|/);
+});

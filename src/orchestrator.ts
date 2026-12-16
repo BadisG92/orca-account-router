@@ -297,6 +297,23 @@ export function endsOnQuestion(text: string | undefined): boolean {
     .slice(-4);
   return lines.some((l) => !NO_ANSWER_WANTED.test(l) && (ASKS.test(l) || ANSWER_WANTED.test(l)));
 }
+/**
+ * The terminal to tell about an agent: its launching terminal while open, else the live orchestrator
+ * of its project. An orchestrator restarted in the meantime (`restart --fresh`, failover, Orca
+ * relaunch) runs in a new terminal, and its agents' ends of turn were lost (faire-connaissance,
+ * 2026-12-16: two agents done, their orchestrator never told).
+ */
+export function notifyTarget(
+  parent: string | undefined,
+  project: string,
+  live: Set<string>,
+  orchestrators: { project: string; terminal?: string }[],
+): string | undefined {
+  if (parent && live.has(parent)) return parent;
+  const strip = (p: string) => p.replace(/\/+$/, "");
+  return orchestrators.find((o) => o.terminal && live.has(o.terminal) && strip(o.project) === strip(project))?.terminal;
+}
+
 /** A sentence ending in « ? » (end of line, or followed by the next sentence). */
 const ASKS = /\?[*_)»"]*(\s*$|\s+[A-ZÀ-Ý«*])/;
 const ANSWER_WANTED =
