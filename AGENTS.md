@@ -68,3 +68,6 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - Only `top` (setuid root) can read every process's memory footprint; `proc_pid_rusage` is refused for other users' processes, so per-app memory cannot be made instant, only cached.
 - Orca's `tui-idle` wait only succeeds on a Claude Code TUI: any other program in a terminal (e.g. `cat`) always counts as busy.
 - Keychain service per account: `Claude Code-credentials-<sha256(configDir)[0:8]>`; only check existence, never `-w`.
+
+## Hard rules (Badis, follow to the letter)
+- In worktrees, install dependencies with `pnpm install --offline`; never symlink `node_modules` (one got committed).
