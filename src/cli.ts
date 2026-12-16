@@ -63,6 +63,7 @@ import {
   newSessionId,
   orca,
   parseEffort,
+  readLiveTerminals,
   runHeadless,
   terminalPlace,
 } from "./launch.ts";
@@ -149,6 +150,7 @@ const { positionals, values: v } = parseArgs({
     mechanical: { type: "boolean" },
     fresh: { type: "boolean" },
     "when-idle": { type: "boolean" },
+    from: { type: "string" },
     host: { type: "string" },
     port: { type: "string" },
     "key-id": { type: "string" },
@@ -716,7 +718,7 @@ function cmdOrchestrator(): void {
   const project = realpathSync(resolve(target as string));
   const existing = list.find((o) => o.project === project);
   if (sub === "restart") {
-    restartOrchestrator(project, !!v.fresh, !!v["when-idle"]);
+    restartOrchestrator(project, !!v.fresh, !!v["when-idle"], v.from as string | undefined);
     return;
   }
   if (sub === "stop") {
@@ -779,16 +781,33 @@ const RESTART_WAIT = 2 * 3600; // a deferred restart gives up when the turn neve
  * (the usual case: the orchestrator restarts itself) or while it works, a detached process waits
  * for the turn to end.
  */
-function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean): void {
+function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean, from?: string): void {
   const find = () => loadOrchestrators().find((o) => o.project === project);
   const o = find() ?? fail(`no orchestrator for ${project}`);
-  const live = liveTerminals();
-  const running = !!o.terminal && live.has(o.terminal);
-  const own = !!o.terminal && process.env.ORCA_TERMINAL_HANDLE === o.terminal;
-  if (running && !whenIdle && (own || !isIdle(o.terminal as string))) {
+  // The orchestrator asking for its own restart: its terminal is the one to close, even when
+  // orchestrators.json names another (ink-slayer, 2026-12-16: an old session kept running).
+  const asker =
+    from ??
+    (process.env.ACR_ROLE === "orchestrator" && process.env.ACR_SCOPE && realpathOr(process.env.ACR_SCOPE) === project
+      ? process.env.ORCA_TERMINAL_HANDLE
+      : undefined);
+  const live = readLiveTerminals() ?? fail("Orca did not list its terminals: restart not done, try again in a minute");
+  const watched = asker && live.has(asker) ? asker : o.terminal;
+  const running = !!watched && live.has(watched);
+  const own = !!asker && process.env.ORCA_TERMINAL_HANDLE === asker;
+  if (running && !whenIdle && (own || !isIdle(watched as string))) {
     spawn(
       process.execPath,
-      ["--disable-warning=ExperimentalWarning", CLI, "orchestrator", "restart", project, ...(fresh ? ["--fresh"] : []), "--when-idle"],
+      [
+        "--disable-warning=ExperimentalWarning",
+        CLI,
+        "orchestrator",
+        "restart",
+        project,
+        ...(fresh ? ["--fresh"] : []),
+        "--when-idle",
+        ...(asker ? ["--from", asker] : []),
+      ],
       {
         detached: true,
         stdio: "ignore",
@@ -807,13 +826,27 @@ function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean)
         logNotify({ source: "restart", orchestrator: o.name, outcome: "gave up: turn never ended" });
         return;
       }
-      calm = isIdle(o.terminal as string) ? calm + 1 : 0;
+      calm = isIdle(watched as string) ? calm + 1 : 0;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20_000);
     }
   }
   const list = loadOrchestrators();
   const cur = list.find((x) => x.project === project) ?? o;
-  if (cur.terminal && liveTerminals().has(cur.terminal)) orca(["terminal", "close", "--terminal", cur.terminal]);
+  // Never start a second one while the old may still run: an unanswered list (Orca busy) used to
+  // read as « gone », and the old terminal stayed open beside the new one.
+  let still: Set<string> | undefined;
+  for (let i = 0; i < 6 && !still; i++) {
+    still = readLiveTerminals();
+    if (!still) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);
+  }
+  if (!still) logNotify({ source: "restart", orchestrator: cur.name, outcome: "gave up: Orca did not list its terminals" });
+  const open = still ?? fail("Orca did not list its terminals: restart not done");
+  const closed: string[] = [];
+  for (const t of new Set([cur.terminal, asker])) {
+    if (!t || !open.has(t)) continue;
+    orca(["terminal", "close", "--terminal", t]);
+    closed.push(t);
+  }
   if (fresh) Object.assign(cur, { sessionId: newOrchestrator(project, cur.model).sessionId, fresh: true, startedAt: now() });
   const cfg = loadConfig();
   const account = cfg.accounts.find((a) => a.id === cur.account) ?? orchestratorAccount(cfg);
@@ -822,11 +855,28 @@ function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean)
   cur.terminal = startTerminal(cur, account);
   cur.account = account.id;
   updateRoles(previous, cur.terminal);
-  if (cur.terminal) answerStartupScreens(cur.terminal, true);
+  if (asker && asker !== previous) updateRoles(asker, cur.terminal);
   cur.fresh = undefined; // later restarts resume this new session
+  // Saved before answering the start screens: a failure there must not leave the new terminal unregistered.
   saveOrchestrators(list.includes(cur) ? list : [...list, cur]);
-  logNotify({ source: "restart", orchestrator: cur.name, fresh, outcome: `started on ${account.id}, terminal ${cur.terminal}` });
+  if (cur.terminal) answerStartupScreens(cur.terminal, true);
+  logNotify({
+    source: "restart",
+    orchestrator: cur.name,
+    fresh,
+    closed,
+    outcome: `started on ${account.id}, terminal ${cur.terminal}`,
+  });
   console.log(`${cur.name} restarted${fresh ? " in a new session" : ""} on ${account.id}, terminal ${cur.terminal}`);
+}
+
+/** realpath, or the path as given when it does not exist. */
+function realpathOr(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
 }
 
 /** Keep ~/.acr/roles.json (jarvis, friday) on an orchestrator whose terminal was just replaced. */

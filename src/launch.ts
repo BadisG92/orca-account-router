@@ -262,10 +262,14 @@ export function liveTerminals(): Set<string> {
   return readLiveTerminals() ?? new Set();
 }
 
-/** The live terminals, or undefined when Orca did not answer within 8 s (busy or not running). */
+/**
+ * The live terminals, or undefined when Orca did not answer within 8 s (busy or not running) or
+ * listed only part of them (`--limit` makes that unlikely: over 100 terminals stay open some days).
+ */
 export function readLiveTerminals(): Set<string> | undefined {
   try {
-    const r = orca(["terminal", "list"], 8000);
+    const r = orca(["terminal", "list", "--limit", "100000"], 8000);
+    if (r.truncated) return undefined;
     return new Set((r.terminals ?? []).map((t: { handle: string }) => t.handle));
   } catch {
     return undefined;
