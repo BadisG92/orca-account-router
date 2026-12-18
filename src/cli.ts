@@ -33,15 +33,20 @@ import {
   type Answerer,
   type Approval,
   askerFolder,
+  infoText,
   loadApprovals,
   loadRoles,
   newApproval,
+  notAQuestion,
   parseOptions,
   pendingApprovals,
   projectOf,
   questionText,
   roleFor,
   saveRoles,
+  staleCheckDay,
+  staleQuestions,
+  staleText,
   undeliveredAnswers,
   updateApprovals,
   withdrawApproval,
@@ -1380,12 +1385,15 @@ function remindUnaskedQuestion(o: Orchestrator, live?: Set<string>): void {
     const msgs = lastMessages(file, 20);
     const reply = msgs.findLast((m) => m.role === "assistant")?.text;
     const turnStart = msgs.findLast((m) => m.role === "user")?.at ?? end.at - 3600;
-    const asked = loadApprovals().map((a) => ({
-      id: a.id,
-      at: a.at,
-      pending: a.status === "pending",
-      own: a.terminal === o.terminal || a.project === basename(o.project),
-    }));
+    // An information (acr tell) asks nothing: it covers no question.
+    const asked = loadApprovals()
+      .filter((a) => a.kind !== "info")
+      .map((a) => ({
+        id: a.id,
+        at: a.at,
+        pending: a.status === "pending",
+        own: a.terminal === o.terminal || a.project === basename(o.project),
+      }));
     if (!unaskedQuestion(reply, turnStart, asked)) return;
     // Once per question: an orchestrator repeating the same question each turn is reminded once.
     if (!markOnce(`orch:${o.name}:unasked`, questionLine(reply) || end.turn)) return;
@@ -1415,19 +1423,42 @@ function cmdNotifyWorking(): void {
 
 // --- approvals ---------------------------------------------------------------------------
 
-/** Deliver a question to Jarvis (or Friday when critical). Returns false if that terminal is not up. */
+/**
+ * Deliver a question to Jarvis (or Friday when critical). Returns false if that terminal is not up.
+ * An information typed there has been read.
+ */
 function deliver(a: Approval, live = liveTerminals()): boolean {
   const role = roleFor(a);
-  if (!typeInto(loadRoles()[role], questionText(a), live)) return false;
+  const info = a.kind === "info";
+  if (!typeInto(loadRoles()[role], info ? infoText(a) : questionText(a), live)) return false;
   updateApprovals((list) => {
     const x = list.find((y) => y.id === a.id);
     if (x) x.delivered = true;
+    if (x && info && x.status === "unread") Object.assign(x, { status: "read", readAt: now() });
   });
   return true;
 }
 
+/** `acr ask`: a question that waits for a decision or an answer. */
 function cmdAsk(): void {
+  askOrTell(false);
+}
+
+/** `acr tell`: an information, notified and shown like a question but never pending. */
+function cmdTell(): void {
+  askOrTell(true);
+}
+
+function askOrTell(info: boolean): void {
   const question = positionals.slice(1).join(" ");
+  if (info && v.options) fail("acr tell takes no --options: a choice is a question (acr ask)");
+  if (!info) {
+    const why = notAQuestion(question, parseOptions(v.options));
+    if (why)
+      fail(
+        `ce n'est pas une question (${why}). Pour une simple information, utilise acr tell "<message>" (mêmes --badis, --image, --video, --detail).`,
+      );
+  }
   const terminal = (v.terminal as string) ?? process.env.ORCA_TERMINAL_HANDLE ?? "";
   // An acr agent asks for the project it was launched for; its orchestrator gets the answer too.
   const launch = terminal
@@ -1488,6 +1519,7 @@ function cmdAsk(): void {
         project: projectOf(cwd, loadOrchestrators()),
         terminal,
         parent: launch?.parent,
+        info,
       },
       list,
       now(),
@@ -1495,6 +1527,14 @@ function cmdAsk(): void {
     list.push(x);
     return x;
   });
+  if (info) {
+    if (!a.forBadis && !deliver(a))
+      console.error(
+        `acr: ${roleFor(a) === "jarvis" ? "Jarvis" : "Friday"}'s terminal is not running: ${a.id} is delivered by acr tick once it is up`,
+      );
+    console.log(a.id);
+    return;
+  }
   if (a.forBadis) {
     if (!terminal) console.error("acr: no ORCA_TERMINAL_HANDLE: Badis's answer can only be read with acr approvals");
     console.error(`acr: if Badis answers you another way, or the question becomes moot: acr withdraw ${a.id}`);
@@ -1541,7 +1581,14 @@ function cmdApprovals(): void {
   for (const a of list) {
     const head = `${a.id}\t${a.status}${a.critical ? " CRITICAL" : ""}${a.status === "pending" && !a.delivered ? " (not delivered)" : ""}\t${a.project}`;
     const lost = a.status === "answered" && a.answerDelivered === false ? " (answer not delivered yet)" : "";
-    const tail = a.status !== "pending" ? `\t-> ${a.answer} (${a.by})${lost}` : a.options.length ? `\t[${a.options.join(" | ")}]` : "";
+    const tail =
+      a.kind === "info"
+        ? "\t(info)"
+        : a.status !== "pending"
+          ? `\t-> ${a.answer} (${a.by})${lost}`
+          : a.options.length
+            ? `\t[${a.options.join(" | ")}]`
+            : "";
     console.log(`${head}\t${a.question}${tail}`);
   }
 }
@@ -1563,11 +1610,41 @@ function cmdRoles(): void {
   }
 }
 
+/**
+ * Every morning (first tick from 08:00, once a day): each project's orchestrator gets the list of
+ * its questions to Badis pending for more than 3 days, to withdraw them or ask them again up to
+ * date. acr withdraws nothing itself. Jarvis's home terminal only gets Jarvis's own questions;
+ * a project without a live orchestrator is skipped (it is told the next morning).
+ */
+function remindStaleQuestions(): void {
+  const seen = readNotified(NOTIFIED);
+  const day = staleCheckDay(new Date(), seen["stale-questions"]);
+  if (!day) return;
+  const stale = staleQuestions(loadApprovals(), now());
+  if (!markOnce("stale-questions", day) || !stale.length) return;
+  const live = liveTerminals();
+  const orchestrators = loadOrchestrators();
+  const byProject = new Map<string, Approval[]>();
+  for (const a of stale) byProject.set(a.project, [...(byProject.get(a.project) ?? []), a]);
+  for (const [project, items] of byProject) {
+    const o =
+      orchestrators.find((x) => x.name === project) ?? orchestrators.find((x) => x.name !== "jarvis" && basename(x.project) === project);
+    if (!o?.terminal || !live.has(o.terminal) || o.paused) {
+      logNotify({ source: "stale-questions", project, questions: items.length, outcome: "no orchestrator" });
+      continue;
+    }
+    const outcome = tellParent(o.terminal, staleText(items, now()));
+    logNotify({ source: "stale-questions", project, orchestrator: o.name, questions: items.length, outcome });
+  }
+}
+
 /** Questions not yet delivered (Jarvis or Friday was down): try again. */
 function redeliver(): void {
   const live = liveTerminals();
   if (!live.size) return;
   for (const a of pendingApprovals(loadApprovals())) if (!a.delivered) deliver(a, live);
+  // Informations for Jarvis or Friday that could not be typed yet (never those for Badis: the phone shows them).
+  for (const a of loadApprovals()) if (a.kind === "info" && a.status === "unread" && !a.delivered && !a.forBadis) deliver(a, live);
   // Answers that reached no terminal (the asker had closed): to its orchestrator once it is up.
   for (const a of undeliveredAnswers(loadApprovals(), now())) deliverAnswer(a, live);
 }
@@ -1588,6 +1665,7 @@ function mainRepoOf(dir: string): string | undefined {
 
 const commands: Record<string, () => void> = {
   ask: cmdAsk,
+  tell: cmdTell,
   answer: cmdAnswer,
   approvals: cmdApprovals,
   withdraw: cmdWithdraw,
@@ -1626,6 +1704,7 @@ const commands: Record<string, () => void> = {
         warnBurn, // accounts heading for their weekly wall before the reset: Friday tells Badis
         keepWarm, // token plan experiment: two orchestrators kept warm for 48 h
         refreshMediaBehind, // Le Hub « Media »: new pictures, videos, files and artifacts (detached)
+        remindStaleQuestions, // every morning: questions to Badis unanswered for 3 days, to their orchestrator
         () => {
           // orchestrators that left a question to Badis in their terminal, without acr ask
           const live = liveTerminals();

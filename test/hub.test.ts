@@ -5,10 +5,13 @@ import {
   apnsDisposition,
   changeKey,
   checkAnswerable,
+  checkReadable,
   HubError,
   type HubSnapshot,
+  infoPushPayload,
   orchestratorGuard,
   PRIVATE_BODY,
+  PRIVATE_INFO_BODY,
   pairingDecision,
   parseAnswerBody,
   parseDeviceBody,
@@ -263,4 +266,46 @@ test("parseRange: one byte range of a file, as AVPlayer asks", () => {
   assert.equal(parseRange("bytes=1000-", 1000), "unsatisfiable");
   assert.equal(parseRange("bytes=5-2", 1000), "unsatisfiable");
   assert.equal(parseRange("bytes=0-1,5-6", 1000), null); // several ranges: the whole file
+});
+
+test("informations: nothing to answer, read only by id, pushed once while unread when for Badis", () => {
+  const info = approval({
+    id: "q-444444",
+    kind: "info",
+    status: "unread",
+    forBadis: true,
+    critical: false,
+    options: [],
+    question: "Build 42 en ligne.",
+  });
+  const list = [
+    approval(),
+    info,
+    approval({ id: "q-555555", kind: "info", status: "read", forBadis: true }),
+    approval({ id: "q-666666", kind: "info", status: "unread" }),
+  ];
+  assert.equal(
+    status(() => checkAnswerable(list, "q-444444")),
+    409,
+  );
+  assert.equal(checkReadable(list, "q-444444").id, "q-444444");
+  assert.equal(
+    status(() => checkReadable(list, "q-abc123")),
+    409,
+  );
+  assert.equal(
+    status(() => checkReadable(list, "q-ffffff")),
+    404,
+  );
+  assert.deepEqual(
+    toPush(list, []).map((a) => a.id),
+    ["q-abc123", "q-444444"],
+  );
+  const p = infoPushPayload(info);
+  const aps = p.aps as { alert: { title: string; body: string }; category: string };
+  assert.deepEqual(aps.alert, { title: "Info · ryze", body: "Build 42 en ligne." });
+  assert.equal(aps.category, "INFO");
+  assert.equal(p.infoId, "q-444444");
+  assert.equal("approvalId" in p || "interruption-level" in aps, false);
+  assert.equal((infoPushPayload(info, { private: true }).aps as { alert: { body: string } }).alert.body, PRIVATE_INFO_BODY);
 });

@@ -35,7 +35,11 @@ export interface Approval {
   images?: string[]; // absolute paths of PNG/JPEG pictures the question is about (shown with it on the phone)
   videos?: VideoInfo[]; // short MP4/MOV videos the question is about (played on the phone)
   detail?: string; // what the question is about, Markdown on several lines (read in full on the phone)
-  status: "pending" | "answered" | "withdrawn"; // withdrawn: the asker closed it (answered elsewhere, moot)
+  // An information (`acr tell`): nothing to answer. Never "pending": its status is "unread" until
+  // Badis opens it on the phone (or it is typed into Jarvis's or Friday's terminal), then "read".
+  kind?: "info";
+  readAt?: number; // when an info was read
+  status: "pending" | "answered" | "withdrawn" | "unread" | "read"; // withdrawn: the asker closed it (answered elsewhere, moot)
   answer?: string;
   by?: Answerer;
   answeredAt?: number;
@@ -120,12 +124,14 @@ export function newApproval(
     project: string;
     terminal: string;
     parent?: string;
+    info?: boolean; // an information (acr tell), not a question
   },
   existing: Approval[],
   now: number,
 ): Approval {
   const question = oneLine(input.question);
-  if (!question) throw new Error("the question is empty");
+  if (!question) throw new Error(input.info ? "the message is empty" : "the question is empty");
+  if (input.info && input.options?.length) throw new Error("an information has no options");
   if (question.length > MAX_TEXT) throw new Error(`the question is longer than ${MAX_TEXT} characters`);
   const options = input.options ?? [];
   if (options.length > 10) throw new Error("at most 10 options");
@@ -156,15 +162,90 @@ export function newApproval(
     ...(images.length ? { images } : {}),
     ...(videos.length ? { videos } : {}),
     ...(detail ? { detail } : {}),
-    status: "pending",
+    ...(input.info ? { kind: "info" as const, status: "unread" as const } : { status: "pending" as const }),
     delivered: !!input.forBadis,
   };
+}
+
+// Words that only acknowledge: a « question » whose only choices are these asks nothing.
+const ACK = new Set([
+  "ok",
+  "okay",
+  "d'accord",
+  "dac",
+  "reçu",
+  "recu",
+  "bien reçu",
+  "vu",
+  "noté",
+  "note",
+  "compris",
+  "merci",
+  "pour info",
+  "fyi",
+  "info",
+  "rien à répondre",
+  "rien a repondre",
+  "pas de réponse",
+  "lu",
+]);
+const ACK_NORM = (o: string) =>
+  o
+    .trim()
+    .toLowerCase()
+    .replace(/[’`]/g, "'")
+    .replace(/[\s.!…]+$/u, "");
+
+/**
+ * Why `acr ask` must refuse this as a question (it asks nothing: use `acr tell`), or undefined.
+ * Refused: exactly one option; only acknowledging options (« Ok », « Reçu ») ; a text saying there
+ * is nothing to answer; a « pour info / FYI » text with no « ? ». A question with a « ? », or a
+ * free-text question (no options), stays allowed.
+ */
+export function notAQuestion(question: string, options: string[]): string | undefined {
+  if (options.length === 1) return `une seule option (« ${options[0]} ») : ce n'est pas un choix`;
+  if (options.length > 1 && options.every((o) => ACK.has(ACK_NORM(o))))
+    return `les options (${options.join(" | ")}) ne font qu'accuser réception`;
+  const q = question.trim().toLowerCase().replace(/[’`]/g, "'");
+  if (
+    /rien (à|a) r(é|e)pondre|aucune r(é|e)ponse (n'est )?(attendue|n(é|e)cessaire)|pas (besoin|la peine) de r(é|e)pondre|pas de r(é|e)ponse (attendue|n(é|e)cessaire)|no (reply|answer|response) (needed|required)/.test(
+      q,
+    )
+  )
+    return "le texte dit qu'il n'y a rien à répondre";
+  if (/^(\[?(pour info|fyi|info)\]?\b)/.test(q) && !q.includes("?")) return "c'est une information (« pour info »), pas une question";
+  return undefined;
+}
+
+/** An information is shown on the phone until 24 h after it was read, or 7 days when never read. */
+export const INFO_READ_TTL = 24 * 3600;
+export const INFO_UNREAD_TTL = 7 * 86400;
+
+/** Informations still shown on the phone (acr tell), newest first. */
+export function visibleInfos(list: Approval[], now: number): Approval[] {
+  return list
+    .filter(
+      (a) =>
+        a.kind === "info" &&
+        ((a.status === "unread" && a.at > now - INFO_UNREAD_TTL) || (a.status === "read" && (a.readAt ?? a.at) > now - INFO_READ_TTL)),
+    )
+    .sort((a, b) => b.at - a.at);
+}
+
+/** Mark an information read (idempotent); throws on an unknown id or on a question. */
+export function readInfo(list: Approval[], id: string, now: number): Approval {
+  const a = list.find((x) => x.id === id);
+  if (!a) throw new Error(`no message ${id}`);
+  if (a.kind !== "info") throw new Error(`${id} is a question, not an information`);
+  if (a.status === "unread") Object.assign(a, { status: "read", readAt: now });
+  return a;
 }
 
 /** Record an answer in `list` (mutated) and return the approval. Throws on any rule violation. */
 export function answerApproval(list: Approval[], id: string, answer: string, by: Answerer, now: number): Approval {
   const a = list.find((x) => x.id === id);
   if (!a) throw new Error(`no question ${id}`);
+  if (a.kind === "info") throw new Error(`${id} is an information: there is nothing to answer`);
   if (a.status === "answered") throw new Error(`${id} was already answered by ${a.by}: ${a.answer}`);
   if (a.status === "withdrawn") throw new Error(`${id} was withdrawn by its asker: ${a.answer ?? "no longer needed"}`);
   if (by !== "jarvis" && by !== "badis") throw new Error('--by must be "jarvis" or "badis"');
@@ -181,7 +262,8 @@ export function answerApproval(list: Approval[], id: string, answer: string, by:
 export function withdrawApproval(list: Approval[], id: string, reason: string, now: number): Approval {
   const a = list.find((x) => x.id === id);
   if (!a) throw new Error(`no question ${id}`);
-  if (a.status !== "pending") throw new Error(`${id} is already ${a.status}`);
+  // An information may be withdrawn too (wrong, superseded): it leaves the phone.
+  if (a.status !== "pending" && !(a.kind === "info" && a.status !== "withdrawn")) throw new Error(`${id} is already ${a.status}`);
   const text = oneLine(reason).slice(0, MAX_TEXT);
   Object.assign(a, { status: "withdrawn", answeredAt: now, ...(text ? { answer: text } : {}) });
   return a;
@@ -209,6 +291,34 @@ export function questionText(a: Approval): string {
   return (
     `[acr] Question ${a.id} de ${a.project} (terminal ${a.terminal || "?"}) : ${a.question}${opts} ` +
     `Réponds avec acr answer ${a.id} "<réponse>" --by jarvis (ou transmets à Badis si c'est à lui de décider).`
+  );
+}
+
+/** An information typed into Jarvis's or Friday's terminal: nothing to answer. */
+export function infoText(a: Approval): string {
+  const relay = a.critical ? " Relaie-la à Badis sur Telegram." : "";
+  return `[acr] Info ${a.id} de ${a.project} (rien à répondre) : ${a.question}${relay}`;
+}
+
+/** Pending questions older than `days`, oldest first: their asker should withdraw or re-ask them. */
+export function staleQuestions(list: Approval[], now: number, days = 3): Approval[] {
+  return list.filter((a) => a.status === "pending" && a.at < now - days * 86400).sort((a, b) => a.at - b.at);
+}
+
+/** The morning check runs at the first tick from 08:00 local, once a day: the day key when due, else undefined. */
+export function staleCheckDay(date: Date, lastDay: string | undefined): string | undefined {
+  if (date.getHours() < 8) return undefined;
+  const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  return day === lastDay ? undefined : day;
+}
+
+/** Message typed into an orchestrator about its project's stale questions. */
+export function staleText(items: Approval[], now: number): string {
+  const line = (a: Approval) =>
+    `${a.id} (${Math.floor((now - a.at) / 86400)} j) : ${a.question.length > 160 ? `${a.question.slice(0, 159)}…` : a.question}`;
+  return (
+    `[acr] Questions à Badis sans réponse depuis plus de 3 jours : ${items.map(line).join(" ; ")}. ` +
+    'Pour chacune : si elle n\'a plus lieu d\'être, acr withdraw <id> "<pourquoi>" ; si elle compte encore, repose-la à jour avec acr ask --badis --replaces <id> "…" ; une simple information passe par acr tell.'
   );
 }
 

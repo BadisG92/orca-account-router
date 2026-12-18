@@ -33,7 +33,7 @@ import { promisify } from "node:util";
 import { answerDeliveries, missionTerminal, recordAnswerDelivery } from "./actions.ts";
 import { agentTranscript, orchTranscript, projectsDir } from "./agent-state.ts";
 import { type ApnsConfig, apnsJwt, lineToPem, pemToLine, sendApns } from "./apns.ts";
-import { answerApproval, loadApprovals, oneLine, pendingApprovals, updateApprovals } from "./approvals.ts";
+import { answerApproval, loadApprovals, oneLine, readInfo, updateApprovals } from "./approvals.ts";
 import { type FableWeek, fableReplies, readSeen, tallyFable } from "./fable.ts";
 import { knownTerminals } from "./facts.ts";
 import {
@@ -42,6 +42,7 @@ import {
   APNS_TOPIC,
   apnsDisposition,
   checkAnswerable,
+  checkReadable,
   contentState,
   DEFAULT_ALLOWED,
   type Device,
@@ -49,6 +50,7 @@ import {
   HUB_PORT,
   HubError,
   type HubSnapshot,
+  infoPushPayload,
   LIVE_ACTIVITY_TOPIC,
   type LiveSend,
   type LiveState,
@@ -382,6 +384,14 @@ function typeBehind(terminal: string, text: string, what: string, done?: (typed:
   });
 }
 
+/** An information opened on the phone: marked read (it leaves the snapshot 24 h later). */
+function markRead(id: string): string {
+  checkReadable(loadApprovals(), id);
+  const a = updateApprovals((list) => readInfo(list, id, Math.floor(Date.now() / 1000)));
+  changed();
+  return `${a.id} lu`;
+}
+
 function answer(id: string, text: string): string {
   checkAnswerable(loadApprovals(), id);
   let a: ReturnType<typeof answerApproval>;
@@ -572,8 +582,9 @@ async function pushNewApprovals(): Promise<void> {
   try {
     const s = loadState();
     if (!apnsReady(s) || !loadDevices().length) return;
-    for (const a of toPush(pendingApprovals(loadApprovals()), s.pushed)) {
-      const r = await pushAll(pushPayload(a, { private: s.privateProjects?.includes(a.project) }));
+    for (const a of toPush(loadApprovals(), s.pushed)) {
+      const priv = { private: s.privateProjects?.includes(a.project) };
+      const r = await pushAll(a.kind === "info" ? infoPushPayload(a, priv) : pushPayload(a, priv));
       for (const line of r.results) log(`push ${a.id}: ${line}`);
       // Mark it unless every attempt failed for a transient reason (network): retried next round.
       if (r.sent > 0 || !loadDevices().length || r.results.every((x) => !x.endsWith("-> error"))) {
@@ -745,6 +756,7 @@ async function serve(opts: { host?: string; port?: string }): Promise<void> {
     agent,
     journal,
     answer,
+    markRead,
     mission,
     choose,
     orchestrator,

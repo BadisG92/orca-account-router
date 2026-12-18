@@ -70,6 +70,8 @@ export interface HubDeps {
   journal: () => Promise<Journal>;
   // Actions: return a French note, throw HubError (404, 409…) to refuse.
   answer: (approvalId: string, text: string) => string;
+  markRead: (infoId: string) => string; // an information (acr tell) opened on the phone; 404/409 by checkReadable
+
   mission: (target: string, text: string) => string;
   choose: (id: string, pending: Pending, choice: number) => string; // press a key in a session's open dialog
   orchestrator: (name: string, action: "stop" | "restart") => string;
@@ -257,6 +259,11 @@ export function createHubServer(deps: HubDeps): Server {
     const snap = {
       ...s,
       approvals: s.approvals.map(({ images, videos, ...a }) => ({
+        ...a,
+        ...(images?.length ? { images: images.map(imageRef) } : {}),
+        ...(videos?.length ? { videos: videos.map(videoRef) } : {}),
+      })),
+      infos: (s.infos ?? []).map(({ images, videos, ...a }) => ({
         ...a,
         ...(images?.length ? { images: images.map(imageRef) } : {}),
         ...(videos?.length ? { videos: videos.map(videoRef) } : {}),
@@ -458,6 +465,13 @@ export function createHubServer(deps: HubDeps): Server {
         const body = parseAnswerBody(await readBody(req));
         const answer = missionWithImages(typedText(body.answer, deps.saveText), uploadPaths(body.attachments));
         return action(res, actionId(), "answer", id, () => deps.answer(id, answer));
+      }
+      const read = /^\/v1\/approvals\/([^/]+)\/read$/.exec(path);
+      if (read) {
+        const id = read[1];
+        if (!APPROVAL_RE.test(id)) throw new HubError(400, "identifiant de message invalide");
+        const note = deps.markRead(id);
+        return send(res, 200, { ok: true, note });
       }
       if (path === "/v1/missions") {
         const m = parseMissionBody(await readBody(req));

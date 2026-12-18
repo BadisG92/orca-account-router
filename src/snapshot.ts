@@ -9,7 +9,7 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { liveItems, loadQueue, pidAlive } from "./admission.ts";
 import { agentTranscript, checkStates, orchTranscript } from "./agent-state.ts";
-import { loadApprovals, loadRoles, pendingApprovals, undeliveredAnswers, withLock } from "./approvals.ts";
+import { loadApprovals, loadRoles, pendingApprovals, undeliveredAnswers, visibleInfos, withLock } from "./approvals.ts";
 import { accountBurns, type Burn } from "./burn.ts";
 import type { FableWeek } from "./fable.ts";
 import { facts } from "./facts.ts";
@@ -116,6 +116,20 @@ export interface Snapshot {
     videos?: VideoInfo[]; // paths on the Mac: Le Hub serves them by id
     detail?: string;
   }[];
+  // Informations (acr tell): nothing to answer, never pending. Kept out of `approvals`, which older
+  // builds of Le Hub list as decisions. Shown until 24 h after read, or 7 days unread.
+  infos: {
+    id: string;
+    project: string;
+    message: string;
+    at: number;
+    read: boolean;
+    readAt?: number;
+    forBadis: boolean;
+    images?: string[];
+    videos?: VideoInfo[];
+    detail?: string;
+  }[];
   // Answers that reached no terminal yet (the asker had closed, no orchestrator up): `acr tick`
   // retries them to the project's orchestrator.
   undeliveredAnswers: { id: string; project: string; question: string; answer: string; answeredAt: number }[];
@@ -210,6 +224,18 @@ export function buildSnapshot(
       options: a.options,
       critical: a.critical,
       at: a.at,
+      ...(a.images?.length ? { images: a.images } : {}),
+      ...(a.videos?.length ? { videos: a.videos } : {}),
+      ...(a.detail ? { detail: a.detail } : {}),
+    })),
+    infos: visibleInfos(loadApprovals(), now).map((a) => ({
+      id: a.id,
+      project: a.project,
+      message: a.question,
+      at: a.at,
+      read: a.status === "read",
+      ...(a.readAt ? { readAt: a.readAt } : {}),
+      forBadis: !!a.forBadis,
       ...(a.images?.length ? { images: a.images } : {}),
       ...(a.videos?.length ? { videos: a.videos } : {}),
       ...(a.detail ? { detail: a.detail } : {}),

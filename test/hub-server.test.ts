@@ -99,6 +99,11 @@ const server = createHubServer({
         }
       : undefined,
   journal: async () => journalData,
+  markRead: (id) => {
+    if (id === "q-ffffff") throw new HubError(404, "message inconnu");
+    if (id === "q-abc123") throw new HubError(409, "question");
+    return `${id} lu`;
+  },
   answer: (id, text) => {
     if (id === "q-000000") throw new HubError(409, "déjà répondu");
     if (id !== "q-abc123") throw new HubError(404, "inconnue");
@@ -539,4 +544,11 @@ test("media: projects, pages with ETag, files by indexed id only, with ranges", 
   assert.equal(webp.status, 200);
   assert.equal(webp.headers.get("content-type"), "image/webp");
   assert.equal((await fetch(`${base}/v1/videos/${PDF_ID}`, { headers: auth })).status, 404); // not a video
+});
+
+test("read: an information opened on the phone; 400 bad id, 404 unknown, 409 a question", async () => {
+  assert.deepEqual((await call("POST", "/v1/approvals/q-444444/read")).json, { ok: true, note: "q-444444 lu" });
+  assert.equal((await call("POST", "/v1/approvals/nope/read")).status, 400);
+  assert.equal((await call("POST", "/v1/approvals/q-ffffff/read")).status, 404);
+  assert.equal((await call("POST", "/v1/approvals/q-abc123/read")).status, 409);
 });

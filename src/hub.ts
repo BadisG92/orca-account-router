@@ -280,12 +280,21 @@ export function upsertDevice(list: Device[], d: Device): Device[] {
 
 // --- actions ---------------------------------------------------------------------------------
 
-/** 404 for an unknown approval, 409 for one already answered. */
+/** 404 for an unknown approval, 409 for one already answered or for an information. */
 export function checkAnswerable(list: Approval[], id: string): Approval {
   const a = list.find((x) => x.id === id);
   if (!a) throw new HubError(404, `question ${id} inconnue`);
+  if (a.kind === "info") throw new HubError(409, `${id} est une information : rien à répondre`);
   if (a.status === "answered") throw new HubError(409, `${id} a déjà reçu une réponse (${a.answer})`);
   if (a.status === "withdrawn") throw new HubError(409, `${id} n’attend plus de réponse : ${a.project} l’a retirée`);
+  return a;
+}
+
+/** POST /v1/approvals/{id}/read: 404 for an unknown id, 409 for a question (only informations are read). */
+export function checkReadable(list: Approval[], id: string): Approval {
+  const a = list.find((x) => x.id === id);
+  if (!a) throw new HubError(404, `message ${id} inconnu`);
+  if (a.kind !== "info") throw new HubError(409, `${id} est une question : elle attend une réponse, pas une lecture`);
   return a;
 }
 
@@ -339,9 +348,27 @@ export function pushPayload(
   return payload;
 }
 
-/** Pending approvals for Badis (critical ones, questions asked to him) not pushed yet. */
-export function toPush(pending: Approval[], pushed: string[]): Approval[] {
-  return pending.filter((a) => a.status === "pending" && (a.critical || a.forBadis) && !pushed.includes(a.id));
+/** Pending approvals for Badis (critical ones, questions asked to him) not pushed yet; informations to him still unread too. */
+export function toPush(list: Approval[], pushed: string[]): Approval[] {
+  const due = (a: Approval) =>
+    a.kind === "info" ? a.status === "unread" && !!a.forBadis : a.status === "pending" && (a.critical || a.forBadis);
+  return list.filter((a) => due(a) && !pushed.includes(a.id));
+}
+
+/** Said instead of an information of a private project. */
+export const PRIVATE_INFO_BODY = "Une information t’attend dans Le Hub.";
+
+/** Notification for an information (acr tell): no actions, not time-sensitive, `infoId` instead of `approvalId`. */
+export function infoPushPayload(
+  a: Pick<Approval, "id" | "project" | "question">,
+  opts: { private?: boolean } = {},
+): Record<string, unknown> {
+  const body = opts.private ? PRIVATE_INFO_BODY : a.question.length > 180 ? `${a.question.slice(0, 179)}…` : a.question;
+  return {
+    aps: { alert: { title: `Info · ${a.project}`, body }, sound: "default", category: "INFO", "mutable-content": 1 },
+    infoId: a.id,
+    project: a.project,
+  };
 }
 
 /** What to do with a device after APNs answered: keep it, or drop a token APNs no longer knows. */

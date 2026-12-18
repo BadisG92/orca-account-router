@@ -10,16 +10,25 @@ import {
   answerText,
   answerTextForOrchestrator,
   askerFolder,
+  INFO_READ_TTL,
+  INFO_UNREAD_TTL,
+  infoText,
   loadApprovals,
   MAX_DETAIL,
   newApproval,
+  notAQuestion,
   parseOptions,
   pendingApprovals,
   projectOf,
   questionText,
+  readInfo,
   roleFor,
+  staleCheckDay,
+  staleQuestions,
+  staleText,
   undeliveredAnswers,
   updateApprovals,
+  visibleInfos,
   withdrawApproval,
 } from "../src/approvals.ts";
 
@@ -185,4 +194,91 @@ test("an answer that reached no terminal stays listed for a week, and the orches
   const text = answerTextForOrchestrator(a, false);
   assert.match(text, /Réponse de Badis à q-[0-9a-f]{6}, posée par un agent de ink-slayer \(« Le rendu te va \? »\) : Oui, plus lent/);
   assert.match(text, /terminal t-agent est fermé/);
+});
+
+const tell = (list: Approval[], at = 100, forBadis = true) =>
+  newApproval({ question: "Build 42\nen ligne.", forBadis, project: "ryze", terminal: "term_a", info: true }, list, at);
+
+test("acr tell: an information is never pending, has no options, cannot be answered, may be withdrawn", () => {
+  const list: Approval[] = [];
+  const i = tell(list);
+  list.push(i);
+  assert.equal(i.kind, "info");
+  assert.equal(i.status, "unread");
+  assert.equal(i.question, "Build 42 en ligne.");
+  assert.deepEqual(pendingApprovals(list), []);
+  assert.throws(() => newApproval({ question: "x", options: ["Ok"], project: "p", terminal: "t", info: true }, [], 1), /no options/);
+  assert.throws(() => answerApproval(list, i.id, "ok", "badis", 200), /nothing to answer/);
+  assert.match(infoText(i), /^\[acr\] Info q-[0-9a-f]{6} de ryze \(rien à répondre\) : Build 42 en ligne\.$/);
+  withdrawApproval(list, i.id, "test", 300);
+  assert.equal(i.status, "withdrawn");
+  assert.throws(() => withdrawApproval(list, i.id, "", 400), /already withdrawn/);
+});
+
+test("informations: read once (idempotent), shown 24 h after read or 7 days unread, newest first", () => {
+  const list: Approval[] = [];
+  const a = tell(list, 1000);
+  list.push(a);
+  const b = tell(list, 2000);
+  list.push(b, ask(list));
+  assert.deepEqual(
+    visibleInfos(list, 3000).map((x) => x.id),
+    [b.id, a.id],
+  );
+  readInfo(list, a.id, 5000);
+  readInfo(list, a.id, 9000);
+  assert.equal(a.status, "read");
+  assert.equal(a.readAt, 5000);
+  assert.deepEqual(
+    visibleInfos(list, 5000 + INFO_READ_TTL).map((x) => x.id),
+    [b.id],
+  );
+  assert.deepEqual(visibleInfos(list, 2000 + INFO_UNREAD_TTL), []);
+  assert.throws(() => readInfo(list, list[2].id, 1), /is a question/);
+  assert.throws(() => readInfo(list, "q-ffffff", 1), /no message/);
+});
+
+test("acr ask refuses what asks nothing, and only that", () => {
+  for (const [q, o] of [
+    ["Le build est en ligne.", ["Ok"]],
+    ["Déployer ?", ["Oui"]],
+    ["Build 42 envoyé", ["Ok", "Reçu"]],
+    ["Fini.", ["OK.", "Noté", "Merci !"]],
+    ["Le rendu est prêt. Rien à répondre.", []],
+    ["Résumé du jour (pas besoin de répondre)", []],
+    ["Pour info : la file de 15 min est vide", []],
+    ["FYI the build passed", []],
+  ] as [string, string[]][])
+    assert.ok(notAQuestion(q, o), q);
+  for (const [q, o] of [
+    ["Déployer en prod ?", ["oui", "non"]],
+    ["Quel nom pour l'app ?", []],
+    ["Donne-moi le code reçu par SMS", []],
+    ["Pour info, on garde la v2 ?", []],
+    ["Valider la maquette", ["Ok", "Refaire"]],
+    ["Quel compte utiliser", []],
+  ] as [string, string[]][])
+    assert.equal(notAQuestion(q, o), undefined, q);
+});
+
+test("stale questions: pending over 3 days, oldest first; the morning check once a day from 08:00", () => {
+  const list: Approval[] = [];
+  const day = 86400;
+  const old = newApproval({ question: "Q1 ?", project: "ryze", terminal: "t" }, list, 0);
+  const older = newApproval({ question: "Q0 ?", project: "ryze", terminal: "t" }, [old], -day);
+  const fresh = newApproval({ question: "Q2 ?", project: "ryze", terminal: "t" }, [old, older], 2 * day);
+  const info = newApproval({ question: "i", project: "ryze", terminal: "t", info: true }, [old, older, fresh], -9 * day);
+  list.push(old, older, fresh, info);
+  assert.deepEqual(
+    staleQuestions(list, 3 * day + 10).map((a) => a.id),
+    [older.id, old.id],
+  );
+  assert.match(
+    staleText([older], 3 * day + 10),
+    new RegExp(`^\\[acr\\] .*${older.id} \\(4 j\\) : Q0 \\?.*acr withdraw <id>.*--replaces <id>`),
+  );
+  assert.equal(staleCheckDay(new Date(2026, 11, 18, 7, 59), undefined), undefined);
+  assert.equal(staleCheckDay(new Date(2026, 11, 18, 8, 0), undefined), "2026-12-18");
+  assert.equal(staleCheckDay(new Date(2026, 11, 18, 23, 0), "2026-12-18"), undefined);
+  assert.equal(staleCheckDay(new Date(2026, 11, 19, 9, 0), "2026-12-18"), "2026-12-19");
 });
