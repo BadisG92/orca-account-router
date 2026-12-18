@@ -7,6 +7,45 @@ Second brain: `~/Brain/Projects/orca-account-router/` (read `orca-account-router
 ## Status
 Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, headless runs, dashboard, Orca plugin (launch hook + status bar), `delegate` skill in ~/dotfiles. Waiting for the 3 company accounts to be added in Orca.
 
+## Règles de Badis (à respecter, relues à chaque démarrage)
+Chaque nouvelle règle de Badis s'écrit ici le jour même, avant toute autre chose (consigne Jarvis, 2026-12-18). Détail technique des exceptions : « Non-negotiable constraints » ci-dessous.
+
+Architecture et sécurité
+- Utiliser Claude Code officiel, non modifié ; acr choisit seulement le compte avant le lancement. (2026-12-08, validation de l'architecture)
+- Ne jamais changer de compte dans une session active ; seulement au lancement d'un agent ou sur une session inactive. (2026-12-08)
+- Aucun proxy, relais ni mise en commun de jetons derrière un point d'accès. (2026-12-08)
+- Lire l'usage uniquement dans les fichiers locaux, sans charger les serveurs d'Anthropic ; seule exception : limites Fable demandées au Claude Code du compte juste avant un lancement Fable, au plus 1 fois par heure et par compte ; lecture périodique du Hub coupée. (2026-12-09, q-5da2cf) → contrôle : `test/rules.test.ts` (aucun nom de serveur Anthropic dans le code)
+- Rien ne sort du Mac sauf Tailscale, APNs et la page publique status.claude.com (seulement après un échec, au plus toutes les 2 min). Aucune télémétrie. (2026-12-08 ; APNs 2026-12-08 ; q-70d171 2026-12-12) → contrôle : `test/rules.test.ts` (liste blanche des hôtes)
+- Identifiants seulement dans le trousseau macOS ; ne jamais lire ceux de Claude Code (vérifier leur existence seulement), ni les écrire en clair dans un fichier, un journal ou un message. (2026-12-08) → contrôle : `test/rules.test.ts` + refus de `--env keychain:Claude Code-credentials…`
+- Le Hub n'écoute que sur l'IPv4 Tailscale du Mac. (2026-12-08) → contrôle : `test/hub.test.ts`
+- Partager settings, CLAUDE.md, skills, commandes et MCP entre profils par liens symboliques ; jamais les identifiants. (2026-12-08)
+- Code lisible et commenté : Badis relit tout. TypeScript sans dépendance d'exécution. (2026-12-08)
+- Le dépôt est public (avec son historique) : aucun secret dans un commit. (2026-12-18, q-2cc97f) → contrôle : gitleaks en pre-commit (lefthook)
+
+Comptes et quota
+- Le compte perso sert aux orchestrateurs ; il ne sert de secours aux agents que si tous les comptes agents sont pleins. (2026-12-08) → contrôle : `test/pick.test.ts`
+- Un compte n'exécute que le travail autorisé dans la config (ex. compte d'un client pour ses missions). (2026-12-08) → contrôle : `test/pick.test.ts`
+- Remplir d'abord le compte dont la semaine se réinitialise le plus tôt, puis la fenêtre 5 h : le quota non utilisé avant un reset est perdu. (2026-12-12, remplace 2026-12-09) → contrôle : `test/pick.test.ts`
+- Ne pas forcer un compte, ne pas déplacer un agent lancé, pas de plafond d'agents arbitraire : juger la capacité réelle (mémoire, swap, CPU, quota). (USER.md, 2026-12-12)
+- Une limite propre à un modèle se gère sans Badis : bascule `/model` sur le même compte. (2026-12-09)
+- Économiser par les pratiques, jamais en baissant le modèle : Opus pour le code, Fable seulement design ou très dur (effort medium par défaut), Sonnet seulement le mécanique (`--mechanical`). (2026-12-14, q-2b0c17)
+- Être prévenu avant l'épuisement hebdo d'un compte (Friday, une fois par compte et par semaine). (2026-12-13, q-0d7def)
+- Un seul agent à la fois par projet ; fermer le terminal d'un agent dès son travail vérifié. (consigne quota relayée par Jarvis, 2026-12-17)
+- `--force` (passer la file quand le Mac est saturé) est réservé à Badis. (2026-12-10) → contrôle à faire : refuser `--force` sans demande de Badis (aujourd'hui seulement une consigne)
+
+Questions et communication
+- Tout ce qui attend une décision ou une réponse de Badis passe par `acr ask --badis` ; une information qui n'attend rien par `acr tell --badis` ; jamais de question à une seule option « Ok/Reçu ». (2026-12-12 ; 2026-12-18, q-c96362) → contrôle : `notAQuestion` + rappel `remindUnaskedQuestion` (`test/approvals.test.ts`, `test/worker-hook.test.ts`)
+- Retirer (`acr withdraw`) une question répondue ailleurs ou devenue inutile ; la corriger avec `--replaces`. (2026-12-10, USER.md)
+- Jarvis ne répond jamais à une question critique. (2026-12-08) → contrôle : `test/approvals.test.ts`
+- Les orchestrateurs ne délèguent que dans leur projet ; les workers ne délèguent pas. (2026-12-08) → contrôle : `test/roles.test.ts`
+
+Mac et navigateur
+- CAPTCHA, anti-bot, connexion ou 2FA : ne jamais contourner ; ouvrir la page dans le Chrome de Badis (`chrome-window <url>`), demander par `acr ask --badis` de valider depuis l'« Écran Mac » du Hub, puis continuer dans cette fenêtre. (2026-12-13)
+- Ne jamais tuer ni relancer Orca : le gardien `com.user.orca-watchdog` le relance après 3 min. (2026-12-13) → contrôle : `test/rules.test.ts`
+- Chrome figé ou invisible : `chrome-fix fix` (2 fois par heure au plus), jamais le binaire Chrome. (2026-12-13)
+- Un seul simulateur iOS par agent (réutilisé, éteint en fin de tâche) ; 4 processus lourds au plus par agent. (2026-12-13)
+- Dans un worktree, installer avec `pnpm install --offline` ; ne jamais lier `node_modules` (un lien a été commité). (2026-12-13) → contrôle : `test/rules.test.ts` (aucun `node_modules` suivi par git)
+
 ## Non-negotiable constraints
 - Official Claude Code, unmodified. The plugin only chooses the account (CLAUDE_CONFIG_DIR / Orca managed account) **before** launch.
 - Never switch accounts in an active session; only at agent launch or on an idle session.
@@ -69,7 +108,3 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - Only `top` (setuid root) can read every process's memory footprint; `proc_pid_rusage` is refused for other users' processes, so per-app memory cannot be made instant, only cached.
 - Orca's `tui-idle` wait only succeeds on a Claude Code TUI: any other program in a terminal (e.g. `cat`) always counts as busy.
 - Keychain service per account: `Claude Code-credentials-<sha256(configDir)[0:8]>`; only check existence, never `-w`.
-
-## Hard rules (Badis, follow to the letter)
-- CAPTCHA, anti-bot check, login or 2FA wall: never try to bypass it; open the page in Badis's Chrome (`chrome-window <url>`) and ask him with `acr ask --badis` to validate it from Le Hub's « Écran Mac », then continue in that window.
-- In worktrees, install dependencies with `pnpm install --offline`; never symlink `node_modules` (one got committed).

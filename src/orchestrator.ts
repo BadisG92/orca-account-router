@@ -143,6 +143,8 @@ export function envPrefix(env: Record<string, string>): string {
       if (!ENV_NAME.test(k)) throw new Error(`env: invalid variable name ${k}`);
       const svc = v.startsWith("keychain:") ? v.slice("keychain:".length) : undefined;
       if (svc === "") throw new Error(`env: ${k}=keychain: needs a service name`);
+      // Badis's rule: Claude Code's own credentials are never read, only checked for existence.
+      if (svc?.startsWith("Claude Code-credentials")) throw new Error(`env: ${k} may not read Claude Code credentials`);
       return svc ? ` ${k}="$(security find-generic-password -s ${shq(svc)} -w)"` : ` ${k}=${shq(v)}`;
     })
     .join("");
