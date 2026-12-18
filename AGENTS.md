@@ -71,4 +71,5 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 - Keychain service per account: `Claude Code-credentials-<sha256(configDir)[0:8]>`; only check existence, never `-w`.
 
 ## Hard rules (Badis, follow to the letter)
+- CAPTCHA, anti-bot check, login or 2FA wall: never try to bypass it; open the page in Badis's Chrome (`chrome-window <url>`) and ask him with `acr ask --badis` to validate it from Le Hub's « Écran Mac », then continue in that window.
 - In worktrees, install dependencies with `pnpm install --offline`; never symlink `node_modules` (one got committed).
