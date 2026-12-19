@@ -12,7 +12,7 @@
 // test/approvals.test.ts); cli.ts does the terminal I/O.
 
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { basename, join } from "node:path";
 import { DATA, HOME, writeAtomic } from "./store.ts";
 import { MAX_VIDEO_BYTES, MAX_VIDEOS, VIDEO_RE, type VideoInfo } from "./video.ts";
@@ -374,21 +374,52 @@ export function saveRoles(r: Roles, file = ROLES_FILE): void {
 
 const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
+function lockHolderState(lock: string): "alive" | "dead" | "unknown" {
+  try {
+    const m = /^(\d+)\n/.exec(readFileSync(lock, "utf8"));
+    if (!m) return "unknown";
+    const pid = Number(m[1]);
+    if (!Number.isInteger(pid) || pid <= 0) return "unknown";
+    try {
+      process.kill(pid, 0);
+      return "alive";
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "EPERM" ? "alive" : "dead";
+    }
+  } catch {
+    return "unknown";
+  }
+}
+
 /**
  * Run `fn` holding `<file>.lock`: several agents may ask at the same time, and a read-modify-write
- * without it would lose questions. A lock older than 30 s is a crashed process's: taken over.
- * With `wait: false`, returns undefined at once when the lock is held.
+ * without it would lose questions. Records the holder's PID in the lock file so a live holder is
+ * never evicted past `staleMs`, while a dead holder or a legacy lock older than `staleMs` (default
+ * 30 s) is reclaimed. With `wait: false`, returns undefined at once when the lock is held.
  */
-export function withLock<T>(file: string, fn: () => T, opts: { wait?: boolean } = {}): T | undefined {
+export function withLock<T>(file: string, fn: () => T, opts: { wait?: boolean; timeoutMs?: number; staleMs?: number } = {}): T | undefined {
   const lock = `${file}.lock`;
-  const deadline = Date.now() + 5000;
+  const timeoutMs = opts.timeoutMs ?? 5000;
+  const staleMs = opts.staleMs ?? 30_000;
+  const deadline = Date.now() + timeoutMs;
+  let myIno: number | undefined;
   for (;;) {
     try {
-      closeSync(openSync(lock, "wx", 0o600));
+      const fd = openSync(lock, "wx", 0o600);
+      try {
+        writeSync(fd, `${process.pid}\n`);
+        myIno = fstatSync(fd).ino;
+      } finally {
+        closeSync(fd);
+      }
       break;
     } catch {
       try {
-        if (Date.now() - statSync(lock).mtimeMs > 30_000) unlinkSync(lock);
+        const st = statSync(lock);
+        const holder = lockHolderState(lock);
+        if (holder === "dead" || (holder === "unknown" && Date.now() - st.mtimeMs > staleMs)) {
+          unlinkSync(lock);
+        }
       } catch {
         // the holder just released it
       }
@@ -401,7 +432,7 @@ export function withLock<T>(file: string, fn: () => T, opts: { wait?: boolean } 
     return fn();
   } finally {
     try {
-      unlinkSync(lock);
+      if (myIno === undefined || statSync(lock).ino === myIno) unlinkSync(lock);
     } catch {
       // already gone
     }

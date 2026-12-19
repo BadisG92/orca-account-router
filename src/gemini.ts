@@ -34,7 +34,7 @@ const AGY_DIR = join(HOME, ".gemini", "antigravity-cli");
 const AGY_SETTINGS_PATH = join(AGY_DIR, "settings.json");
 const AGY_BRAIN_DIR = join(AGY_DIR, "brain");
 const RUNNING_FILE = join(DATA, "gemini-running.json");
-const LAUNCH_LOCK = join(DATA, "gemini-launch.lock");
+const LAUNCH_LOCK = join(DATA, "gemini-launch");
 const USAGE_FILE = join(DATA, "gemini-usage.json");
 const LIMITS_FILE = join(DATA, "gemini-limits.json");
 const CHILD_ENV = "JARVIS_CHILD=1 ACR_ROLE=worker ACR_PROVIDER=gemini";
@@ -369,7 +369,7 @@ export function pickGemini(
 
 /** Switch Orca's active Antigravity account before launching a Gemini worker. */
 export function selectGeminiAccount(account: GeminiAccount): void {
-  orca(["account", "select", "--agent", "antigravity", "--account", account.orcaId]);
+  orca(["account", "select", "--agent", "antigravity", "--account", account.orcaId], 8000);
 }
 
 // --- local daily token usage & rate-limit tracking -------------------------------------------
@@ -937,10 +937,20 @@ export function loadRunningGemini(file = RUNNING_FILE, alive: (pid: number) => b
   return readRunningFile(file).filter((r) => typeof r.pid === "number" && alive(r.pid));
 }
 
-/** Serialize `pickGemini -> selectGeminiAccount -> launch/register` so concurrent launches cannot switch accounts under each other. */
-export function withGeminiLaunchLock<T>(fn: () => T, file = LAUNCH_LOCK): T {
+export const GEMINI_LAUNCH_LOCK_TIMEOUT_MS = 45_000;
+export const GEMINI_LAUNCH_LOCK_STALE_MS = 90_000;
+
+/**
+ * Serialize `pickGemini -> selectGeminiAccount -> launch/register` so concurrent launches cannot
+ * switch accounts under each other. Uses a longer timeout/stale window than short JSON file locks
+ * because the critical section runs several synchronous `orca` calls.
+ */
+export function withGeminiLaunchLock<T>(fn: () => T, file = LAUNCH_LOCK, opts: { timeoutMs?: number; staleMs?: number } = {}): T {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const wrapped = withLock(file, () => ({ value: fn() }));
+  const wrapped = withLock(file, () => ({ value: fn() }), {
+    timeoutMs: opts.timeoutMs ?? GEMINI_LAUNCH_LOCK_TIMEOUT_MS,
+    staleMs: opts.staleMs ?? GEMINI_LAUNCH_LOCK_STALE_MS,
+  });
   if (!wrapped) throw new Error("timed out waiting for Gemini launch lock");
   return wrapped.value;
 }
@@ -1049,40 +1059,47 @@ export function gitWorktreeCommonDir(dir: string): string | undefined {
   return undefined;
 }
 
-export interface OrcaWorktreeInfo {
-  id?: string | null;
-  path?: string | null;
-  name?: string | null;
-  branch?: string | null;
-  identity?: string | null;
+export interface OrcaWorktreeShowResult {
+  worktree?: {
+    path?: string | null;
+    git?: { path?: string | null } | null;
+  } | null;
 }
 
-/** Resolve an Orca worktree selector (`path:`, `id:`, `name:`, `branch:`, `identity:`) to its filesystem path. */
+/**
+ * Resolve an Orca worktree selector (`path:`, `id:`, `identity:`, `name:`, `branch:`, `issue:`,
+ * `active`, `current`, ...) to its filesystem path.
+ *
+ * `path:<path>` and `id:<repoId>::<path>` embed the path directly and resolve without spawning Orca.
+ * All other selectors delegate to `orca worktree show --worktree <selector>` so Orca's own matching
+ * (`identity.key`, `displayName`, `refs/heads/` branch normalization, pagination, repo scope) is used
+ * rather than guessing field names on `orca worktree ps`.
+ */
 export function resolveWorktreePath(
   selector: string,
-  listWorktrees: () => OrcaWorktreeInfo[] = () => {
-    try {
-      return (orca(["worktree", "ps"], 4000).worktrees ?? []) as OrcaWorktreeInfo[];
-    } catch {
-      return [];
-    }
-  },
+  showWorktree: (sel: string) => OrcaWorktreeShowResult | undefined = (sel) =>
+    orca(["worktree", "show", "--worktree", sel], 4000) as OrcaWorktreeShowResult,
 ): string | undefined {
-  if (selector.startsWith("path:")) return selector.slice(5);
-  const sep = selector.indexOf(":");
-  if (sep < 0) return undefined;
-  const kind = selector.slice(0, sep);
-  const value = selector.slice(sep + 1);
-  if (!value) return undefined;
-  const list = listWorktrees();
-  const hit = list.find((w) => {
-    if (kind === "id") return w.id === value;
-    if (kind === "name") return w.name === value;
-    if (kind === "branch") return w.branch === value;
-    if (kind === "identity") return w.identity === value;
-    return false;
-  });
-  return typeof hit?.path === "string" && hit.path ? hit.path : undefined;
+  if (!selector) return undefined;
+  if (selector.startsWith("path:")) {
+    const p = selector.slice(5);
+    return p || undefined;
+  }
+  if (selector.startsWith("id:")) {
+    const value = selector.slice(3);
+    const sep = value.indexOf("::");
+    if (sep >= 0) {
+      const p = value.slice(sep + 2);
+      if (p) return p;
+    }
+  }
+  try {
+    const shown = showWorktree(selector);
+    const path = shown?.worktree?.path ?? shown?.worktree?.git?.path;
+    return typeof path === "string" && path ? path : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1167,6 +1184,7 @@ export function launchGeminiTerminal(opts: {
   title: string;
   project: string;
   worktree: string;
+  worktreePath?: string;
   trusted: boolean;
   trustedRoots?: string[];
   model?: string;
@@ -1174,7 +1192,7 @@ export function launchGeminiTerminal(opts: {
   const model = opts.model ?? GEMINI_MODEL;
   const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project, agentId: opts.id });
   const promptFile = savePrompt(opts.id, fullPrompt);
-  const worktreePath = resolveWorktreePath(opts.worktree);
+  const worktreePath = "worktreePath" in opts ? opts.worktreePath : resolveWorktreePath(opts.worktree);
   const worktreeTrusted = worktreePath ? (opts.trustedRoots ? isTrusted(worktreePath, opts.trustedRoots) : opts.trusted) : false;
   const settingsFile = saveGeminiSettings(opts.id, {
     project: opts.project,
@@ -1184,17 +1202,20 @@ export function launchGeminiTerminal(opts: {
   });
   const gitCommon = gitWorktreeCommonDir(worktreePath ?? opts.project);
   const addDirs = gitCommon ? [gitCommon] : [];
-  const result = orca([
-    "terminal",
-    "create",
-    "--worktree",
-    opts.worktree,
-    "--title",
-    opts.title,
-    "--command",
-    geminiTerminalCommand(promptFile, settingsFile, opts.id, model, addDirs),
-    "--keep-open",
-  ]);
+  const result = orca(
+    [
+      "terminal",
+      "create",
+      "--worktree",
+      opts.worktree,
+      "--title",
+      opts.title,
+      "--command",
+      geminiTerminalCommand(promptFile, settingsFile, opts.id, model, addDirs),
+      "--keep-open",
+    ],
+    15_000,
+  );
   return result?.terminal?.handle ?? result?.handle ?? "";
 }
 
