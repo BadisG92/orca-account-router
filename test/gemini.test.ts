@@ -424,24 +424,39 @@ test("worker prompt, session settings and launch commands", () => {
   // Finding 1: ordinary business JSON with generic keys (`total`, `input`, `output`) must not count as tokens.
   assert.equal(parseGeminiJsonUsage(JSON.stringify({ total: 42, input: 10, output: 32 })), null);
 
-  // Finding 9: resolveWorktreePath supports non-`path:` Orca selectors and gitWorktreeCommonDir finds `<main>/.git`.
-  const fakeWorktrees = [{ id: "r1::/Users/dev/wt-id", path: "/Users/dev/wt-id", name: "feat-x", branch: "feat/x", identity: "id-x" }];
-  assert.equal(
-    resolveWorktreePath("path:/Users/dev/p", () => fakeWorktrees),
-    "/Users/dev/p",
-  );
-  assert.equal(
-    resolveWorktreePath("branch:feat/x", () => fakeWorktrees),
-    "/Users/dev/wt-id",
-  );
-  assert.equal(
-    resolveWorktreePath("name:feat-x", () => fakeWorktrees),
-    "/Users/dev/wt-id",
-  );
-  assert.equal(
-    resolveWorktreePath("id:r1::/Users/dev/wt-id", () => fakeWorktrees),
-    "/Users/dev/wt-id",
-  );
+  // Finding 9 + New 3: resolveWorktreePath extracts `path:` and `id:<repo>::<path>` directly without
+  // invoking Orca, and resolves `identity:`, `name:`, `branch:`, `active` via `orca worktree show`.
+  const showCalls: string[] = [];
+  const fakeShow = (sel: string) => {
+    showCalls.push(sel);
+    if (sel === "identity:wt2:local:c6ed7538-2126-46d7-bd14-9cc7b717920a") {
+      return { worktree: { path: "/Users/dev/orca-account-router" } };
+    }
+    if (sel === "name:hud") return { worktree: { path: "/Users/dev/hud" } };
+    if (sel === "branch:mac/socle") return { worktree: { path: "/Users/dev/ryze" } };
+    if (sel === "active") return { worktree: { git: { path: "/Users/dev/active-wt" } } };
+    if (sel === "branch:boom") throw new Error("orca error");
+    return undefined;
+  };
+  assert.equal(resolveWorktreePath("path:/Users/dev/p", fakeShow), "/Users/dev/p");
+  assert.equal(resolveWorktreePath("id:r1::/Users/dev/wt-id", fakeShow), "/Users/dev/wt-id");
+  assert.equal(resolveWorktreePath("path:", fakeShow), undefined);
+  assert.equal(resolveWorktreePath("", fakeShow), undefined);
+  assert.deepEqual(showCalls, [], "path: and id:<repo>::<path> must not spawn orca worktree show");
+  assert.equal(resolveWorktreePath("identity:wt2:local:c6ed7538-2126-46d7-bd14-9cc7b717920a", fakeShow), "/Users/dev/orca-account-router");
+  assert.equal(resolveWorktreePath("name:hud", fakeShow), "/Users/dev/hud");
+  assert.equal(resolveWorktreePath("branch:mac/socle", fakeShow), "/Users/dev/ryze");
+  assert.equal(resolveWorktreePath("active", fakeShow), "/Users/dev/active-wt");
+  assert.equal(resolveWorktreePath("branch:boom", fakeShow), undefined);
+  assert.equal(resolveWorktreePath("name:missing", fakeShow), undefined);
+  assert.deepEqual(showCalls, [
+    "identity:wt2:local:c6ed7538-2126-46d7-bd14-9cc7b717920a",
+    "name:hud",
+    "branch:mac/socle",
+    "active",
+    "branch:boom",
+    "name:missing",
+  ]);
   const wtTmp = mkdtempSync(join(tmpdir(), "acr-wt-"));
   try {
     const mainGit = join(wtTmp, "main", ".git");

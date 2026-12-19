@@ -1047,40 +1047,47 @@ export function gitWorktreeCommonDir(dir: string): string | undefined {
   return undefined;
 }
 
-export interface OrcaWorktreeInfo {
-  id?: string | null;
-  path?: string | null;
-  name?: string | null;
-  branch?: string | null;
-  identity?: string | null;
+export interface OrcaWorktreeShowResult {
+  worktree?: {
+    path?: string | null;
+    git?: { path?: string | null } | null;
+  } | null;
 }
 
-/** Resolve an Orca worktree selector (`path:`, `id:`, `name:`, `branch:`, `identity:`) to its filesystem path. */
+/**
+ * Resolve an Orca worktree selector (`path:`, `id:`, `identity:`, `name:`, `branch:`, `issue:`,
+ * `active`, `current`, ...) to its filesystem path.
+ *
+ * `path:<path>` and `id:<repoId>::<path>` embed the path directly and resolve without spawning Orca.
+ * All other selectors delegate to `orca worktree show --worktree <selector>` so Orca's own matching
+ * (`identity.key`, `displayName`, `refs/heads/` branch normalization, pagination, repo scope) is used
+ * rather than guessing field names on `orca worktree ps`.
+ */
 export function resolveWorktreePath(
   selector: string,
-  listWorktrees: () => OrcaWorktreeInfo[] = () => {
-    try {
-      return (orca(["worktree", "ps"], 4000).worktrees ?? []) as OrcaWorktreeInfo[];
-    } catch {
-      return [];
-    }
-  },
+  showWorktree: (sel: string) => OrcaWorktreeShowResult | undefined = (sel) =>
+    orca(["worktree", "show", "--worktree", sel], 4000) as OrcaWorktreeShowResult,
 ): string | undefined {
-  if (selector.startsWith("path:")) return selector.slice(5);
-  const sep = selector.indexOf(":");
-  if (sep < 0) return undefined;
-  const kind = selector.slice(0, sep);
-  const value = selector.slice(sep + 1);
-  if (!value) return undefined;
-  const list = listWorktrees();
-  const hit = list.find((w) => {
-    if (kind === "id") return w.id === value;
-    if (kind === "name") return w.name === value;
-    if (kind === "branch") return w.branch === value;
-    if (kind === "identity") return w.identity === value;
-    return false;
-  });
-  return typeof hit?.path === "string" && hit.path ? hit.path : undefined;
+  if (!selector) return undefined;
+  if (selector.startsWith("path:")) {
+    const p = selector.slice(5);
+    return p || undefined;
+  }
+  if (selector.startsWith("id:")) {
+    const value = selector.slice(3);
+    const sep = value.indexOf("::");
+    if (sep >= 0) {
+      const p = value.slice(sep + 2);
+      if (p) return p;
+    }
+  }
+  try {
+    const shown = showWorktree(selector);
+    const path = shown?.worktree?.path ?? shown?.worktree?.git?.path;
+    return typeof path === "string" && path ? path : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
