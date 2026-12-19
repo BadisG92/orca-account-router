@@ -15,7 +15,7 @@ export const AGY_BRAIN_DIR = join(HOME, ".gemini", "antigravity-cli", "brain");
 const MAX_TEXT = 4000;
 const TAIL_BYTES = 2 * 1024 * 1024;
 const MAX_HISTORY_BYTES = 64 * 1024 * 1024;
-const HEAD_BYTES = 64 * 1024;
+const HEAD_BYTES = 256 * 1024;
 const VAGUE = new Set(["Lance une commande", "Lit un fichier", "Modifie un fichier", "Cherche dans le code", "Prépare un outil"]);
 
 function readRange(file: string, start: number, length: number): string {
@@ -195,24 +195,24 @@ export function findGeminiTranscript(
   const promptFile = join(promptsDir, `${session.id}.md`);
   const savedPrompt = existsSync(promptFile) ? readFileSync(promptFile, "utf8").trim() : undefined;
 
-  const candidates: { file: string; mtime: number }[] = [];
+  const candidates: { file: string; mtime: number; size: number }[] = [];
   for (const convId of dirs) {
     const file = join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
     if (opts.claimed?.has(file) || !existsSync(file)) continue;
     try {
       const st = statSync(file);
       if (st.size === 0 || st.mtimeMs / 1000 < session.ts - 900) continue;
-      candidates.push({ file, mtime: st.mtimeMs });
+      candidates.push({ file, mtime: st.mtimeMs, size: st.size });
     } catch {
       // skip unreadable files
     }
   }
   candidates.sort((a, b) => b.mtime - a.mtime);
 
-  for (const { file } of candidates) {
+  for (const { file, size } of candidates) {
     let head: string;
     try {
-      head = readRange(file, 0, HEAD_BYTES);
+      head = readRange(file, 0, Math.min(size, HEAD_BYTES));
     } catch {
       continue;
     }
@@ -404,4 +404,36 @@ export function geminiLastTurnEnd(file: string): { end: "done" | "blocked"; uuid
     return null;
   }
   return null;
+}
+
+const WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepMs(ms: number): void {
+  if (ms > 0) Atomics.wait(WAIT_BUFFER, 0, 0, ms);
+}
+
+/**
+ * Wait briefly for Antigravity to flush the closing `PLANNER_RESPONSE` to `transcript.jsonl` after
+ * Orca emits `"done"` (mirrors Claude's `confirmedTurnEnd` 7 x 500 ms retry, since `agy` has no
+ * Stop hook). Returns immediately once the turn is closed, or `{ end: null }` after `attempts`.
+ */
+export function waitForGeminiTurnEnd(
+  file: string,
+  opts: {
+    attempts?: number;
+    delayMs?: number;
+    read?: (path: string) => ReturnType<typeof geminiLastTurnEnd>;
+    sleep?: (ms: number) => void;
+  } = {},
+): { end: ReturnType<typeof geminiLastTurnEnd>; retried: boolean } {
+  const attempts = Math.max(1, opts.attempts ?? 7);
+  const delayMs = opts.delayMs ?? 500;
+  const read = opts.read ?? geminiLastTurnEnd;
+  const sleep = opts.sleep ?? sleepMs;
+  for (let i = 0; i < attempts; i++) {
+    const end = read(file);
+    if (end) return { end, retried: i > 0 };
+    if (i + 1 < attempts) sleep(delayMs);
+  }
+  return { end: null, retried: attempts > 1 };
 }

@@ -82,7 +82,14 @@ import {
   validateGeminiEffort,
   withGeminiLaunchLock,
 } from "./gemini.ts";
-import { AGY_BRAIN_DIR, agyTurnRunningOnScreen, findGeminiTranscript, geminiLastMessages, geminiLastTurnEnd } from "./gemini-transcript.ts";
+import {
+  AGY_BRAIN_DIR,
+  agyTurnRunningOnScreen,
+  findGeminiTranscript,
+  geminiLastMessages,
+  geminiLastTurnEnd,
+  waitForGeminiTurnEnd,
+} from "./gemini-transcript.ts";
 import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.ts";
 import { hubCommand } from "./hub-cli.ts";
 import {
@@ -1234,12 +1241,31 @@ function notifyAgentParent(): Record<string, unknown> {
     } catch {
       // best-effort Gemini usage/quota check
     }
-    const end = transcript ? geminiLastTurnEnd(transcript) : null;
+    let fullAccounts = loadGeminiFull(t);
+    const hasQuotaMark = Boolean(quotaHitReason) || Object.values(fullAccounts).some((m) => m.sessionId === session.id);
+    let end: ReturnType<typeof geminiLastTurnEnd> = null;
+    if (transcript) {
+      if (state === "done" && !hasQuotaMark) {
+        const waited = waitForGeminiTurnEnd(transcript);
+        end = waited.end;
+        if (waited.retried && end) {
+          try {
+            const resynced = syncGeminiUsage([session], now());
+            quotaHitReason ??= resynced.markedFull[0]?.reason;
+            fullAccounts = loadGeminiFull(now());
+          } catch {
+            // best-effort resync after late transcript flush
+          }
+        }
+      } else {
+        end = geminiLastTurnEnd(transcript);
+      }
+    }
     const outcome = resolveGeminiNotifyOutcome({
       state,
       sessionId: session.id,
       quotaHitReason,
-      fullAccounts: loadGeminiFull(t),
+      fullAccounts,
       turnEnd: end,
     });
     if (outcome.action === "skip") {

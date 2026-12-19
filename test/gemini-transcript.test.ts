@@ -1,7 +1,7 @@
 // Tests for Antigravity (`agy`) transcript reading, live activity, pending choices (ask_question
 // and permission prompts), and dialog key sequences.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -16,6 +16,7 @@ import {
   geminiLastTurnEnd,
   geminiPendingDialog,
   unwrapUserRequest,
+  waitForGeminiTurnEnd,
 } from "../src/gemini-transcript.ts";
 import { dialogKeys } from "../src/hub.ts";
 
@@ -378,5 +379,124 @@ test("geminiLastTurnEnd closes silent DONE turns with empty or omitted content (
     ]);
     assert.equal(geminiLastTurnEnd(stillRunning), null);
     assert.equal(checkedState("working", stillRunning, Date.now() / 1000, "gemini"), "working");
+  });
+});
+
+test("findGeminiTranscript handles line 0 > 64 KiB and waitForGeminiTurnEnd retries late transcript flush (New 5)", () => {
+  withTempDir((dir) => {
+    const brain = join(dir, "brain");
+    const promptsDir = join(dir, "prompts");
+    mkdirSync(promptsDir, { recursive: true });
+
+    // 1. Line 0 exceeding 64 KiB (escaped CLAUDE.md + USER.md + long brief) is still parsed by findGeminiTranscript.
+    const agentId = "20261219-bighead";
+    const bigPrompt = buildGeminiPrompt(`Brief:\n${'line "quoted"\n'.repeat(3000)}`, {
+      agentId,
+      project: "/Users/badis/Projects/orca-account-router",
+      claudeMd: "Rule\n".repeat(4000),
+      userMd: "Pref\n".repeat(4000),
+    });
+    const bigEntry = {
+      step_index: 0,
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-19T20:00:00Z",
+      content: `<USER_REQUEST>\n${bigPrompt}\n</USER_REQUEST>`,
+    };
+    assert.ok(Buffer.byteLength(JSON.stringify(bigEntry), "utf8") > 64 * 1024, "test fixture line 0 must exceed 64 KiB");
+    const bigFile = writeTranscript(brain, "conv-big-id", [bigEntry]);
+    const ts = Math.floor(Date.parse("2026-12-19T20:00:00Z") / 1000);
+    assert.equal(findGeminiTranscript({ id: agentId, ts }, { brainDir: brain, promptsDir }), bigFile);
+
+    // Prompt-fallback matching also works when line 0 exceeds 64 KiB without Agent ID.
+    const legacyId = "20261219-biglegacy";
+    const legacyPrompt = `Long legacy brief:\n${'alpha "beta"\n'.repeat(5500)}`;
+    writeFileSync(join(promptsDir, `${legacyId}.md`), `${legacyPrompt}\n`);
+    const legacyEntry = {
+      step_index: 0,
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-19T20:01:00Z",
+      content: `<USER_REQUEST>\n${legacyPrompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>`,
+    };
+    assert.ok(Buffer.byteLength(JSON.stringify(legacyEntry), "utf8") > 64 * 1024);
+    const legacyFile = writeTranscript(brain, "conv-big-legacy", [legacyEntry]);
+    assert.equal(findGeminiTranscript({ id: legacyId, ts: ts + 60 }, { brainDir: brain, promptsDir }), legacyFile);
+
+    // 2. waitForGeminiTurnEnd: immediate return (0 sleeps) when turn is already closed.
+    const doneFile = writeTranscript(brain, "conv-wait-done", [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-19T20:05:00Z",
+        content: "<USER_REQUEST>\nHi\n</USER_REQUEST>",
+      },
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-19T20:05:02Z", content: "Done." },
+    ]);
+    const sleeps0: number[] = [];
+    const immediate = waitForGeminiTurnEnd(doneFile, { sleep: (ms) => sleeps0.push(ms) });
+    assert.equal(immediate.end?.end, "done");
+    assert.equal(immediate.retried, false);
+    assert.deepEqual(sleeps0, []);
+
+    // 3. waitForGeminiTurnEnd: catches a closing PLANNER_RESPONSE flushed slightly after Orca emitted "done".
+    const delayedFile = writeTranscript(brain, "conv-wait-delayed", [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-19T20:06:00Z",
+        content: "<USER_REQUEST>\nWork\n</USER_REQUEST>",
+      },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-19T20:06:02Z",
+        tool_calls: [{ name: "write_file", args: { Path: '"/tmp/out.md"' } }],
+      },
+      { step_index: 2, type: "GENERIC", status: "DONE", created_at: "2026-12-19T20:06:03Z", content: "Wrote /tmp/out.md" },
+    ]);
+    const sleepsDelayed: number[] = [];
+    const delayed = waitForGeminiTurnEnd(delayedFile, {
+      attempts: 7,
+      delayMs: 500,
+      sleep: (ms) => {
+        sleepsDelayed.push(ms);
+        if (sleepsDelayed.length === 2) {
+          appendFileSync(
+            delayedFile,
+            `${JSON.stringify({
+              step_index: 3,
+              type: "PLANNER_RESPONSE",
+              status: "DONE",
+              created_at: "2026-12-19T20:06:04Z",
+              content: "All set.",
+            })}\n`,
+          );
+        }
+      },
+    });
+    assert.equal(delayed.end?.end, "done");
+    assert.equal(delayed.end?.turn, "step:3");
+    assert.equal(delayed.retried, true);
+    assert.deepEqual(sleepsDelayed, [500, 500]);
+
+    // 4. waitForGeminiTurnEnd: stops after `attempts` with `end: null` and sleeps `attempts - 1` times when still open.
+    const openFile = writeTranscript(brain, "conv-wait-open", [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-19T20:07:00Z",
+        content: "<USER_REQUEST>\nStill going\n</USER_REQUEST>",
+      },
+    ]);
+    const sleepsOpen: number[] = [];
+    const stillOpen = waitForGeminiTurnEnd(openFile, { attempts: 4, delayMs: 250, sleep: (ms) => sleepsOpen.push(ms) });
+    assert.equal(stillOpen.end, null);
+    assert.equal(stillOpen.retried, true);
+    assert.deepEqual(sleepsOpen, [250, 250, 250]);
   });
 });
