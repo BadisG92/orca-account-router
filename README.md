@@ -10,7 +10,8 @@ It sits on top of Orca terminals and the official, unmodified `claude` CLI. An o
 - **Admission control** — launches wait in a FIFO queue when the machine is saturated (CPU, memory) instead of overloading it.
 - **Project orchestrators** — `acr orchestrator start|stop|restart` keeps one long-lived orchestrator session per project, restarted after reboot and moved to another account when its own is full.
 - **Questions to the human** — agents ask with `acr ask`; answers come back to the asking session (`acr answer`, `acr withdraw`).
-- **Status** — `acr status` prints accounts, usage, resets and running/recent tasks; `acr hub` serves a small read-only dashboard for a phone over Tailscale.
+- **Status** — `acr status` prints accounts (Claude and Antigravity/Gemini), usage, resets and running/recent tasks; `acr hub` serves a small read-only dashboard for a phone over Tailscale.
+- **Gemini workers (`--provider gemini`)** — launches Antigravity CLI (`agy`) workers on Orca-managed Antigravity accounts, locked to `gemini-4-neon-high`. Accounts are discovered from Orca (no credential reads), load is spread across accounts without ever switching under a running session, and quota is not read over the network. Note: Claude Code's `PreToolUse` / `Stop` / `Notification` hooks do not run in `agy`; worker rules (`AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.claude/USER.md`, `acr ask` rule) are injected via Antigravity's workspace rules and the worker prompt (closest hook equivalent: `~/.gemini/config/hooks.json`).
 
 ## Principles
 - **Never touches credentials.** Each account is a Claude Code config folder logged in once by its owner; tokens stay in the macOS Keychain. `acr` only checks that a Keychain item exists.
@@ -40,7 +41,9 @@ Edit `~/.acr/accounts.json` to set each account's `role` (`orchestrator` or `wor
 acr status                                            # accounts, usage, running agents
 acr pick --project ~/code/app --model opus --size m   # dry run: which account and why
 acr launch --project ~/code/app --task "Add login" --size m --model opus --prompt-file brief.md
+acr launch --provider gemini --project ~/code/app --task "Add tests" --size m --prompt-file brief.md
 acr run --project ~/code/app --task "Summarize logs" --size s --model haiku --prompt "…"
+acr run --provider gemini --project ~/code/app --task "Audit" --size s --prompt "…"
 acr orchestrator start ~/code/app                     # long-lived orchestrator for a project
 acr ask --badis "Ship it?" --options "yes|no"         # ask the human; the answer comes back to the session
 ```
