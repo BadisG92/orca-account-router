@@ -2,9 +2,16 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
-import { geminiAccountViews, renderMarkdown } from "../src/dashboard.ts";
-import {
+import { after, test } from "node:test";
+import type { AccountState, GeminiAccount, Session } from "../src/types.ts";
+
+// Finding 11: isolate ACR_HOME before importing store/snapshot modules so tests never read ~/.acr.
+const TEST_ACR_HOME = mkdtempSync(join(tmpdir(), "acr-gemini-test-"));
+process.env.ACR_HOME = TEST_ACR_HOME;
+after(() => rmSync(TEST_ACR_HOME, { recursive: true, force: true }));
+
+const { geminiAccountViews, renderMarkdown } = await import("../src/dashboard.ts");
+const {
   buildGeminiPrompt,
   checkGeminiTerminalQuotaErrors,
   detectGeminiQuotaError,
@@ -38,10 +45,9 @@ import {
   validateGeminiEffort,
   withGeminiLaunchLock,
   withRunningGemini,
-} from "../src/gemini.ts";
-import { ASK_RULE } from "../src/launch.ts";
-import { buildSnapshot } from "../src/snapshot.ts";
-import type { AccountState, GeminiAccount, Session } from "../src/types.ts";
+} = await import("../src/gemini.ts");
+const { ASK_RULE } = await import("../src/launch.ts");
+const { buildSnapshot } = await import("../src/snapshot.ts");
 
 const HOME = "/Users/dev";
 const NOW = 1_770_000_000;
