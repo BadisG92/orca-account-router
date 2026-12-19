@@ -882,6 +882,102 @@ test("dashboard and snapshot show local daily Gemini token consumption without f
   assert.equal(snapAgent?.model, GEMINI_MODEL);
 });
 
+test("parseGeminiTranscript ignores failed tool outputs (GENERIC), user/system entries, and null error fields (New 1)", () => {
+  const todayIso = new Date(NOW * 1000).toISOString();
+  const prompt = buildGeminiPrompt("Edit test file", { agentId: "20261219-new1" });
+
+  // Failed GENERIC tool outputs, follow-up USER_INPUT, SYSTEM_MESSAGE, and DONE PLANNER_RESPONSE with error: null
+  // must never trip quota detection even when their content/error mentions 429 / RESOURCE_EXHAUSTED.
+  const falsePositiveTranscript = [
+    JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: todayIso,
+      content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+    }),
+    JSON.stringify({
+      step_index: 1,
+      type: "GENERIC",
+      status: "ERROR",
+      created_at: todayIso,
+      error: "Target not found: Error: 429 Too Many Requests: RESOURCE_EXHAUSTED",
+      content: "edit_file failed on fixture containing Quota exceeded for quota metric 'GenerateContent'",
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: "USER_INPUT",
+      status: "ERROR",
+      created_at: todayIso,
+      error: "429 Too Many Requests: RESOURCE_EXHAUSTED",
+      content: "<USER_REQUEST>\nError: 429 Too Many Requests: RESOURCE_EXHAUSTED\n</USER_REQUEST>",
+    }),
+    JSON.stringify({
+      step_index: 3,
+      type: "SYSTEM_MESSAGE",
+      status: "ERROR",
+      created_at: todayIso,
+      error: "Rate limit exceeded",
+      content: "Error: 429 Too Many Requests: RESOURCE_EXHAUSTED",
+    }),
+    JSON.stringify({
+      step_index: 4,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: todayIso,
+      error: null,
+      content: "Fixed the test for Error: 429 Too Many Requests: RESOURCE_EXHAUSTED",
+      input_tokens: 500,
+      output_tokens: 100,
+    }),
+  ].join("\n");
+
+  const parsedFalse = parseGeminiTranscript(falsePositiveTranscript, NOW);
+  assert.equal(parsedFalse.quotaError, undefined);
+
+  // syncGeminiUsage must not mark the account full for that transcript.
+  const dir = mkdtempSync(join(tmpdir(), "acr-gem-new1-"));
+  try {
+    const brainDir = join(dir, "brain");
+    const convLogs = join(brainDir, "conv-tool-err", ".system_generated", "logs");
+    mkdirSync(convLogs, { recursive: true });
+    writeFileSync(join(convLogs, "transcript.jsonl"), `${falsePositiveTranscript}\n`);
+    const usageFile = join(dir, "gemini-usage.json");
+    const limitsFile = join(dir, "gemini-limits.json");
+    const s = sess("gemini-a", { id: "20261219-new1", ts: NOW - 30 });
+    const synced = syncGeminiUsage([s], NOW, { brainDir, usageFile, limitsFile });
+    assert.equal(synced.markedFull.length, 0);
+    assert.deepEqual(loadGeminiFull(NOW, limitsFile), {});
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Genuine PLANNER_RESPONSE ERROR and standalone ERROR_MESSAGE entries still trigger quota detection.
+  const plannerErr = parseGeminiTranscript(
+    JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "ERROR",
+      created_at: todayIso,
+      error: "429 Too Many Requests: RESOURCE_EXHAUSTED",
+    }),
+    NOW,
+  );
+  assert.ok(plannerErr.quotaError);
+
+  const errorMsgEntry = parseGeminiTranscript(
+    JSON.stringify({
+      step_index: 2,
+      type: "ERROR_MESSAGE",
+      status: "DONE",
+      created_at: todayIso,
+      content: "You have exceeded your current quota, please check your plan.",
+    }),
+    NOW,
+  );
+  assert.ok(errorMsgEntry.quotaError);
+});
+
 test("gemini provider obeys local-only and no-credential rules", () => {
   const src = readFileSync(join(import.meta.dirname, "..", "src", "gemini.ts"), "utf8");
   assert.doesNotMatch(src, /agy["']?\s*,?\s*\[?["']usage/, "must never invoke agy usage over the network");

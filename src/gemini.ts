@@ -593,8 +593,10 @@ export function parseGeminiTranscript(jsonlText: string, fallbackTs = Math.floor
       }
     }
 
-    // Only inspect genuine error entries/fields for quota errors, never USER_INPUT or tool outputs.
-    const isErrorEntry = status === "ERROR" || type.includes("ERROR") || e.error !== undefined;
+    // Only inspect genuine model/API error entries for quota errors, never USER_INPUT, SYSTEM_MESSAGE, or tool outputs (GENERIC).
+    const isModelOrErrorType = type === "PLANNER_RESPONSE" || type.includes("ERROR") || type === "";
+    const hasErrorField = e.error !== undefined && e.error !== null && e.error !== "";
+    const isErrorEntry = isModelOrErrorType && (status === "ERROR" || type.includes("ERROR") || hasErrorField);
     if (isErrorEntry) {
       const parts: string[] = [];
       if (typeof e.error === "string") parts.push(e.error);
