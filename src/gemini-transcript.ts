@@ -381,7 +381,7 @@ export function geminiPendingDialog(file: string, state: string, screen?: string
 
 /**
  * How the last turn in an Antigravity transcript ended:
- * - "done" when the last meaningful entry is a DONE `PLANNER_RESPONSE` with no `tool_calls` and text content;
+ * - "done" when the last meaningful entry is a DONE `PLANNER_RESPONSE` with no `tool_calls` (even if `content` is empty);
  * - "blocked" when the last `PLANNER_RESPONSE` ended with `status: "ERROR"`;
  * - null while a turn or tool execution is still running.
  */
@@ -398,8 +398,7 @@ export function geminiLastTurnEnd(file: string): { end: "done" | "blocked"; uuid
     const at = epoch(e.created_at) ?? 0;
     if (e.status === "ERROR") return { end: "blocked", uuid: id, at, turn: id };
     const calls = Array.isArray(e.tool_calls) ? e.tool_calls : [];
-    const content = typeof e.content === "string" ? e.content.trim() : "";
-    if (e.status === "DONE" && !calls.length && content) {
+    if (e.status === "DONE" && !calls.length) {
       return { end: "done", uuid: id, at, turn: id };
     }
     return null;

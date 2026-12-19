@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { checkedState } from "../src/agent-state.ts";
-import { buildGeminiPrompt } from "../src/gemini.ts";
+import { buildGeminiPrompt, resolveGeminiNotifyOutcome } from "../src/gemini.ts";
 import {
   agyPermissionOnScreen,
   agyTurnRunningOnScreen,
@@ -283,5 +283,100 @@ test("geminiPendingDialog + dialogKeys: ask_question and permission prompts matc
     assert.equal(pPending.detail, "echo PERM-TEST");
     assert.deepEqual(dialogKeys(pPending, agyPermScreen, 1), ["1"]);
     assert.deepEqual(dialogKeys(pPending, agyPermScreen, 0), ["\x1b"]);
+  });
+});
+
+test("geminiLastTurnEnd closes silent DONE turns with empty or omitted content (New 2)", () => {
+  withTempDir((dir) => {
+    const brain = join(dir, "brain");
+
+    // Silent turn close after writing report.md (empty content, thinking only, no tool calls).
+    const silentEmpty = writeTranscript(brain, "conv-silent-empty", [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-19T19:00:00Z",
+        content: "<USER_REQUEST>\nWrite report.md and stop.\n</USER_REQUEST>",
+      },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-19T19:00:05Z",
+        tool_calls: [{ name: "write_file", args: { Path: '"/tmp/report.md"' } }],
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-19T19:00:06Z",
+        content: "Wrote /tmp/report.md",
+      },
+      {
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-19T19:00:10Z",
+        thinking: "Report is written, done.",
+        content: "",
+        tool_calls: [],
+      },
+    ]);
+    const endEmpty = geminiLastTurnEnd(silentEmpty);
+    assert.deepEqual(endEmpty, {
+      end: "done",
+      uuid: "step:3",
+      at: Math.floor(Date.parse("2026-12-19T19:00:10Z") / 1000),
+      turn: "step:3",
+    });
+    assert.equal(checkedState("working", silentEmpty, Date.now() / 1000, "gemini"), "done");
+    assert.deepEqual(
+      resolveGeminiNotifyOutcome({
+        state: "done",
+        sessionId: "20261219-silent1",
+        fullAccounts: {},
+        turnEnd: endEmpty,
+      }),
+      { action: "notify", told: "done", turn: "step:3" },
+    );
+
+    // Omitted `content` and omitted `tool_calls` with status DONE also closes the turn.
+    const silentOmitted = writeTranscript(brain, "conv-silent-omitted", [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-19T19:05:00Z",
+        content: "<USER_REQUEST>\nDone silently\n</USER_REQUEST>",
+      },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-19T19:05:02Z",
+      },
+    ]);
+    assert.equal(geminiLastTurnEnd(silentOmitted)?.end, "done");
+
+    // Still-running planner step or DONE step with pending tool_calls must NOT close the turn.
+    const stillRunning = writeTranscript(brain, "conv-still-running", [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-19T19:06:00Z",
+        content: "<USER_REQUEST>\nWorking\n</USER_REQUEST>",
+      },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "RUNNING",
+        created_at: "2026-12-19T19:06:01Z",
+        thinking: "Thinking...",
+      },
+    ]);
+    assert.equal(geminiLastTurnEnd(stillRunning), null);
+    assert.equal(checkedState("working", stillRunning, Date.now() / 1000, "gemini"), "working");
   });
 });
