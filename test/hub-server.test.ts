@@ -97,7 +97,33 @@ const server = createHubServer({
             answerable: true,
           },
         }
-      : undefined,
+      : id === "20261219-a1b2c3"
+        ? {
+            id,
+            title: "Audit Gemini",
+            project: "le-hub",
+            account: "gemini-marketing",
+            model: "gemini-4-neon-high",
+            provider: "gemini" as const,
+            state: "waiting",
+            messages: [
+              { role: "user" as const, text: "Vérifie le badge", at: 10 },
+              { role: "assistant" as const, text: "Badge vérifié.", at: 20 },
+            ],
+            pending: {
+              kind: "question" as const,
+              id: "step:6:0",
+              at: 25,
+              header: "",
+              question: "Couleur ?",
+              options: [
+                { label: "Rouge", description: "" },
+                { label: "Bleu", description: "" },
+              ],
+              answerable: true,
+            },
+          }
+        : undefined,
   journal: async () => journalData,
   markRead: (id) => {
     if (id === "q-ffffff") throw new HubError(404, "message inconnu");
@@ -551,4 +577,25 @@ test("read: an information opened on the phone; 400 bad id, 404 unknown, 409 a q
   assert.equal((await call("POST", "/v1/approvals/nope/read")).status, 400);
   assert.equal((await call("POST", "/v1/approvals/q-ffffff/read")).status, 404);
   assert.equal((await call("POST", "/v1/approvals/q-abc123/read")).status, 409);
+});
+
+test("gemini worker parity: GET /v1/agents/{id}, POST /v1/missions to session id, and POST /choose", async () => {
+  const detail = await call("GET", "/v1/agents/20261219-a1b2c3");
+  assert.equal(detail.status, 200);
+  assert.equal(detail.json.provider, "gemini");
+  assert.equal(detail.json.model, "gemini-4-neon-high");
+  assert.equal((detail.json.messages as unknown[]).length, 2);
+  assert.equal((detail.json.pending as { id: string }).id, "step:6:0");
+
+  const sent = await call("POST", "/v1/missions", {
+    requestId: "0e0f2b3c-1111-4222-8333-944455559999",
+    target: "20261219-a1b2c3",
+    text: "Continue avec Bleu",
+  });
+  assert.equal(sent.status, 200);
+  assert.equal(typed.at(-1), "20261219-a1b2c3: Continue avec Bleu");
+
+  const chosen = await call("POST", "/v1/agents/20261219-a1b2c3/choose", { pending: "step:6:0", choice: 2 });
+  assert.equal(chosen.status, 200);
+  assert.equal(pressed.at(-1), "20261219-a1b2c3:step:6:0:2");
 });

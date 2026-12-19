@@ -36,6 +36,7 @@ import { type ApnsConfig, apnsJwt, lineToPem, pemToLine, sendApns } from "./apns
 import { answerApproval, loadApprovals, oneLine, readInfo, updateApprovals } from "./approvals.ts";
 import { type FableWeek, fableReplies, readSeen, tallyFable } from "./fable.ts";
 import { knownTerminals } from "./facts.ts";
+import { geminiActivityLine, geminiLastMessages, geminiOpenCall, geminiPendingDialog } from "./gemini-transcript.ts";
 import {
   type ActivityKind,
   type ActivityToken,
@@ -245,11 +246,54 @@ async function countFable(accounts: { id: string; sevenReset: number | null }[])
   return tallyFable(await fableReplies(projectsDir(), from), seen, weekStart, new Map());
 }
 
+// Non-blocking screen read for a live Gemini agent whose transcript ends on an unanswered tool
+// call (to detect `agy`'s live permission prompt without blocking the hub's event loop).
+const screenCache = new Map<string, { at: number; tail: string[] }>();
+async function readScreenAsync(handle: string): Promise<string[] | undefined> {
+  const hit = screenCache.get(handle);
+  if (hit && Date.now() - hit.at < 2000) return hit.tail;
+  try {
+    const { stdout } = await run("orca", ["terminal", "read", "--terminal", handle, "--screen", "--json"], { timeout: 2000 });
+    const parsed = JSON.parse(stdout) as { result?: { terminal?: { tail?: unknown } } };
+    const tail = Array.isArray(parsed.result?.terminal?.tail) ? (parsed.result.terminal.tail as string[]) : [];
+    screenCache.set(handle, { at: Date.now(), tail });
+    return tail;
+  } catch {
+    return undefined;
+  }
+}
+
 async function buildSnapshot(): Promise<HubSnapshot> {
   const s = await currentSnapshot();
   const sessions = new Map(readSessions().map((x) => [x.id, x]));
   const weeks = fableWeeks(s.accounts.filter((a) => a.provider !== "gemini"));
   const limits = readLimitsCache(); // read before Fable launches only (AGENTS.md): shown with their time
+  const agents = await Promise.all(
+    s.agents.map(async (a) => {
+      const sess = sessions.get(a.id);
+      const live = !!sess && LIVE_STATES.includes(a.state);
+      const f = live ? safe(() => agentTranscript(sess), undefined) : undefined;
+      if (sess?.provider === "gemini") {
+        let screen: string[] | undefined;
+        if (f && sess.terminal) {
+          const open = safe(() => geminiOpenCall(f), null);
+          if (open && open.rawName !== "ask_question") screen = await readScreenAsync(sess.terminal);
+        }
+        const pending = f ? safe(() => geminiPendingDialog(f, a.state, screen), null) : null;
+        return {
+          ...a,
+          state: pending && a.state !== "waiting" ? "waiting" : a.state,
+          activity: f ? safe(() => geminiActivityLine(f), null) : null,
+          pending,
+        };
+      }
+      return {
+        ...a,
+        activity: f ? safe(() => activityLine(f), null) : null,
+        pending: f ? safe(() => pendingDialog(f, a.state), null) : null,
+      };
+    }),
+  );
   return {
     ...s,
     accounts: s.accounts.map((a) =>
@@ -271,16 +315,7 @@ async function buildSnapshot(): Promise<HubSnapshot> {
         pending: f ? safe(() => pendingDialog(f, o.state), null) : null,
       };
     }),
-    agents: s.agents.map((a) => {
-      const sess = sessions.get(a.id);
-      const f =
-        sess && sess.provider !== "gemini" && LIVE_STATES.includes(a.state) ? safe(() => agentTranscript(sess), undefined) : undefined;
-      return {
-        ...a,
-        activity: f ? safe(() => activityLine(f), null) : null,
-        pending: f ? safe(() => pendingDialog(f, a.state), null) : null,
-      };
-    }),
+    agents,
   };
 }
 
@@ -305,7 +340,9 @@ async function agent(id: string): Promise<AgentDetail | undefined> {
   }
   const sess = readSessions().find((x) => x.id === id);
   if (!sess) return undefined;
-  const f = sess.provider === "gemini" ? undefined : agentTranscript(sess);
+  const f = safe(() => agentTranscript(sess), undefined);
+  const messages = f ? (sess.provider === "gemini" ? safe(() => geminiLastMessages(f), []) : safe(() => lastMessages(f), [])) : [];
+  const snapAgent = snap.agents.find((x) => x.id === id);
   return {
     id,
     title: sess.task,
@@ -313,9 +350,9 @@ async function agent(id: string): Promise<AgentDetail | undefined> {
     account: sess.account,
     model: sess.model,
     provider: sess.provider ?? "claude",
-    state: snap.agents.find((x) => x.id === id)?.state ?? "ended",
-    messages: f ? lastMessages(f) : [],
-    pending: snap.agents.find((x) => x.id === id)?.pending ?? null,
+    state: snapAgent?.state ?? "ended",
+    messages,
+    pending: snapAgent?.pending ?? null,
   };
 }
 
@@ -469,8 +506,9 @@ function uploadPath(id: string): string | undefined {
 }
 
 function mission(target: string, text: string): string {
-  const { known, terminal } = missionTerminal(target);
-  if (!known) throw new HubError(404, `orchestrateur ${target} inconnu`);
+  const { known, terminal, isAgent } = missionTerminal(target);
+  if (!known)
+    throw new HubError(404, isAgent || /^\d{8}-[0-9a-f]{6}$/.test(target) ? `agent ${target} inconnu` : `orchestrateur ${target} inconnu`);
   const live = knownTerminals();
   if (!terminal || (live?.length && !live.includes(terminal))) throw new HubError(409, `${target} n'est pas lancé : mission non transmise`);
   changed();

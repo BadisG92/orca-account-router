@@ -4,8 +4,10 @@
 // The transcript says when the turn closed. Shared by `acr snapshot` and Le Hub.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { findGeminiTranscript, geminiLastTurnEnd } from "./gemini-transcript.ts";
 import { DATA, HOME, loadConfig } from "./store.ts";
 import { backgroundRunning, findByPrompt, findBySessionId, turnEnd } from "./transcript.ts";
+import type { Provider } from "./types.ts";
 
 /** Session history, shared by every account folder (Orca symlinks it). */
 export function projectsDir(): string {
@@ -18,14 +20,20 @@ export function projectsDir(): string {
 const transcriptOf = new Map<string, string>();
 const missAt = new Map<string, number>();
 
-export function agentTranscript(s: { id: string; ts: number; cwd?: string }): string | undefined {
+export function agentTranscript(s: { id: string; ts: number; cwd?: string; provider?: Provider }): string | undefined {
   const hit = transcriptOf.get(s.id);
   if (hit) return hit;
   const t = Date.now() / 1000;
   if ((missAt.get(s.id) ?? 0) > t - 60) return undefined;
-  const promptFile = join(DATA, "prompts", `${s.id}.md`);
-  const prompt = existsSync(promptFile) ? readFileSync(promptFile, "utf8") : "";
-  const f = prompt ? findByPrompt(projectsDir(), s.ts, prompt, { cwd: s.cwd, claimed: new Set(transcriptOf.values()) }) : undefined;
+  const claimed = new Set(transcriptOf.values());
+  let f: string | undefined;
+  if (s.provider === "gemini") {
+    f = findGeminiTranscript(s, { claimed });
+  } else {
+    const promptFile = join(DATA, "prompts", `${s.id}.md`);
+    const prompt = existsSync(promptFile) ? readFileSync(promptFile, "utf8") : "";
+    f = prompt ? findByPrompt(projectsDir(), s.ts, prompt, { cwd: s.cwd, claimed }) : undefined;
+  }
   if (f) transcriptOf.set(s.id, f);
   else missAt.set(s.id, t);
   return f;
@@ -42,9 +50,12 @@ export function orchTranscript(o: { sessionId: string }): string | undefined {
  * "background": not done, Claude Code resumes by itself when they report (Le Hub counts it among
  * the working agents, with its own colour).
  */
-export function checkedState(state: string, transcript: string | undefined, now = Date.now() / 1000): string {
+export function checkedState(state: string, transcript: string | undefined, now = Date.now() / 1000, provider?: Provider): string {
   if (state !== "working" || !transcript) return state;
   try {
+    if (provider === "gemini") {
+      return geminiLastTurnEnd(transcript)?.end ?? state;
+    }
     const end = turnEnd(transcript);
     if (end === "done" && backgroundRunning(transcript, now).length) return "background";
     return end ?? state;
@@ -59,7 +70,7 @@ export function checkedState(state: string, transcript: string | undefined, now 
  */
 export function checkStates<
   S extends {
-    agents: { id: string; state: string }[];
+    agents: { id: string; state: string; provider?: Provider }[];
     orchestrators: { project: string; running: boolean; state: string }[];
   },
 >(snap: S, agentFile: (id: string) => string | undefined, orchFile: (name: string) => string | undefined): S {
@@ -79,6 +90,8 @@ export function checkStates<
             state: checkedState(
               a.state,
               safe(() => agentFile(a.id)),
+              undefined,
+              a.provider,
             ),
           }
         : a,

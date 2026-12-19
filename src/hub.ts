@@ -182,22 +182,23 @@ export function dialogKeys(p: Pending, screen: string[], choice: number): string
   if (p.kind === "question") {
     const squash = (t: string) => t.replace(/\s+/g, "");
     const all = squash(lines.join(""));
-    const first = lines.some((l) => /^\s*(❯\s*)?1\.\s/.test(l));
+    // Claude Code marks the cursor with `❯`, Antigravity CLI (`agy`) with `>`.
+    const first = lines.some((l) => /^\s*([❯>]\s*)?1\.\s/.test(l));
     const shown = first && all.includes(squash(p.question).slice(0, 40)) && all.includes(squash(p.options[0]?.label ?? "").slice(0, 30));
     return shown ? [choice === 0 ? "\x1b" : String(choice)] : null;
   }
   let ask = -1;
   lines.forEach((l, i) => {
-    if (/Do you want to /.test(l)) ask = i;
+    if (/Do you want to |Requesting permission for:|Run this command\?|Allow (?:this |once)?.*\?/i.test(l)) ask = i;
   });
   if (ask < 0) return null;
   const opts: { cursor: boolean; n?: string; label: string }[] = [];
   for (const l of lines.slice(ask + 1)) {
-    if (/Esc to cancel|Tab to amend|ctrl\+/.test(l)) break;
-    const m = /^\s*(❯)?\s*(?:(\d+)\.\s+)?(\S.*?)\s*$/.exec(l);
+    if (/Esc to cancel|Tab to amend|↑\/↓ Navigate|ctrl\+/i.test(l)) break;
+    const m = /^\s*([❯>])?\s*(?:(\d+)\.\s+)?(\S.*?)\s*$/.exec(l);
     if (m) opts.push({ cursor: !!m[1], n: m[2], label: m[3] });
   }
-  const yes = opts.findIndex((o) => /^Yes\b/.test(o.label));
+  const yes = opts.findIndex((o) => /^Yes\b/i.test(o.label));
   if (yes < 0) return null;
   if (choice === 0) return ["\x1b"];
   const o = opts[yes];

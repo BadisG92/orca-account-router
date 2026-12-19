@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { pidAlive } from "./admission.ts";
 import { withLock } from "./approvals.ts";
+import { unwrapUserRequest } from "./gemini-transcript.ts";
 import { CHILD_LANGUAGE, orca, savePrompt, shq } from "./launch.ts";
 import { COST_5H, matchesProject } from "./pick.ts";
 import { DATA, HOME, writeAtomic } from "./store.ts";
@@ -503,9 +504,7 @@ export interface ParsedGeminiTranscript {
 }
 
 function stripUserRequestWrapper(content: string): string {
-  const trimmed = content.trim();
-  const m = /^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>$/.exec(trimmed);
-  return (m ? m[1] : trimmed).trim();
+  return unwrapUserRequest(content);
 }
 
 function parseIsoEpoch(ts: unknown): number | undefined {

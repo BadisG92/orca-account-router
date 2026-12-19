@@ -78,6 +78,7 @@ import {
   syncGeminiUsage,
   validateGeminiEffort,
 } from "./gemini.ts";
+import { AGY_BRAIN_DIR, agyTurnRunningOnScreen, findGeminiTranscript, geminiLastMessages, geminiLastTurnEnd } from "./gemini-transcript.ts";
 import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.ts";
 import { hubCommand } from "./hub-cli.ts";
 import {
@@ -1200,23 +1201,29 @@ function notifyAgentParent(): Record<string, unknown> {
           reason: hits[0]?.reason ?? synced.markedFull[0]?.reason,
         });
       }
+      transcript ??= findGeminiTranscript(session);
+      if (transcript) {
+        const end = geminiLastTurnEnd(transcript);
+        if (end) turn = end.turn;
+      }
     } catch {
       // best-effort Gemini usage/quota check
     }
   }
-  return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told)) };
+  return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told, session.provider)) };
 }
 
 /** What the orchestrator is told along with a turn end read from the transcript: last lines, background tasks. */
-function transcriptReport(file: string | undefined, told: string): { report?: string; background?: string[] } {
+function transcriptReport(file: string | undefined, told: string, provider?: Provider): { report?: string; background?: string[] } {
   if (!file) return {};
   let report: string | undefined;
   try {
-    report = lastMessages(file, 10).findLast((m) => m.role === "assistant")?.text;
+    const msgs = provider === "gemini" ? geminiLastMessages(file, 10) : lastMessages(file, 10);
+    report = msgs.findLast((m) => m.role === "assistant")?.text;
   } catch {
     // unreadable: no lines
   }
-  return { report, background: told === "done" ? safeList(() => backgroundRunning(file)) : [] };
+  return { report, background: told === "done" && provider !== "gemini" ? safeList(() => backgroundRunning(file)) : [] };
 }
 
 /**
@@ -1268,11 +1275,11 @@ function catchMissedTurnEnds(): void {
   const live = liveTerminals();
   const t = now();
   for (const s of readSessions()) {
-    if (s.provider === "gemini") continue;
     if (s.mode !== "terminal" || !s.terminal || !live.has(s.terminal) || s.ts < t - 48 * 3600) continue;
     if (!["working", "done"].includes(states[s.id]?.state ?? "working")) continue;
-    const file = findTranscript(s, undefined);
-    const end = file ? lastTurnEnd(file) : null;
+    const isGemini = s.provider === "gemini";
+    const file = isGemini ? findGeminiTranscript(s) : findTranscript(s, undefined);
+    const end = file ? (isGemini ? geminiLastTurnEnd(file) : lastTurnEnd(file)) : null;
     if (!end || end.at < t - 1800) continue;
     let tail: string[];
     try {
@@ -1280,10 +1287,10 @@ function catchMissedTurnEnds(): void {
     } catch {
       continue; // unreadable now: next tick
     }
-    if (!tail.length || turnRunningOnScreen(tail)) continue;
-    const extra = transcriptReport(file, end.end);
+    if (!tail.length || (isGemini ? agyTurnRunningOnScreen(tail) : turnRunningOnScreen(tail))) continue;
+    const extra = transcriptReport(file, end.end, s.provider);
     // Its background tasks (shell, monitor) may only show on screen: the message says it is not finished.
-    if (end.end === "done" && !extra.background?.length && backgroundOnScreen(tail)) extra.background = ["visibles à l'écran"];
+    if (!isGemini && end.end === "done" && !extra.background?.length && backgroundOnScreen(tail)) extra.background = ["visibles à l'écran"];
     logNotify({
       source: "tick",
       state: "working",
@@ -1334,18 +1341,31 @@ function cmdWorkerHook(): void {
   if (!session) return;
   let h: {
     transcript_path?: string;
+    conversationId?: string;
     last_assistant_message?: string;
     background_tasks?: unknown[];
     notification_type?: string;
     message?: string;
-  };
+  } = {};
   try {
-    h = JSON.parse(readFileSync(saved, "utf8"));
+    const raw = readFileSync(saved, "utf8").trim();
+    if (raw) h = JSON.parse(raw);
   } catch {
-    return;
+    if (session.provider !== "gemini") return;
   }
+  const isGemini = session.provider === "gemini";
+  const agyConvFile =
+    isGemini && typeof h.conversationId === "string" && /^[\w-]+$/.test(h.conversationId)
+      ? join(process.env.ACR_AGY_BRAIN ?? AGY_BRAIN_DIR, h.conversationId, ".system_generated", "logs", "transcript.jsonl")
+      : undefined;
   const file =
-    typeof h.transcript_path === "string" && existsSync(h.transcript_path) ? h.transcript_path : findTranscript(session, undefined);
+    typeof h.transcript_path === "string" && existsSync(h.transcript_path)
+      ? h.transcript_path
+      : agyConvFile && existsSync(agyConvFile)
+        ? agyConvFile
+        : isGemini
+          ? findGeminiTranscript(session)
+          : findTranscript(session, undefined);
   if (event === "notification") {
     // A permission or a question dialog waits in its terminal (an idle reminder is not news).
     if (h.notification_type === "idle_prompt" || h.notification_type === "auth_success") return;
@@ -1359,19 +1379,21 @@ function cmdWorkerHook(): void {
     return;
   }
   // Stop: told once per end of turn, unless a new turn started meanwhile (its own Stop will tell).
-  const end = file ? lastTurnEnd(file) : null;
+  const end = file ? (isGemini ? geminiLastTurnEnd(file) : lastTurnEnd(file)) : null;
   if (!end) {
     logNotify({ source: "hook", state: "done", matched: id, outcome: "skipped: a new turn started" });
     return;
   }
-  const background = end.end === "done" ? (h.background_tasks ?? []).map(taskLabel) : [];
+  const background = !isGemini && end.end === "done" ? (h.background_tasks ?? []).map(taskLabel) : [];
   // With background tasks it is not finished: kept working (the snapshot shows it "background").
   writeAgentState(session.id, end.end === "blocked" ? "blocked" : background.length ? "working" : "done", now());
+  const report =
+    h.last_assistant_message ?? (isGemini && file ? geminiLastMessages(file, 5).findLast((m) => m.role === "assistant")?.text : undefined);
   logNotify({
     source: "hook",
     state: "done",
     matched: id,
-    ...reportTurnEnd(session, end.end, file, end.turn, { report: h.last_assistant_message, background }),
+    ...reportTurnEnd(session, end.end, file, end.turn, { report, background }),
   });
 }
 

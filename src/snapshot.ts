@@ -342,13 +342,13 @@ export async function currentSnapshot(): Promise<Snapshot> {
     geminiUsageToday,
     geminiFull,
   );
-  // Orca can miss the end of a turn: a "working" Claude agent whose transcript closed its turn is shown done.
+  // Orca can miss the end of a turn: a "working" agent whose transcript closed its turn is shown done.
   const byId = new Map(sessions.map((x) => [x.id, x]));
   const snap = checkStates(
     built,
     (id) => {
       const s = byId.get(id);
-      return s && s.provider !== "gemini" ? agentTranscript(s) : undefined;
+      return s ? agentTranscript(s) : undefined;
     },
     (name) => {
       const o = orchestrators.find((x) => x.name === name);

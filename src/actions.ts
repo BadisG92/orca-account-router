@@ -16,6 +16,8 @@ import {
 import { missionText } from "./hud.ts";
 import { liveTerminals, orca } from "./launch.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
+import { readSessions } from "./store.ts";
+import type { Provider } from "./types.ts";
 
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -67,15 +69,18 @@ export function applyAnswer(id: string, answer: string, by: Answerer): string {
   return typed.includes(a.terminal) ? `réponse transmise à ${a.project}` : `réponse transmise à l'orchestrateur de ${a.project}`;
 }
 
-/** Terminal of a mission target: "jarvis" / "friday" (roles.json) or an orchestrator's name. */
-export function missionTerminal(target: string): { known: boolean; terminal?: string } {
+/** Terminal of a mission target: "jarvis" / "friday" (roles.json), an orchestrator's name, or a worker session id. */
+export function missionTerminal(target: string): { known: boolean; terminal?: string; provider?: Provider; isAgent?: boolean } {
   const roles = loadRoles();
   if (target === "jarvis" || target === "friday") {
     const t = roles[target] ?? loadOrchestrators().find((o) => o.name === target)?.terminal;
-    return { known: true, terminal: t };
+    return { known: true, terminal: t, provider: "claude" };
   }
   const o = loadOrchestrators().find((x) => x.name === target);
-  return { known: !!o, terminal: o?.terminal };
+  if (o) return { known: true, terminal: o.terminal, provider: "claude" };
+  const s = readSessions().findLast((x) => x.id === target && x.mode === "terminal");
+  if (s) return { known: true, terminal: s.terminal, provider: s.provider ?? "claude", isAgent: true };
+  return { known: false };
 }
 
 /** Type "[HUD] Mission de Badis : …" into the target's terminal. Throws (French) when it cannot. */

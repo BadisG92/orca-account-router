@@ -134,43 +134,53 @@ export function toolPhrase({ name, input }: ToolCall): string {
   const desc = str(input.description);
   switch (name) {
     case "Bash":
+    case "run_command":
       return bashPhrase(str(input.command), desc);
     case "Read":
+    case "read_file":
       return file ? `Lit ${file}` : "Lit un fichier";
     case "Edit":
     case "MultiEdit":
     case "NotebookEdit":
+    case "edit_file":
       return file ? `Modifie ${file}` : "Modifie un fichier";
     case "Write":
+    case "write_file":
       return file ? `Écrit ${file}` : "Écrit un fichier";
     case "Grep":
     case "Glob":
       return "Cherche dans le code";
     case "WebSearch":
+    case "search_web":
       return str(input.query) ? `Cherche sur le web : ${str(input.query)}` : "Cherche sur le web";
     case "WebFetch":
       return "Lit une page web";
     case "Agent":
     case "Task":
+    case "invoke_subagent":
       return desc ? `Confie à un sous-agent : ${desc}` : "Confie une tâche à un sous-agent";
     case "TodoWrite":
     case "TaskCreate":
     case "TaskUpdate":
+    case "update_steps":
       return "Met à jour sa liste de tâches";
     case "SendUserFile":
       return "T'envoie un fichier";
     case "AskUserQuestion":
+    case "ask_question":
       return "Te pose une question";
     case "Skill":
       return str(input.skill) ? `Suit la méthode ${str(input.skill)}` : "Suit une méthode";
     case "ToolSearch":
       return "Prépare un outil";
     case "SendMessage":
-    case "SendToProject": {
+    case "SendToProject":
+    case "send_message": {
       const to = str(input.to).replace(/-[a-z0-9]{2,4}$/, "");
       return to ? `Écrit à ${to}` : "Écrit à une autre session";
     }
     case "ListAgents":
+    case "manage_task":
       return "Regarde quelles sessions tournent";
     default: {
       const mcp = /^mcp__(.+?)__(.*)$/.exec(name);
@@ -293,7 +303,7 @@ export function openCall(file: string): { call: ToolCall; id: string; at: number
   return null;
 }
 
-const callDetail = ({ input }: ToolCall) =>
+export const callDetail = ({ input }: ToolCall) =>
   (
     str(input.command) ||
     str(input.file_path) ||
