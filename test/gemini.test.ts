@@ -30,6 +30,7 @@ import {
   pickGemini,
   recordGeminiTokens,
   registerRunningGemini,
+  resolveGeminiNotifyOutcome,
   resolveModel,
   resolveWorktreePath,
   syncGeminiUsage,
@@ -658,6 +659,115 @@ test("quota / rate-limit error detection marks account full until local midnight
     const fullNow = loadGeminiFull(NOW, limitsFile);
     assert.ok(fullNow["gemini-a"]);
     assert.ok(fullNow["gemini-b"]);
+
+    // Finding 2: TUI screen false positives (commit logs, code, diffs, prose) must NEVER trip quota detection,
+    // and --keep-open terminals from yesterday must NEVER re-block a freshly reset account after midnight.
+    assert.equal(
+      detectGeminiQuotaError(
+        [
+          "4bec66f feat(gemini): mark rate-limited accounts full until midnight",
+          "  // when rate-limited, skip account",
+          "> Check RESOURCE_EXHAUSTED handling in src/gemini.ts",
+          '+  const msg = "Error: 429 Too Many Requests: RESOURCE_EXHAUSTED";',
+        ].join("\n"),
+        { screen: true },
+      ),
+      undefined,
+    );
+    const postMidnight = midnight + 300;
+    const yesterdaySess = sess("gemini-a", { id: "20261218-old1", terminal: "term_old", ts: NOW - 120 });
+    const postMidnightHits = checkGeminiTerminalQuotaErrors(
+      [yesterdaySess],
+      new Set(["term_old"]),
+      postMidnight,
+      () => ["Error: 429 Too Many Requests: RESOURCE_EXHAUSTED"],
+      limitsFile,
+    );
+    assert.equal(postMidnightHits.length, 0, "yesterday's --keep-open terminal must not re-block today's fresh quota");
+    // Repeated check on an account already full today returns no duplicate hit.
+    const repeatHits = checkGeminiTerminalQuotaErrors(
+      [termSess],
+      new Set(["term_q1"]),
+      NOW + 300,
+      () => ["Error: 429 Too Many Requests: RESOURCE_EXHAUSTED"],
+      limitsFile,
+    );
+    assert.equal(repeatHits.length, 0);
+
+    // Finding 6: prompt fallback matches real agy transcripts carrying trailing <ADDITIONAL_METADATA> without Agent ID.
+    const promptsDir = join(dir, "prompts");
+    mkdirSync(promptsDir, { recursive: true });
+    const legacyPrompt = "Analyse le module de facturation sans modifier aucun fichier.";
+    const legacySess = sess("gemini-c", { id: "20261219-leg1", ts: NOW - 30 });
+    writeFileSync(join(promptsDir, `${legacySess.id}.md`), `${legacyPrompt}\n`);
+    const legacyLogs = join(brainDir, "conv-legacy", ".system_generated", "logs");
+    mkdirSync(legacyLogs, { recursive: true });
+    writeFileSync(
+      join(legacyLogs, "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date((NOW - 25) * 1000).toISOString(),
+          content: `<USER_REQUEST>\n${legacyPrompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-19.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nModel\n</USER_SETTINGS_CHANGE>`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: new Date((NOW - 20) * 1000).toISOString(),
+          input_tokens: 1200,
+          cache_read_tokens: 800,
+          output_tokens: 150,
+          content: "OK",
+        }),
+      ].join("\n")}\n`,
+    );
+
+    // Finding 7: unmatched non-acr conversations are recorded in `ignored` and skipped on subsequent syncs.
+    const manualLogs = join(brainDir, "conv-manual", ".system_generated", "logs");
+    mkdirSync(manualLogs, { recursive: true });
+    writeFileSync(
+      join(manualLogs, "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(NOW * 1000).toISOString(),
+        content: "<USER_REQUEST>\nStandalone manual chat\n</USER_REQUEST>",
+      })}\n`,
+    );
+    const synced2 = syncGeminiUsage([logSess, legacySess], NOW, { brainDir, promptsDir, usageFile, limitsFile });
+    assert.equal(geminiTokensTodayMap(synced2.usage, NOW)["gemini-c"], 2150);
+    assert.ok(synced2.usage.ignored?.["conv-manual"], "unmatched non-acr conversation must be cached in ignored");
+    assert.equal(synced2.usage.ignored?.["conv-legacy"], undefined);
+
+    // Finding 8: resolveGeminiNotifyOutcome skips premature "done" when turn is still open, and preserves "blocked"
+    // when refresh-facts already marked the account full for this session.
+    assert.deepEqual(
+      resolveGeminiNotifyOutcome({
+        state: "done",
+        sessionId: "20261219-open1",
+        fullAccounts: {},
+        turnEnd: null,
+      }),
+      { action: "skip", reason: "skipped: turn not closed in the transcript" },
+    );
+    assert.deepEqual(
+      resolveGeminiNotifyOutcome({
+        state: "done",
+        sessionId: "20261219-log1",
+        fullAccounts: fullNow,
+        turnEnd: { end: "done", turn: "step:4" },
+      }),
+      {
+        action: "notify",
+        told: "blocked",
+        turn: "step:4",
+        quotaReason: "Quota exceeded for quota metric 'GenerateContent'",
+      },
+    );
 
     const picked = pickGemini(accounts, [], new Set(), { project: `${HOME}/Projects/app`, size: "m", fullAccounts: fullNow }, NOW, HOME);
     assert.equal(picked.ok, true);

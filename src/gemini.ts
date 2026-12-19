@@ -66,6 +66,8 @@ export interface GeminiUsageStore {
   version: 1;
   sources: Record<string, GeminiUsageSource>; // keyed by "session:<id>" so syncing is idempotent
   daily: Record<string, Record<string, GeminiTokenCounts>>; // accountId -> local YYYY-MM-DD -> counts
+  /** Non-acr conversations already inspected so unchanged files are skipped on O(1) stat (Finding 7). */
+  ignored?: Record<string, { mtimeMs: number; size: number }>;
 }
 
 export interface GeminiFullMark {
@@ -394,30 +396,37 @@ export function geminiUsageLabel(tokensToday: number): string {
 }
 
 // Patterns for genuine Gemini / Antigravity quota or rate-limit errors.
-// Kept specific so ordinary docs/code mentioning the word "quota" or number 429 never false-trigger.
+// Kept specific so ordinary docs, commit messages ("mark rate-limited accounts"), diffs or code never false-trigger.
 const ANSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[a-zA-Z]`, "g");
 const GEMINI_QUOTA_PATTERNS: readonly RegExp[] = [
   /\bRESOURCE_EXHAUSTED\b/,
   /\b(?:http|status|code|error)\s*[:(]?\s*429\b/i,
   /\b429\s+too\s+many\s+requests\b/i,
-  /\btoo\s+many\s+requests\b/i,
   /\bquota\s+(?:exceeded|exhausted|depleted|limit\s+(?:reached|exceeded))\b/i,
   /\bexceeded\s+(?:your|the)\s+(?:current\s+|daily\s+)?quota\b/i,
-  /\bout\s+of\s+quota\b/i,
-  /\brate[\s-]limit(?:ed|\s+(?:exceeded|reached|hit))\b/i,
+  /\brate[\s-]limit(?:ing)?\s+(?:exceeded|reached|hit)\b/i,
   /\b(?:hit|reached)\s+(?:your|the)\s+(?:daily\s+)?(?:rate|usage|quota)\s+limit\b/i,
   /\b(?:daily|account)\s+(?:quota|usage)\s+limit\s+(?:reached|exceeded)\b/i,
 ];
+// On a TUI screen, briefs, diffs, git logs, tables and code snippets appear verbatim: skip those lines
+// and require an error/status-shaped line so prose or code mentioning quota strings never trips the block.
+const SCREEN_SKIP_LINE =
+  /^\s*(?:[>❯│|+\-#•●○]|\/\/|\/\*|\*|[0-9a-f]{7,40}\s|(?:const|let|var|function|return|import|export|assert\.|test\())/;
+const SCREEN_ERROR_LEAD =
+  /^(?:error|err|fatal|failed|api error|rpc error|status|http|⚠|✗|✖|×|you(?:'ve| have)\s+(?:exceeded|hit|reached)|rate[\s-]limit\s+(?:exceeded|reached|hit)|quota\s+(?:exceeded|exhausted|depleted)|daily\s+(?:quota|usage)\s+limit)\b/i;
 
 /**
  * Detect a quota / rate-limit error in a Gemini worker's terminal output, headless stderr/stdout,
- * or log text. Returns the short matching line (<= 120 chars), or undefined when none is found.
+ * or log text. When `opts.screen` is true (scanning a live TUI screen), skips prompt/diff/code/git
+ * lines and requires an error-shaped line to avoid false positives (Finding 2).
  */
-export function detectGeminiQuotaError(text: string): string | undefined {
+export function detectGeminiQuotaError(text: string, opts: { screen?: boolean } = {}): string | undefined {
   const clean = text.replace(ANSI_RE, "");
   for (const rawLine of clean.split(/\r?\n/)) {
+    if (opts.screen && SCREEN_SKIP_LINE.test(rawLine)) continue;
     const line = rawLine.trim().replace(/\s+/g, " ");
     if (!line) continue;
+    if (opts.screen && !SCREEN_ERROR_LEAD.test(line)) continue;
     for (const re of GEMINI_QUOTA_PATTERNS) {
       if (re.test(line)) return line.slice(0, 120);
     }
@@ -611,7 +620,7 @@ export function parseGeminiTranscript(jsonlText: string, fallbackTs = Math.floor
 }
 
 function emptyUsageStore(): GeminiUsageStore {
-  return { version: 1, sources: {}, daily: {} };
+  return { version: 1, sources: {}, daily: {}, ignored: {} };
 }
 
 function recomputeDaily(sources: Record<string, GeminiUsageSource>, cutoffDay: string): Record<string, Record<string, GeminiTokenCounts>> {
@@ -635,6 +644,7 @@ export function loadGeminiUsage(file = USAGE_FILE): GeminiUsageStore {
       version: 1,
       sources: parsed.sources && typeof parsed.sources === "object" ? parsed.sources : {},
       daily: parsed.daily && typeof parsed.daily === "object" ? parsed.daily : {},
+      ignored: parsed.ignored && typeof parsed.ignored === "object" ? parsed.ignored : {},
     };
   } catch {
     return emptyUsageStore();
@@ -756,10 +766,12 @@ export function syncGeminiUsage(
     return text;
   };
 
-  // Cache by conversation id too so unmatched non-acr conversations are not re-read every tick.
+  // Cache by conversation id too so unmatched non-acr conversations are not re-read every tick (Finding 7).
   const cutoffSec = nowSec - USAGE_RETENTION_DAYS * 86400;
   const cutoffDay = localDateKey(cutoffSec);
   const updates = new Map<string, GeminiUsageSource>();
+  const ignoredUpdates = new Map<string, { mtimeMs: number; size: number }>();
+  const matchedConvs = new Set<string>();
 
   let dirs: string[];
   try {
@@ -779,9 +791,11 @@ export function syncGeminiUsage(
     }
     if (st.mtimeMs / 1000 < cutoffSec || st.size === 0) continue;
 
-    // Fast path: already matched to a session and unchanged on disk.
+    // Fast path: already matched to a session or previously ruled out as non-acr, and unchanged on disk.
     const cached = Object.values(store.sources).find((v) => v.convId === convId && v.mtimeMs === st.mtimeMs && v.size === st.size);
     if (cached) continue;
+    const ignored = store.ignored?.[convId];
+    if (ignored && ignored.mtimeMs === st.mtimeMs && ignored.size === st.size) continue;
 
     let text: string;
     try {
@@ -793,9 +807,18 @@ export function syncGeminiUsage(
     let matched: Session | undefined = parsed.agentId ? byId.get(parsed.agentId) : undefined;
     if (!matched && parsed.firstUserPrompt) {
       const refAt = parsed.firstUserAt ?? Math.floor(st.mtimeMs / 1000);
-      matched = geminiSessions.find((s) => Math.abs(s.ts - refAt) <= 900 && savedPrompt(s.id) === parsed.firstUserPrompt);
+      const fp = parsed.firstUserPrompt;
+      matched = geminiSessions.find((s) => {
+        if (Math.abs(s.ts - refAt) > 900) return false;
+        const saved = savedPrompt(s.id);
+        return saved === fp || (fp.length >= 200 && !!saved?.startsWith(fp));
+      });
     }
-    if (!matched) continue;
+    if (!matched) {
+      ignoredUpdates.set(convId, { mtimeMs: st.mtimeMs, size: st.size });
+      continue;
+    }
+    matchedConvs.add(convId);
 
     const sourceId = `session:${matched.id}`;
     const prev = store.sources[sourceId];
@@ -814,13 +837,19 @@ export function syncGeminiUsage(
     }
   }
 
-  if (!updates.size) return { usage: store, markedFull };
+  if (!updates.size && !ignoredUpdates.size) return { usage: store, markedFull };
 
   mkdirSync(dirname(usageFile), { recursive: true, mode: 0o700 });
   const updated =
     withLock(usageFile, () => {
       const fresh = loadGeminiUsage(usageFile);
       for (const [k, v] of updates) fresh.sources[k] = v;
+      const nextIgnored: Record<string, { mtimeMs: number; size: number }> = {};
+      for (const [k, v] of Object.entries(fresh.ignored ?? {})) {
+        if (v.mtimeMs / 1000 >= cutoffSec && !matchedConvs.has(k)) nextIgnored[k] = v;
+      }
+      for (const [k, v] of ignoredUpdates) nextIgnored[k] = v;
+      fresh.ignored = nextIgnored;
       fresh.daily = recomputeDaily(fresh.sources, cutoffDay);
       writeAtomic(usageFile, JSON.stringify(fresh));
       return fresh;
@@ -829,8 +858,10 @@ export function syncGeminiUsage(
 }
 
 /**
- * Inspect live Gemini worker terminals for quota / rate-limit errors and mark affected accounts full
- * until local midnight. Accepts an optional screen reader for unit tests.
+ * Inspect live Gemini worker terminals started today for genuine quota / rate-limit error lines
+ * and mark affected accounts full until local midnight (Finding 2: skips terminals from previous
+ * calendar days so `--keep-open` terminals never re-block a freshly reset account after midnight,
+ * and skips accounts already marked full today to prevent repeated hits).
  */
 export function checkGeminiTerminalQuotaErrors(
   sessions: Session[],
@@ -841,21 +872,51 @@ export function checkGeminiTerminalQuotaErrors(
   limitsFile = LIMITS_FILE,
 ): { sessionId: string; account: string; reason: string; until: number }[] {
   const hits: { sessionId: string; account: string; reason: string; until: number }[] = [];
+  const today = localDateKey(nowSec);
+  const alreadyFull = loadGeminiFull(nowSec, limitsFile);
   for (const s of sessions) {
     if (s.provider !== "gemini" || s.mode !== "terminal" || !s.terminal || !live.has(s.terminal)) continue;
-    if (s.ts < nowSec - 48 * 3600) continue;
+    if (localDateKey(s.ts) !== today) continue;
+    if (alreadyFull[s.account]) continue;
     let tail: string[];
     try {
       tail = readScreen(s.terminal);
     } catch {
       continue;
     }
-    const reason = detectGeminiQuotaError(tail.join("\n"));
+    const reason = detectGeminiQuotaError(tail.join("\n"), { screen: true });
     if (!reason) continue;
     const mark = markGeminiAccountFull(s.account, nowSec, reason, s.id, limitsFile);
+    alreadyFull[s.account] = mark;
     hits.push({ sessionId: s.id, account: s.account, reason: mark.reason, until: mark.until });
   }
   return hits;
+}
+
+/**
+ * Pure decision helper for `acr notify` on a Gemini worker (Finding 8):
+ * - Any quota mark (freshly detected OR already recorded for this session by `refresh-facts`) or
+ *   transcript `blocked` turn end turns the notification into `"blocked"`;
+ * - A `"done"` event before the transcript closed a turn is skipped (kept `"working"`), preventing
+ *   premature notifications when Orca emits `"done"` right as the terminal opens.
+ */
+export function resolveGeminiNotifyOutcome(opts: {
+  state: string;
+  sessionId: string;
+  quotaHitReason?: string;
+  fullAccounts: GeminiFullMap;
+  turnEnd: { end: "done" | "blocked"; turn: string } | null;
+}): { action: "notify"; told: string; turn?: string; quotaReason?: string } | { action: "skip"; reason: string } {
+  const existingMark = Object.values(opts.fullAccounts).find((m) => m.sessionId === opts.sessionId);
+  const quotaReason = opts.quotaHitReason ?? existingMark?.reason;
+  if (quotaReason || opts.turnEnd?.end === "blocked") {
+    return { action: "notify", told: "blocked", turn: opts.turnEnd?.turn, quotaReason };
+  }
+  if (opts.state === "done") {
+    if (!opts.turnEnd) return { action: "skip", reason: "skipped: turn not closed in the transcript" };
+    return { action: "notify", told: opts.turnEnd.end, turn: opts.turnEnd.turn };
+  }
+  return { action: "notify", told: opts.state, turn: opts.turnEnd?.turn };
 }
 
 // --- headless live-session tracking ----------------------------------------------------------

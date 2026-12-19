@@ -73,6 +73,7 @@ import {
   readGeminiAccounts,
   recordGeminiTokens,
   registerRunningGemini,
+  resolveGeminiNotifyOutcome,
   resolveModel,
   runGeminiHeadless,
   selectGeminiAccount,
@@ -243,12 +244,13 @@ function promptText(): string {
   return fail("--prompt or --prompt-file is required");
 }
 
-function refresh(): void {
+function refresh(opts: { skipGemini?: boolean } = {}): void {
   try {
     const cfg = loadConfig();
     const sessions = readSessions();
     const t = now();
-    const geminiAccounts = readGeminiAccounts(cfg.gemini);
+    // Finding 7: skip synchronous `orca account list` + brain scan during Orca's 1.5 s `acr route` hook.
+    const geminiAccounts = opts.skipGemini ? [] : readGeminiAccounts(cfg.gemini);
     let usageToday: Record<string, number> | undefined;
     if (geminiAccounts.length) {
       try {
@@ -926,7 +928,7 @@ function cmdRoute(): void {
       reason: r.reason,
     });
     console.log(JSON.stringify({ ok: true, account: r.account.id, configDir: r.account.configDir, reason: r.reason }));
-    refresh();
+    refresh({ skipGemini: true });
   } catch (e) {
     console.log(JSON.stringify({ ok: false, error: (e as Error).message }));
   }
@@ -1223,26 +1225,32 @@ function notifyAgentParent(): Record<string, unknown> {
   if (told === "blocked" && session.provider !== "gemini") transcript ??= findTranscript(session, v.session as string | undefined);
   if (session.provider === "gemini") {
     const t = now();
+    let quotaHitReason: string | undefined;
     try {
       const synced = syncGeminiUsage([session], t);
       const hits = checkGeminiTerminalQuotaErrors([session], new Set([session.terminal]), t);
-      if (hits.length || synced.markedFull.length) {
-        told = "blocked";
-        writeAgentState(session.id, "blocked", t);
-        logNotify({
-          source: "gemini-quota",
-          account: session.account,
-          matched: session.id,
-          reason: hits[0]?.reason ?? synced.markedFull[0]?.reason,
-        });
-      }
+      quotaHitReason = hits[0]?.reason ?? synced.markedFull[0]?.reason;
       transcript ??= findGeminiTranscript(session);
-      if (transcript) {
-        const end = geminiLastTurnEnd(transcript);
-        if (end) turn = end.turn;
-      }
     } catch {
       // best-effort Gemini usage/quota check
+    }
+    const end = transcript ? geminiLastTurnEnd(transcript) : null;
+    const outcome = resolveGeminiNotifyOutcome({
+      state,
+      sessionId: session.id,
+      quotaHitReason,
+      fullAccounts: loadGeminiFull(t),
+      turnEnd: end,
+    });
+    if (outcome.action === "skip") {
+      writeAgentState(session.id, "working", t);
+      return { ...event, outcome: outcome.reason };
+    }
+    told = outcome.told;
+    turn = outcome.turn;
+    if (outcome.quotaReason) {
+      writeAgentState(session.id, "blocked", t);
+      logNotify({ source: "gemini-quota", account: session.account, matched: session.id, reason: outcome.quotaReason });
     }
   }
   return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told, session.provider)) };
