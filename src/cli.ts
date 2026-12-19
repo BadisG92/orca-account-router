@@ -407,9 +407,15 @@ function cmdLaunch(headless: boolean): void {
   const effort = provider === "claude" ? (effortOption() ?? defaultEffort(req.model)) : undefined;
   const allowed = launchAllowed(process.env, req.project);
   if (!allowed.ok) fail(allowed.reason);
-  const frozen = freezeBlocks(loadFreeze(), req.project, v.approved as string | undefined, loadApprovals());
+  const frozen = freezeBlocks(
+    loadFreeze(),
+    req.project,
+    v.approved as string | undefined,
+    loadApprovals(),
+    provider,
+    v.account as string | undefined,
+  );
   if (!frozen.ok) fail(`refused: ${frozen.reason}`);
-  if (loadFreeze() && v.account && !v.approved) fail("refused: --account is not allowed during a freeze");
   const task = (v.task as string) ?? fail("--task is required (a short title)");
   const prompt = promptText();
   // Admission: no new agent while the Mac is saturated (admission.ts). A replay from the queue was

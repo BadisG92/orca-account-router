@@ -1,10 +1,12 @@
-// A freeze on new agents (acr freeze): while active, acr launch and acr run refuse every new agent,
-// except for a project Badis allowed or a launch citing a question he answered "oui".
+// A freeze on new Claude agents (acr freeze): while active, acr launch and acr run refuse every
+// new Claude agent, except for a project Badis allowed or a launch citing a question he answered
+// "oui". Gemini (Antigravity) agents have their own quota and are never blocked by a freeze.
 // Stored in ~/.acr/freeze.json; it always has an end date so a forgotten freeze cannot block forever.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Approval } from "./approvals.ts";
 import { DATA } from "./store.ts";
+import type { Provider } from "./types.ts";
 
 export interface Freeze {
   until: number; // epoch seconds
@@ -35,17 +37,23 @@ export function freezeBlocks(
   project: string,
   approved: string | undefined,
   approvals: Approval[],
+  provider: Provider = "claude",
+  account?: string,
 ): { ok: true } | { ok: false; reason: string } {
-  if (!f) return { ok: true };
+  // Freeze saves Claude quota only; Gemini (Antigravity) has its own quota and passes.
+  if (!f || provider !== "claude") return { ok: true };
   const name = project.replace(/\/+$/, "").split("/").pop() ?? project;
-  if (f.allow.includes(name)) return { ok: true };
-  if (approved) {
-    const a = approvals.find((x) => x.id === approved);
-    if (a?.status === "answered" && a.by === "badis" && YES.test(a.answer ?? "")) return { ok: true };
+  const projectAllowed = f.allow.includes(name);
+  const badisApproved = Boolean(
+    approved && approvals.some((x) => x.id === approved && x.status === "answered" && x.by === "badis" && YES.test(x.answer ?? "")),
+  );
+  if (!projectAllowed && !badisApproved) {
+    const end = new Date(f.until * 1000).toLocaleString("fr-FR", { weekday: "short", hour: "2-digit", minute: "2-digit" });
+    return {
+      ok: false,
+      reason: `agents frozen until ${end}${f.reason ? ` (${f.reason})` : ""}: no new agent. Finish what runs. If Badis asked for this work, cite his answer with --approved <q-id> (a question he answered "oui").`,
+    };
   }
-  const end = new Date(f.until * 1000).toLocaleString("fr-FR", { weekday: "short", hour: "2-digit", minute: "2-digit" });
-  return {
-    ok: false,
-    reason: `agents frozen until ${end}${f.reason ? ` (${f.reason})` : ""}: no new agent. Finish what runs. If Badis asked for this work, cite his answer with --approved <q-id> (a question he answered "oui").`,
-  };
+  if (account && !badisApproved) return { ok: false, reason: "--account is not allowed during a freeze" };
+  return { ok: true };
 }
