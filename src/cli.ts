@@ -55,6 +55,7 @@ import {
 import { accountBurns, burnAlertText, mechanicalModel } from "./burn.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
+import { freezeBlocks, loadFreeze, saveFreeze } from "./freeze.ts";
 import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.ts";
 import { hubCommand } from "./hub-cli.ts";
 import {
@@ -161,6 +162,11 @@ const { positionals, values: v } = parseArgs({
     "key-id": { type: "string" },
     team: { type: "string" },
     replaces: { type: "string" },
+    until: { type: "string" },
+    allow: { type: "string", multiple: true },
+    off: { type: "boolean", default: false },
+    approved: { type: "string" },
+    reason: { type: "string" },
     detail: { type: "string" },
     "detail-file": { type: "string" },
     wait: { type: "boolean", default: false },
@@ -281,6 +287,9 @@ function cmdLaunch(headless: boolean): void {
   const effort = effortOption() ?? defaultEffort(req.model);
   const allowed = launchAllowed(process.env, req.project);
   if (!allowed.ok) fail(allowed.reason);
+  const frozen = freezeBlocks(loadFreeze(), req.project, v.approved as string | undefined, loadApprovals());
+  if (!frozen.ok) fail(`refused: ${frozen.reason}`);
+  if (loadFreeze() && v.account && !v.approved) fail("refused: --account is not allowed during a freeze");
   const task = (v.task as string) ?? fail("--task is required (a short title)");
   const prompt = promptText();
   // Admission: no new agent while the Mac is saturated (admission.ts). A replay from the queue was
@@ -1663,7 +1672,29 @@ function mainRepoOf(dir: string): string | undefined {
   }
 }
 
+function cmdFreeze(): void {
+  if (v.off) {
+    saveFreeze(undefined);
+    console.log("freeze off");
+    return;
+  }
+  if (!v.until) {
+    const f = loadFreeze();
+    console.log(
+      f
+        ? `frozen until ${new Date(f.until * 1000).toISOString()}; allowed: ${f.allow.join(", ") || "none"}${f.reason ? `; ${f.reason}` : ""}`
+        : "no freeze",
+    );
+    return;
+  }
+  const until = Date.parse(v.until as string) / 1000;
+  if (!Number.isFinite(until) || until <= Date.now() / 1000) fail("--until must be a future date, e.g. 2026-12-21T02:00");
+  saveFreeze({ until, allow: (v.allow as string[] | undefined) ?? [], reason: v.reason as string | undefined });
+  console.log(`frozen until ${new Date(until * 1000).toISOString()}`);
+}
+
 const commands: Record<string, () => void> = {
+  freeze: cmdFreeze,
   ask: cmdAsk,
   tell: cmdTell,
   answer: cmdAnswer,
