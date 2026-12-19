@@ -34,7 +34,7 @@ const AGY_DIR = join(HOME, ".gemini", "antigravity-cli");
 const AGY_SETTINGS_PATH = join(AGY_DIR, "settings.json");
 const AGY_BRAIN_DIR = join(AGY_DIR, "brain");
 const RUNNING_FILE = join(DATA, "gemini-running.json");
-const LAUNCH_LOCK = join(DATA, "gemini-launch.lock");
+const LAUNCH_LOCK = join(DATA, "gemini-launch");
 const USAGE_FILE = join(DATA, "gemini-usage.json");
 const LIMITS_FILE = join(DATA, "gemini-limits.json");
 const CHILD_ENV = "JARVIS_CHILD=1 ACR_ROLE=worker ACR_PROVIDER=gemini";
@@ -369,7 +369,7 @@ export function pickGemini(
 
 /** Switch Orca's active Antigravity account before launching a Gemini worker. */
 export function selectGeminiAccount(account: GeminiAccount): void {
-  orca(["account", "select", "--agent", "antigravity", "--account", account.orcaId]);
+  orca(["account", "select", "--agent", "antigravity", "--account", account.orcaId], 8000);
 }
 
 // --- local daily token usage & rate-limit tracking -------------------------------------------
@@ -935,10 +935,20 @@ export function loadRunningGemini(file = RUNNING_FILE, alive: (pid: number) => b
   return readRunningFile(file).filter((r) => typeof r.pid === "number" && alive(r.pid));
 }
 
-/** Serialize `pickGemini -> selectGeminiAccount -> launch/register` so concurrent launches cannot switch accounts under each other. */
-export function withGeminiLaunchLock<T>(fn: () => T, file = LAUNCH_LOCK): T {
+export const GEMINI_LAUNCH_LOCK_TIMEOUT_MS = 45_000;
+export const GEMINI_LAUNCH_LOCK_STALE_MS = 90_000;
+
+/**
+ * Serialize `pickGemini -> selectGeminiAccount -> launch/register` so concurrent launches cannot
+ * switch accounts under each other. Uses a longer timeout/stale window than short JSON file locks
+ * because the critical section runs several synchronous `orca` calls.
+ */
+export function withGeminiLaunchLock<T>(fn: () => T, file = LAUNCH_LOCK, opts: { timeoutMs?: number; staleMs?: number } = {}): T {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const wrapped = withLock(file, () => ({ value: fn() }));
+  const wrapped = withLock(file, () => ({ value: fn() }), {
+    timeoutMs: opts.timeoutMs ?? GEMINI_LAUNCH_LOCK_TIMEOUT_MS,
+    staleMs: opts.staleMs ?? GEMINI_LAUNCH_LOCK_STALE_MS,
+  });
   if (!wrapped) throw new Error("timed out waiting for Gemini launch lock");
   return wrapped.value;
 }
@@ -1172,6 +1182,7 @@ export function launchGeminiTerminal(opts: {
   title: string;
   project: string;
   worktree: string;
+  worktreePath?: string;
   trusted: boolean;
   trustedRoots?: string[];
   model?: string;
@@ -1179,7 +1190,7 @@ export function launchGeminiTerminal(opts: {
   const model = opts.model ?? GEMINI_MODEL;
   const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project, agentId: opts.id });
   const promptFile = savePrompt(opts.id, fullPrompt);
-  const worktreePath = resolveWorktreePath(opts.worktree);
+  const worktreePath = "worktreePath" in opts ? opts.worktreePath : resolveWorktreePath(opts.worktree);
   const worktreeTrusted = worktreePath ? (opts.trustedRoots ? isTrusted(worktreePath, opts.trustedRoots) : opts.trusted) : false;
   const settingsFile = saveGeminiSettings(opts.id, {
     project: opts.project,
@@ -1189,17 +1200,20 @@ export function launchGeminiTerminal(opts: {
   });
   const gitCommon = gitWorktreeCommonDir(worktreePath ?? opts.project);
   const addDirs = gitCommon ? [gitCommon] : [];
-  const result = orca([
-    "terminal",
-    "create",
-    "--worktree",
-    opts.worktree,
-    "--title",
-    opts.title,
-    "--command",
-    geminiTerminalCommand(promptFile, settingsFile, opts.id, model, addDirs),
-    "--keep-open",
-  ]);
+  const result = orca(
+    [
+      "terminal",
+      "create",
+      "--worktree",
+      opts.worktree,
+      "--title",
+      opts.title,
+      "--command",
+      geminiTerminalCommand(promptFile, settingsFile, opts.id, model, addDirs),
+      "--keep-open",
+    ],
+    15_000,
+  );
   return result?.terminal?.handle ?? result?.handle ?? "";
 }
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -15,6 +16,8 @@ const {
   buildGeminiPrompt,
   checkGeminiTerminalQuotaErrors,
   detectGeminiQuotaError,
+  GEMINI_LAUNCH_LOCK_STALE_MS,
+  GEMINI_LAUNCH_LOCK_TIMEOUT_MS,
   GEMINI_MODEL,
   GEMINI_MODELS,
   geminiHeadlessArgs,
@@ -901,4 +904,91 @@ test("gemini provider obeys local-only and no-credential rules", () => {
   const src = readFileSync(join(import.meta.dirname, "..", "src", "gemini.ts"), "utf8");
   assert.doesNotMatch(src, /agy["']?\s*,?\s*\[?["']usage/, "must never invoke agy usage over the network");
   assert.doesNotMatch(src, /antigravity-accounts\/vault/, "must never read Orca's Antigravity credential vault");
+});
+
+test("withGeminiLaunchLock: longer budget, live-PID protection past staleMs, dead-PID reclaim, and cross-process serialization (New 4)", async () => {
+  assert.ok(GEMINI_LAUNCH_LOCK_TIMEOUT_MS >= 30_000, "launch lock timeout must cover multiple slow orca calls");
+  assert.ok(GEMINI_LAUNCH_LOCK_STALE_MS >= 60_000, "launch lock stale window must exceed worst-case hold time");
+  assert.ok(GEMINI_LAUNCH_LOCK_STALE_MS > GEMINI_LAUNCH_LOCK_TIMEOUT_MS);
+
+  const dir = mkdtempSync(join(tmpdir(), "acr-gem-lock-new4-"));
+  const lockBase = join(dir, "gemini-launch");
+  const lockPath = `${lockBase}.lock`;
+  try {
+    // 1. Records holder PID in <file>.lock while held and removes it on exit.
+    let insideContent = "";
+    withGeminiLaunchLock(() => {
+      insideContent = readFileSync(lockPath, "utf8");
+    }, lockBase);
+    assert.equal(insideContent, `${process.pid}\n`);
+    assert.equal(existsSync(lockPath), false);
+
+    // 2. Live holder is NEVER evicted even when lock mtime is older than staleMs.
+    writeFileSync(lockPath, `${process.pid}\n`);
+    const oldTime = new Date(Date.now() - 300_000);
+    utimesSync(lockPath, oldTime, oldTime);
+    assert.throws(
+      () => withGeminiLaunchLock(() => "must not run", lockBase, { timeoutMs: 120, staleMs: 50 }),
+      /is held by another acr process/,
+    );
+    assert.equal(readFileSync(lockPath, "utf8"), `${process.pid}\n`, "live holder's lock must stay intact");
+    rmSync(lockPath);
+
+    // 3. Dead holder PID is reclaimed immediately even when mtime is brand new (< staleMs).
+    const exited = spawnSync(process.execPath, ["-e", ""]);
+    assert.ok(exited.pid && exited.pid > 0);
+    writeFileSync(lockPath, `${exited.pid}\n`);
+    const reclaimed = withGeminiLaunchLock(() => "reclaimed", lockBase, { timeoutMs: 500, staleMs: 90_000 });
+    assert.equal(reclaimed, "reclaimed");
+    assert.equal(existsSync(lockPath), false);
+
+    // 4. Legacy empty lock file is only reclaimed once older than staleMs.
+    writeFileSync(lockPath, "");
+    assert.throws(
+      () => withGeminiLaunchLock(() => "must not run", lockBase, { timeoutMs: 100, staleMs: 60_000 }),
+      /is held by another acr process/,
+    );
+    utimesSync(lockPath, oldTime, oldTime);
+    assert.equal(
+      withGeminiLaunchLock(() => "reclaimed-legacy", lockBase, { timeoutMs: 500, staleMs: 50 }),
+      "reclaimed-legacy",
+    );
+
+    // 5. Real cross-process mutual exclusion: parent waits for child holder rather than overlapping or timing out.
+    const geminiMod = join(import.meta.dirname, "..", "src", "gemini.ts");
+    const traceFile = join(dir, "trace.log");
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `import { appendFileSync } from "node:fs";
+         const { withGeminiLaunchLock } = await import(${JSON.stringify(geminiMod)});
+         withGeminiLaunchLock(() => {
+           appendFileSync(${JSON.stringify(traceFile)}, "child-enter\\n");
+           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+           appendFileSync(${JSON.stringify(traceFile)}, "child-exit\\n");
+         }, ${JSON.stringify(lockBase)}, { timeoutMs: 5000, staleMs: 100 });`,
+      ],
+      { env: { ...process.env, ACR_HOME: TEST_ACR_HOME }, stdio: "ignore" },
+    );
+    // Wait until the child has entered the critical section.
+    const waitDeadline = Date.now() + 3000;
+    while (!existsSync(traceFile) && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(existsSync(traceFile), "child process must enter the launch lock");
+    // Parent uses staleMs: 100 (< child's 250 ms hold) to prove live-PID protection across processes.
+    const parentResult = withGeminiLaunchLock(
+      () => {
+        const seen = readFileSync(traceFile, "utf8").trim().split("\n");
+        return seen;
+      },
+      lockBase,
+      { timeoutMs: 5000, staleMs: 100 },
+    );
+    await new Promise<void>((resolve) => child.on("exit", () => resolve()));
+    assert.deepEqual(parentResult, ["child-enter", "child-exit"], "parent must wait for child to finish without stealing its lock");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

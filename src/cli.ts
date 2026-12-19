@@ -75,6 +75,7 @@ import {
   registerRunningGemini,
   resolveGeminiNotifyOutcome,
   resolveModel,
+  resolveWorktreePath,
   runGeminiHeadless,
   selectGeminiAccount,
   syncGeminiUsage,
@@ -483,6 +484,9 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
   const cfg = loadConfig();
   const id = newSessionId();
   const trusted = isTrusted(req.project, cfg.trustedRoots);
+  const worktree = (v.worktree as string) ?? `path:${req.project}`;
+  // Resolve the worktree path outside the launch lock so `orca worktree show` does not extend lock hold time.
+  const worktreePath = headless ? undefined : resolveWorktreePath(worktree);
 
   // Findings 3 & 4: serialize pick -> selectAccount -> start/register under a lock, and use
   // readLiveTerminals() (never silent empty Set on Orca timeout) so concurrent launches cannot
@@ -526,7 +530,8 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
       id,
       title: `[${r.account.id}] ${task}`.slice(0, 60),
       project: req.project,
-      worktree: (v.worktree as string) ?? `path:${req.project}`,
+      worktree,
+      worktreePath,
       trusted,
       trustedRoots: cfg.trustedRoots,
       model: req.model,
