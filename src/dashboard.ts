@@ -4,11 +4,12 @@
 
 import { join } from "node:path";
 import { accountBurns, type Burn, burnLabel } from "./burn.ts";
+import { GEMINI_MODEL } from "./gemini.ts";
 import { effectivePct } from "./pick.ts";
 import { readAgentStates } from "./snapshot.ts";
 import { type ClaudeStatus, type Failures, knownDegraded, readFailures, statusNote } from "./status.ts";
 import { DATA, writeAtomic } from "./store.ts";
-import type { AccountState, Session } from "./types.ts";
+import type { AccountState, GeminiAccount, Session } from "./types.ts";
 
 const hhmm = (epoch: number) => new Date(epoch * 1000).toTimeString().slice(0, 5);
 
@@ -51,12 +52,41 @@ export function accountViews(states: AccountState[], sessions: Session[], live: 
   });
 }
 
+export interface GeminiAccountView {
+  id: string;
+  label: string;
+  provider: "gemini";
+  role: "worker";
+  active: boolean;
+  loggedIn: boolean;
+  running: number;
+  recent24h: number;
+}
+
+export function geminiAccountViews(accounts: GeminiAccount[], sessions: Session[], live: Set<string>, now: number): GeminiAccountView[] {
+  return accounts.map((a) => ({
+    id: a.id,
+    label: a.label,
+    provider: "gemini",
+    role: "worker",
+    active: a.active,
+    loggedIn: a.loggedIn,
+    running: sessions.filter((x) => x.provider === "gemini" && x.account === a.id && x.terminal && live.has(x.terminal)).length,
+    recent24h: sessions.filter((x) => x.provider === "gemini" && x.account === a.id && x.ts > now - 24 * 3600).length,
+  }));
+}
+
 export function renderMarkdown(
   views: AccountView[],
   sessions: Session[],
   live: Set<string>,
   now: number,
-  claude: { failures?: Failures; incident?: ClaudeStatus; agentStates?: Record<string, { state: string }> } = {},
+  claude: {
+    failures?: Failures;
+    incident?: ClaudeStatus;
+    agentStates?: Record<string, { state: string }>;
+    gemini?: GeminiAccountView[];
+  } = {},
 ): string {
   const failures = claude.failures ?? {};
   const pct = (v: number | null) => (v === null ? "?" : `${Math.round(v)} %`);
@@ -77,6 +107,23 @@ export function renderMarkdown(
         v.snapshotAge === null ? "aucune" : `il y a ${ago(now - v.snapshotAge, now)}`
       } | ${burnLabel(v.burn)} |`,
     );
+  }
+  const gemini = claude.gemini ?? [];
+  if (gemini.length) {
+    lines.push(
+      "",
+      "## Comptes Gemini (Antigravity)",
+      "",
+      `Modèle imposé : \`${GEMINI_MODEL}\`. Quota non relevé en local (aucun appel réseau).`,
+      "",
+      "| Compte | Actif | Connecté | Agents actifs | Lancés (24 h) | Quota |",
+      "|---|---|---|---|---|---|",
+    );
+    for (const g of gemini) {
+      lines.push(
+        `| ${g.id} | ${g.active ? "**oui**" : "non"} | ${g.loggedIn ? "oui" : "**non**"} | ${g.running} | ${g.recent24h} | non relevé en local |`,
+      );
+    }
   }
   const recent = sessions.filter((s) => s.ts > now - 48 * 3600).reverse();
   lines.push("", "## Tâches (48 h)", "");
@@ -118,17 +165,28 @@ function openTerminalState(state: string | undefined): string {
   return "**en cours**";
 }
 
-export function writeDashboard(states: AccountState[], sessions: Session[], live: Set<string>, now = Math.floor(Date.now() / 1000)): void {
+export function writeDashboard(
+  states: AccountState[],
+  sessions: Session[],
+  live: Set<string>,
+  now = Math.floor(Date.now() / 1000),
+  geminiAccounts: GeminiAccount[] = [],
+): void {
   const base = accountViews(states, sessions, live, now);
   const burns = accountBurns(states, (id) => base.find((x) => x.id === id)?.sevenDay ?? null, now);
   const views = base.map((x) => ({ ...x, burn: burns[x.id] ?? null }));
+  const gemini = geminiAccountViews(geminiAccounts, sessions, live, now);
   writeAtomic(
     join(DATA, "DASHBOARD.md"),
     renderMarkdown(views, sessions, live, now, {
       failures: readFailures(now),
       incident: knownDegraded(now),
       agentStates: readAgentStates(),
+      gemini,
     }),
   );
-  writeAtomic(join(DATA, "dashboard.json"), `${JSON.stringify({ ts: now, accounts: views }, null, 2)}\n`);
+  writeAtomic(
+    join(DATA, "dashboard.json"),
+    `${JSON.stringify({ ts: now, accounts: views, ...(gemini.length ? { geminiAccounts: gemini } : {}) }, null, 2)}\n`,
+  );
 }

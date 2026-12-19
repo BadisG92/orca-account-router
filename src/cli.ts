@@ -56,6 +56,19 @@ import { accountBurns, burnAlertText, mechanicalModel } from "./burn.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
 import { freezeBlocks, loadFreeze, saveFreeze } from "./freeze.ts";
+import {
+  checkGeminiStartup,
+  GEMINI_MODEL,
+  launchGeminiTerminal,
+  loadRunningGemini,
+  parseProvider,
+  pickGemini,
+  readGeminiAccounts,
+  resolveModel,
+  runGeminiHeadless,
+  selectGeminiAccount,
+  validateGeminiEffort,
+} from "./gemini.ts";
 import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.ts";
 import { hubCommand } from "./hub-cli.ts";
 import {
@@ -111,7 +124,7 @@ import {
 } from "./status.ts";
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import { backgroundRunning, findByPrompt, findBySessionId, lastApiError, lastMessages, lastTurnEnd, modelLimit } from "./transcript.ts";
-import type { AccountState, Effort, Orchestrator, PickRequest, Session, Size } from "./types.ts";
+import type { AccountState, Effort, Orchestrator, PickRequest, Provider, Session, Size } from "./types.ts";
 import { MAX_VIDEOS, probeVideo } from "./video.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
@@ -129,7 +142,8 @@ const { positionals, values: v } = parseArgs({
     task: { type: "string" },
     prompt: { type: "string" },
     "prompt-file": { type: "string" },
-    model: { type: "string", default: "opus" },
+    provider: { type: "string" },
+    model: { type: "string" },
     effort: { type: "string" },
     size: { type: "string", default: "m" },
     account: { type: "string" },
@@ -179,11 +193,25 @@ const fail = (msg: string): never => {
   process.exit(1);
 };
 
-function request(): PickRequest {
+function providerOption(): Provider {
+  try {
+    return parseProvider(v.provider as string | undefined);
+  } catch (e) {
+    return fail((e as Error).message);
+  }
+}
+
+function request(provider: Provider = "claude"): PickRequest {
   if (!v.project) fail("--project is required");
   const project = realpathSync(resolve(v.project as string));
   if (!["s", "m", "l"].includes(v.size as string)) fail("--size must be s, m or l");
-  return { project, model: v.model as string, size: v.size as Size, account: v.account };
+  let model: string;
+  try {
+    model = resolveModel(provider, v.model as string | undefined);
+  } catch (e) {
+    return fail((e as Error).message);
+  }
+  return { project, model, size: v.size as Size, account: v.account };
 }
 
 /** The validated --effort, or undefined when it was not given (claude then runs at its default). */
@@ -206,7 +234,7 @@ function refresh(): void {
   try {
     const cfg = loadConfig();
     const sessions = readSessions();
-    writeDashboard(accountStates(cfg, sessions), sessions, liveTerminals());
+    writeDashboard(accountStates(cfg, sessions), sessions, liveTerminals(), now(), readGeminiAccounts(cfg.gemini));
   } catch {
     // the dashboard is a convenience; never let it break a launch
   }
@@ -250,6 +278,8 @@ function cmdInit(): void {
   const cfg = discoverAccounts(existing);
   writeAtomic(CONFIG_FILE, `${JSON.stringify(cfg, null, 2)}\n`);
   console.log(`${CONFIG_FILE}: ${cfg.accounts.map((a) => `${a.id} (${a.role})`).join(", ")}`);
+  const gemini = readGeminiAccounts(cfg.gemini);
+  if (gemini.length) console.log(`Antigravity (from Orca): ${gemini.map((a) => `${a.id}${a.active ? " [active]" : ""}`).join(", ")}`);
   refresh();
 }
 
@@ -258,7 +288,7 @@ function cmdStatus(): void {
   const sessions = readSessions();
   const states = accountStates(cfg, sessions);
   const live = liveTerminals();
-  writeDashboard(states, sessions, live);
+  writeDashboard(states, sessions, live, now(), readGeminiAccounts(cfg.gemini));
   const queue = loadQueue();
   if (v.json) {
     const dash = JSON.parse(readFileSync(`${CONFIG_FILE.replace(/accounts\.json$/, "")}dashboard.json`, "utf8"));
@@ -273,7 +303,44 @@ const queueLine = (q: Queued) =>
   `- ${q.id} « ${q.task} » (${q.project.split("/").pop()}, ${q.mode}) depuis ${new Date(q.ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })} : ${q.reason}`;
 
 function cmdPick(): void {
-  const req = request();
+  const provider = providerOption();
+  const req = request(provider);
+  if (provider === "gemini") {
+    try {
+      validateGeminiEffort(v.effort as string | undefined);
+    } catch (e) {
+      fail((e as Error).message);
+    }
+    const cfg = loadConfig();
+    const r = pickGemini(
+      readGeminiAccounts(cfg.gemini),
+      readSessions(),
+      liveTerminals(),
+      { project: req.project, size: req.size, account: req.account, pins: cfg.gemini?.pins },
+      now(),
+      HOME,
+      loadRunningGemini(),
+    );
+    if (v.json) {
+      console.log(
+        JSON.stringify(
+          r.ok
+            ? {
+                ok: true,
+                provider,
+                account: r.account.id,
+                orcaId: r.account.orcaId,
+                model: GEMINI_MODEL,
+                switchAccount: r.switchAccount,
+                reason: r.reason,
+              }
+            : r,
+        ),
+      );
+    } else console.log(r.ok ? `${r.account.id}: ${r.reason} (model ${GEMINI_MODEL})` : `refused: ${r.reason}`);
+    if (!r.ok) process.exit(2);
+    return;
+  }
   const effort = effortOption() ?? defaultEffort(req.model);
   const r = choose(req, true);
   if (v.json) {
@@ -283,8 +350,17 @@ function cmdPick(): void {
 }
 
 function cmdLaunch(headless: boolean): void {
-  const req = request();
-  const effort = effortOption() ?? defaultEffort(req.model);
+  const provider = providerOption();
+  const req = request(provider);
+  if (provider === "gemini") {
+    try {
+      validateGeminiEffort(v.effort as string | undefined);
+    } catch (e) {
+      fail((e as Error).message);
+    }
+    if (v.mechanical) fail(`--mechanical uses Sonnet (Claude); Gemini agents always run "${GEMINI_MODEL}"`);
+  }
+  const effort = provider === "claude" ? (effortOption() ?? defaultEffort(req.model)) : undefined;
   const allowed = launchAllowed(process.env, req.project);
   if (!allowed.ok) fail(allowed.reason);
   const frozen = freezeBlocks(loadFreeze(), req.project, v.approved as string | undefined, loadApprovals());
@@ -299,10 +375,14 @@ function cmdLaunch(headless: boolean): void {
   if (!v.force && !fromQueue) {
     const wait = waitReason();
     if (wait && !headless) {
-      queueLaunch(req, task, prompt, wait);
+      queueLaunch(req, task, prompt, wait, provider);
       return;
     }
-    if (wait) waitInQueue(req, task, prompt, wait);
+    if (wait) waitInQueue(req, task, prompt, wait, provider);
+  }
+  if (provider === "gemini") {
+    launchGemini(headless, req, task, prompt);
+    return;
   }
   let r = choose(req, true);
   if (!r.ok) fail(`refused: ${r.reason}`);
@@ -320,6 +400,7 @@ function cmdLaunch(headless: boolean): void {
   const session: Session = {
     id,
     ts: now(),
+    provider: "claude",
     account: r.account.id,
     project: req.project,
     task,
@@ -358,6 +439,63 @@ function cmdLaunch(headless: boolean): void {
   const trust = session.terminal ? answerStartupScreens(session.terminal, isTrusted(req.project, loadConfig().trustedRoots)) : "ready";
   if (trust === "needs-owner") console.error(`acr: ${req.project} is outside trustedRoots; answer Claude Code's trust question in Orca`);
   if (trust === "timeout") console.error(`acr: could not confirm the agent started; check terminal ${session.terminal}`);
+  if (v.json) console.log(JSON.stringify({ ...session, trust }));
+  else console.log(`${id} on ${r.account.id} (${r.reason}); terminal ${session.terminal || "?"}`);
+}
+
+function launchGemini(headless: boolean, req: PickRequest, task: string, prompt: string): void {
+  const cfg = loadConfig();
+  const sessions = readSessions();
+  const live = liveTerminals();
+  const r = pickGemini(
+    readGeminiAccounts(cfg.gemini),
+    sessions,
+    live,
+    { project: req.project, size: req.size, account: req.account, pins: cfg.gemini?.pins },
+    now(),
+    HOME,
+    loadRunningGemini(),
+  );
+  if (!r.ok) fail(`refused: ${r.reason}`);
+  if (!r.ok) return;
+  if (r.switchAccount) selectGeminiAccount(r.account);
+  const id = newSessionId();
+  const trusted = isTrusted(req.project, cfg.trustedRoots);
+  const session: Session = {
+    id,
+    ts: now(),
+    provider: "gemini",
+    account: r.account.id,
+    project: req.project,
+    task,
+    model: GEMINI_MODEL,
+    size: req.size,
+    mode: headless ? "headless" : "terminal",
+    reason: r.reason,
+    parent: process.env.ACR_ROLE === "orchestrator" ? process.env.ORCA_TERMINAL_HANDLE : undefined,
+  };
+  if (headless) {
+    logSession(session);
+    refresh();
+    const out = runGeminiHeadless({ id, account: r.account, prompt, project: req.project, trusted });
+    console.log(out.output);
+    if (!out.ok) process.exit(1);
+    return;
+  }
+  session.terminal = launchGeminiTerminal({
+    prompt,
+    id,
+    title: `[${r.account.id}] ${task}`.slice(0, 60),
+    project: req.project,
+    worktree: (v.worktree as string) ?? `path:${req.project}`,
+    trusted,
+  });
+  if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
+  logSession(session);
+  refresh();
+  const trust = session.terminal ? checkGeminiStartup(session.terminal) : "ready";
+  if (trust === "needs-owner") console.error(`acr: ${req.project} is outside trustedRoots; answer Antigravity's trust prompt in Orca`);
+  if (trust === "timeout") console.error(`acr: could not confirm the Gemini agent started; check terminal ${session.terminal}`);
   if (v.json) console.log(JSON.stringify({ ...session, trust }));
   else console.log(`${id} on ${r.account.id} (${r.reason}); terminal ${session.terminal || "?"}`);
 }
@@ -515,11 +653,12 @@ function waitReason(): string | undefined {
   return a.ok ? undefined : a.reason;
 }
 
-function newQueued(req: PickRequest, task: string, prompt: string, reason: string, pid?: number): Queued {
+function newQueued(req: PickRequest, task: string, prompt: string, reason: string, provider: Provider, pid?: number): Queued {
   const id = newSessionId();
   return {
     id,
     ts: now(),
+    provider,
     mode: pid === undefined ? "terminal" : "headless",
     project: req.project,
     task,
@@ -533,8 +672,8 @@ function newQueued(req: PickRequest, task: string, prompt: string, reason: strin
 }
 
 /** Queues a terminal launch and makes sure a drainer will start it. */
-function queueLaunch(req: PickRequest, task: string, prompt: string, reason: string): void {
-  const item = newQueued(req, task, prompt, reason);
+function queueLaunch(req: PickRequest, task: string, prompt: string, reason: string, provider: Provider): void {
+  const item = newQueued(req, task, prompt, reason, provider);
   updateQueue((q) => {
     q.items.push(item);
   });
@@ -544,8 +683,8 @@ function queueLaunch(req: PickRequest, task: string, prompt: string, reason: str
 }
 
 /** A headless run waits in place, first in first out, until the Mac has room. */
-function waitInQueue(req: PickRequest, task: string, prompt: string, reason: string): void {
-  const item = newQueued(req, task, prompt, reason, process.pid);
+function waitInQueue(req: PickRequest, task: string, prompt: string, reason: string, provider: Provider): void {
+  const item = newQueued(req, task, prompt, reason, provider, process.pid);
   updateQueue((q) => {
     q.items.push(item);
   });
@@ -767,7 +906,7 @@ function cmdOrchestrator(): void {
     console.log(`${existing.name} already running (terminal ${existing.terminal})`);
     return;
   }
-  const o = existing ?? newOrchestrator(project, v.model as string);
+  const o = existing ?? newOrchestrator(project, (v.model as string | undefined) ?? "opus");
   o.paused = undefined;
   if (extra !== undefined) o.extraArgs = extra || undefined;
   if (effort !== undefined) o.effort = effort || undefined;
@@ -991,7 +1130,7 @@ function notifyAgentParent(): Record<string, unknown> {
   let told = state;
   let transcript: string | undefined;
   let turn: string | undefined;
-  if (state === "done") {
+  if (state === "done" && session.provider !== "gemini") {
     const end = confirmedTurnEnd(session, v.session as string | undefined);
     if (!end) {
       // Not closed yet: keep it working, so that the worker's Stop hook or acr tick reports the end.
@@ -1002,7 +1141,7 @@ function notifyAgentParent(): Record<string, unknown> {
     transcript = end.file;
     turn = end.turn;
   }
-  if (told === "blocked") transcript ??= findTranscript(session, v.session as string | undefined);
+  if (told === "blocked" && session.provider !== "gemini") transcript ??= findTranscript(session, v.session as string | undefined);
   return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told)) };
 }
 
@@ -1067,6 +1206,7 @@ function catchMissedTurnEnds(): void {
   const live = liveTerminals();
   const t = now();
   for (const s of readSessions()) {
+    if (s.provider === "gemini") continue;
     if (s.mode !== "terminal" || !s.terminal || !live.has(s.terminal) || s.ts < t - 48 * 3600) continue;
     if (!["working", "done"].includes(states[s.id]?.state ?? "working")) continue;
     const file = findTranscript(s, undefined);
@@ -1275,6 +1415,7 @@ function markOnce(key: string, value: string): boolean {
  * notifies, as for any blocked agent). Returns the outcome, or undefined when it does not apply.
  */
 function switchModelOnLimit(s: Session, transcript: string | undefined): Record<string, unknown> | undefined {
+  if (s.provider === "gemini") return undefined;
   const err = transcript ? lastApiError(transcript) : undefined;
   const limited = err ? modelLimit(err.text) : undefined;
   if (!err || !limited || !s.terminal) return undefined;

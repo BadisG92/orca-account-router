@@ -40,6 +40,7 @@ import {
 import type { HudResult } from "./hud.ts";
 import { disposition, type IndexedItem, MAX_FILE_BYTES, mediaPage, mediaProjects, parseMediaQuery, type ServedFile } from "./media.ts";
 import type { Pending, TextMessage } from "./transcript.ts";
+import type { Provider } from "./types.ts";
 import { type VideoInfo, videoType } from "./video.ts";
 
 export interface AgentDetail {
@@ -48,6 +49,7 @@ export interface AgentDetail {
   project: string;
   account: string;
   model: string;
+  provider?: Provider;
   state: string;
   messages: TextMessage[];
   pending: Pending | null;

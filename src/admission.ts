@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { withLock } from "./approvals.ts";
 import { DATA, writeAtomic } from "./store.ts";
 import { cpuIdleNow, memState, type Pressure } from "./system.ts";
+import type { Provider } from "./types.ts";
 
 export const MIN_CPU_IDLE = 20; // %: below this the Mac is saturated
 export const SWAP_LIMIT = 8 * 2 ** 30; // with pressure at "warn", this much swap means memory is short
@@ -42,6 +43,7 @@ export function readLoad(): Load {
 export interface Queued {
   id: string; // queue id, also the name of its saved prompt
   ts: number; // queued at (epoch s)
+  provider?: Provider; // absent in older queue entries = "claude"
   mode: "terminal" | "headless";
   project: string;
   task: string;

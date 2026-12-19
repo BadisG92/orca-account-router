@@ -19,7 +19,7 @@ import { loadOrchestrators } from "./orchestrator.ts";
 import { effectivePct } from "./pick.ts";
 import { accountStates, DATA, loadConfig, loggedInDirs, readJsonl, readSessions, writeAtomic } from "./store.ts";
 import { quickStats, type SystemStats, systemStats } from "./system.ts";
-import type { AccountState, Orchestrator, Session } from "./types.ts";
+import type { AccountState, GeminiAccount, Orchestrator, Provider, Session } from "./types.ts";
 import type { VideoInfo } from "./video.ts";
 
 const HISTORY = join(DATA, "usage-history.jsonl");
@@ -89,8 +89,10 @@ export interface Snapshot {
   ts: number;
   accounts: {
     id: string;
+    provider?: Provider; // absent from older servers = "claude"
     role: string;
     loggedIn: boolean;
+    active?: boolean; // for Gemini accounts: currently selected in Orca
     five: number | null;
     fiveReset: number | null;
     seven: number | null;
@@ -138,6 +140,7 @@ export interface Snapshot {
   agents: {
     id: string;
     ts: number;
+    provider?: Provider; // absent from older servers = "claude"
     project: string;
     account: string;
     task: string;
@@ -159,6 +162,7 @@ export function buildSnapshot(
   live: Set<string>,
   now: number,
   system: SystemStats | undefined, // Mac health, read beforehand without blocking (undefined: unreadable)
+  geminiAccounts: GeminiAccount[] = [],
 ): Snapshot {
   const agentStates = readAgentStates();
   const recent = sessions.filter((s) => s.ts > now - 48 * 3600).slice(-80);
@@ -171,6 +175,7 @@ export function buildSnapshot(
   const agents = recent.map((s) => ({
     id: s.id,
     ts: s.ts,
+    provider: s.provider ?? ("claude" as Provider),
     // The orchestrator owning exactly that folder names it (agents started from ~ are Jarvis's, not « badis »).
     project: orchestrators.find((o) => o.project === s.project)?.name ?? s.project.split("/").pop() ?? s.project,
     account: s.account,
@@ -187,24 +192,41 @@ export function buildSnapshot(
     return w ? effectivePct(w, now) : null;
   };
   const burns = attempt(() => accountBurns(states, seven, now)) ?? {};
+  const activeStates = ["working", "background", "waiting", "blocked", "done"];
+  const claudeAccounts: Snapshot["accounts"] = states.map((s) => {
+    const f = s.usage?.fiveHour;
+    const w = s.usage?.sevenDay;
+    return {
+      id: s.account.id,
+      provider: "claude",
+      role: s.account.role,
+      loggedIn: s.loggedIn,
+      five: f ? effectivePct(f, now) : null,
+      fiveReset: f && f.resetsAt > now ? f.resetsAt : null,
+      seven: w ? effectivePct(w, now) : null,
+      sevenReset: w && w.resetsAt > now ? w.resetsAt : null,
+      seenAt: s.usage?.ts ?? null,
+      agents: agents.filter((a) => a.account === s.account.id && activeStates.includes(a.state)).length,
+      burn: burns[s.account.id] ?? null,
+    };
+  });
+  const gemini: Snapshot["accounts"] = geminiAccounts.map((g) => ({
+    id: g.id,
+    provider: "gemini",
+    role: "worker",
+    loggedIn: g.loggedIn,
+    active: g.active,
+    five: null,
+    fiveReset: null,
+    seven: null,
+    sevenReset: null,
+    seenAt: null,
+    agents: agents.filter((a) => a.account === g.id && activeStates.includes(a.state)).length,
+    burn: null,
+  }));
   return {
     ts: now,
-    accounts: states.map((s) => {
-      const f = s.usage?.fiveHour;
-      const w = s.usage?.sevenDay;
-      return {
-        id: s.account.id,
-        role: s.account.role,
-        loggedIn: s.loggedIn,
-        five: f ? effectivePct(f, now) : null,
-        fiveReset: f && f.resetsAt > now ? f.resetsAt : null,
-        seven: w ? effectivePct(w, now) : null,
-        sevenReset: w && w.resetsAt > now ? w.resetsAt : null,
-        seenAt: s.usage?.ts ?? null,
-        agents: agents.filter((a) => a.account === s.account.id && ["working", "waiting", "blocked", "done"].includes(a.state)).length,
-        burn: burns[s.account.id] ?? null,
-      };
-    }),
+    accounts: [...claudeAccounts, ...gemini],
     orchestrators: orchestrators.map((o) => {
       const running = !!o.terminal && live.has(o.terminal);
       const st = agentStates[`orch:${o.name}`];
@@ -265,6 +287,7 @@ function queuedAgents(orchestrators: Orchestrator[]): Snapshot["agents"] {
     .map((q) => ({
       id: q.id,
       ts: q.ts,
+      provider: q.provider ?? ("claude" as Provider),
       project: orchestrators.find((o) => o.project === q.project)?.name ?? q.project.split("/").pop() ?? q.project,
       account: "", // chosen when it starts
       task: q.task,
@@ -291,14 +314,14 @@ export async function currentSnapshot(): Promise<Snapshot> {
   const now = Math.floor(Date.now() / 1000);
   const orchestrators = loadOrchestrators();
   const states = accountStates(cfg, sessions, (dir) => loggedIn.has(dir));
-  const built = buildSnapshot(states, sessions, orchestrators, new Set(f.terminals), now, system);
-  // Orca can miss the end of a turn: a "working" agent whose transcript closed its turn is shown done.
+  const built = buildSnapshot(states, sessions, orchestrators, new Set(f.terminals), now, system, f.geminiAccounts ?? []);
+  // Orca can miss the end of a turn: a "working" Claude agent whose transcript closed its turn is shown done.
   const byId = new Map(sessions.map((x) => [x.id, x]));
   const snap = checkStates(
     built,
     (id) => {
       const s = byId.get(id);
-      return s ? agentTranscript(s) : undefined;
+      return s && s.provider !== "gemini" ? agentTranscript(s) : undefined;
     },
     (name) => {
       const o = orchestrators.find((x) => x.name === name);

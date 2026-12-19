@@ -235,7 +235,7 @@ async function countFable(accounts: { id: string; sevenReset: number | null }[])
   const from = Math.min(...weekStart.values());
   // So do the agents acr launched: their transcript is found from their brief.
   for (const x of readSessions()) {
-    if (x.ts < from || x.mode !== "terminal") continue;
+    if (x.ts < from || x.mode !== "terminal" || x.provider === "gemini") continue;
     const f = safe(() => agentTranscript(x), undefined);
     if (!f) continue;
     const sid = basename(f, ".jsonl");
@@ -248,16 +248,20 @@ async function countFable(accounts: { id: string; sevenReset: number | null }[])
 async function buildSnapshot(): Promise<HubSnapshot> {
   const s = await currentSnapshot();
   const sessions = new Map(readSessions().map((x) => [x.id, x]));
-  const weeks = fableWeeks(s.accounts);
+  const weeks = fableWeeks(s.accounts.filter((a) => a.provider !== "gemini"));
   const limits = readLimitsCache(); // read before Fable launches only (AGENTS.md): shown with their time
   return {
     ...s,
-    accounts: s.accounts.map((a) => ({
-      ...a,
-      fable: weeks?.get(a.id) ?? null,
-      limits: limits[a.id]?.limits ?? null,
-      limitsAt: limits[a.id]?.at ?? null,
-    })),
+    accounts: s.accounts.map((a) =>
+      a.provider === "gemini"
+        ? { ...a, fable: null, limits: null, limitsAt: null }
+        : {
+            ...a,
+            fable: weeks?.get(a.id) ?? null,
+            limits: limits[a.id]?.limits ?? null,
+            limitsAt: limits[a.id]?.at ?? null,
+          },
+    ),
     orchestrators: s.orchestrators.map((o) => {
       const f = o.running ? safe(() => orchTranscriptByName(o.project), undefined) : undefined;
       return {
@@ -269,7 +273,8 @@ async function buildSnapshot(): Promise<HubSnapshot> {
     }),
     agents: s.agents.map((a) => {
       const sess = sessions.get(a.id);
-      const f = sess && LIVE_STATES.includes(a.state) ? safe(() => agentTranscript(sess), undefined) : undefined;
+      const f =
+        sess && sess.provider !== "gemini" && LIVE_STATES.includes(a.state) ? safe(() => agentTranscript(sess), undefined) : undefined;
       return {
         ...a,
         activity: f ? safe(() => activityLine(f), null) : null,
@@ -300,13 +305,14 @@ async function agent(id: string): Promise<AgentDetail | undefined> {
   }
   const sess = readSessions().find((x) => x.id === id);
   if (!sess) return undefined;
-  const f = agentTranscript(sess);
+  const f = sess.provider === "gemini" ? undefined : agentTranscript(sess);
   return {
     id,
     title: sess.task,
     project: basename(sess.project),
     account: sess.account,
     model: sess.model,
+    provider: sess.provider ?? "claude",
     state: snap.agents.find((x) => x.id === id)?.state ?? "ended",
     messages: f ? lastMessages(f) : [],
     pending: snap.agents.find((x) => x.id === id)?.pending ?? null,

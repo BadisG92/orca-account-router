@@ -18,9 +18,11 @@ import { execFile, spawn } from "node:child_process";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { readGeminiAccountsAsync } from "./gemini.ts";
 import { readLiveTerminals } from "./launch.ts";
-import { DATA, writeAtomic } from "./store.ts";
+import { DATA, loadConfig, writeAtomic } from "./store.ts";
 import { type AppMemory, appMemory, PS, SIMCTL, type Simulators, simulatorsOf, TOP } from "./system.ts";
+import type { GeminiAccount } from "./types.ts";
 
 export interface Facts {
   at: number; // epoch ms
@@ -28,6 +30,7 @@ export interface Facts {
   memory: AppMemory | null; // null when top or ps never answered (a failed reading keeps the previous one)
   simulators?: Simulators | null; // null when simctl never answered (a failed reading keeps the previous one)
   simAt?: number; // epoch ms of the last simctl attempt
+  geminiAccounts?: GeminiAccount[]; // Orca-managed Antigravity accounts (read asynchronously; never credentials)
 }
 
 const FILE = join(DATA, "facts.json");
@@ -62,12 +65,21 @@ function load(): Facts | undefined {
 /** Read both facts now (top runs while Orca answers) and store them. Runs as `acr refresh-facts`. */
 export async function refreshFacts(): Promise<void> {
   const prev = load();
+  const geminiCfg = (() => {
+    try {
+      return loadConfig().gemini;
+    } catch {
+      return undefined;
+    }
+  })();
+  const gemini = readGeminiAccountsAsync(geminiCfg).catch(() => undefined);
   const simDue = !prev?.simAt || Date.now() - prev.simAt >= SIM_EVERY_MS || Date.now() < prev.simAt;
   const sims = simDue ? run(...SIMCTL, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined) : undefined;
   const top = run(...TOP, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined);
   const terminals = [...(readLiveTerminals() ?? prev?.terminals ?? [])];
   const ps = await run(...PS, { maxBuffer: 8 << 20, timeout: 10_000 }).catch(() => undefined);
   const topOut = await top;
+  const geminiAccounts = (await gemini) ?? prev?.geminiAccounts;
   // Under heavy load top can time out: the last memory per app is kept rather than none.
   const memory = topOut && ps ? appMemory(topOut.stdout, ps.stdout) : (prev?.memory ?? null);
   const simOut = await sims;
@@ -79,7 +91,17 @@ export async function refreshFacts(): Promise<void> {
   }
   const simAt = simDue ? Date.now() : prev?.simAt;
   try {
-    writeAtomic(FILE, JSON.stringify({ at: Date.now(), terminals, memory, simulators, simAt } satisfies Facts));
+    writeAtomic(
+      FILE,
+      JSON.stringify({
+        at: Date.now(),
+        terminals,
+        memory,
+        simulators,
+        simAt,
+        ...(geminiAccounts ? { geminiAccounts } : {}),
+      } satisfies Facts),
+    );
   } catch {
     // another refresh wrote the file at the same moment: its reading is as good
   }
