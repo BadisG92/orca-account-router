@@ -34,6 +34,7 @@ const AGY_DIR = join(HOME, ".gemini", "antigravity-cli");
 const AGY_SETTINGS_PATH = join(AGY_DIR, "settings.json");
 const AGY_BRAIN_DIR = join(AGY_DIR, "brain");
 const RUNNING_FILE = join(DATA, "gemini-running.json");
+const LAUNCH_LOCK = join(DATA, "gemini-launch.lock");
 const USAGE_FILE = join(DATA, "gemini-usage.json");
 const LIMITS_FILE = join(DATA, "gemini-limits.json");
 const CHILD_ENV = "JARVIS_CHILD=1 ACR_ROLE=worker ACR_PROVIDER=gemini";
@@ -228,7 +229,7 @@ export function runningGeminiSessions(
 export function pickGemini(
   accounts: GeminiAccount[],
   sessions: Session[],
-  liveTerminals: Set<string>,
+  liveTerminals: Set<string> | undefined,
   req: GeminiPickRequest,
   now: number,
   home: string,
@@ -244,47 +245,64 @@ export function pickGemini(
     return m && m.until > now ? m : undefined;
   };
 
-  const running = runningGeminiSessions(sessions, liveTerminals, liveHeadless);
+  const liveUnknown = liveTerminals === undefined;
+  const running = runningGeminiSessions(sessions, liveTerminals ?? new Set(), liveHeadless);
   const pinned = pinForGemini(req.pins, req.project, home);
+  const pinnedAccount = pinned ? matchAccount(pinned) : undefined;
 
-  if (running.length) {
-    const locked = accounts.find((a) => a.active) ?? accounts.find((a) => a.id === running[0].account);
-    if (!locked) return { ok: false, reason: "a Gemini session is running on an unknown account; wait for it to finish" };
+  if (running.length || liveUnknown) {
+    const whyLocked = liveUnknown ? "cannot verify live Orca terminals; refusing to switch Antigravity account" : undefined;
+    const locked = accounts.find((a) => a.active) ?? (running.length ? accounts.find((a) => a.id === running[0].account) : undefined);
+    if (!locked) {
+      return {
+        ok: false,
+        reason: whyLocked ?? "a Gemini session is running on an unknown account; wait for it to finish",
+      };
+    }
     if (req.account) {
       const wanted = matchAccount(req.account);
       if (!wanted) return { ok: false, reason: `unknown Gemini account "${req.account}"` };
       if (wanted.id !== locked.id) {
         return {
           ok: false,
-          reason: `cannot switch Antigravity account to "${wanted.id}" while a Gemini session is running on "${locked.id}"`,
+          reason: whyLocked ?? `cannot switch Antigravity account to "${wanted.id}" while a Gemini session is running on "${locked.id}"`,
         };
       }
     }
-    if (pinned && pinned !== locked.id) {
-      return {
-        ok: false,
-        reason: `project is pinned to "${pinned}", but a Gemini session is running on "${locked.id}"; wait for it to finish`,
-      };
+    if (pinned) {
+      if (!pinnedAccount) return { ok: false, reason: `project is pinned to unknown Gemini account "${pinned}"` };
+      if (pinnedAccount.id !== locked.id) {
+        return {
+          ok: false,
+          reason:
+            whyLocked ??
+            `project is pinned to "${pinnedAccount.id}", but a Gemini session is running on "${locked.id}"; wait for it to finish`,
+        };
+      }
     }
     if (!locked.loggedIn) return { ok: false, reason: `active Gemini account "${locked.id}" is signed out` };
     const lockedFull = fullMark(locked);
     if (lockedFull) {
       return {
         ok: false,
-        reason: `active Gemini account "${locked.id}" is marked full until local midnight (${lockedFull.reason}); wait for running session to finish`,
+        reason:
+          whyLocked ??
+          `active Gemini account "${locked.id}" is marked full until local midnight (${lockedFull.reason}); wait for running session to finish`,
       };
     }
     if (!allowsProject(locked)) {
       return {
         ok: false,
-        reason: `a Gemini session is running on "${locked.id}" (not allowed on ${req.project}); wait for it to finish`,
+        reason: whyLocked ?? `a Gemini session is running on "${locked.id}" (not allowed on ${req.project}); wait for it to finish`,
       };
     }
     return {
       ok: true,
       account: locked,
       switchAccount: false,
-      reason: "keeping active account while another Gemini session runs",
+      reason: liveUnknown
+        ? "keeping active account while Orca live terminals could not be verified"
+        : "keeping active account while another Gemini session runs",
     };
   }
 
@@ -299,9 +317,10 @@ export function pickGemini(
   }
 
   if (pinned) {
-    const a = matchAccount(pinned);
+    const a = pinnedAccount;
     if (!a) return { ok: false, reason: `project is pinned to unknown Gemini account "${pinned}"` };
     if (!a.loggedIn) return { ok: false, reason: `pinned Gemini account "${a.id}" is not logged in` };
+    if (!allowsProject(a)) return { ok: false, reason: `pinned Gemini account "${a.id}" may not serve ${req.project}` };
     const full = fullMark(a);
     if (full) return { ok: false, reason: `pinned Gemini account "${a.id}" is marked full until local midnight (${full.reason})` };
     return { ok: true, account: a, switchAccount: !a.active, reason: "pinned to this project" };
@@ -855,24 +874,37 @@ export function loadRunningGemini(file = RUNNING_FILE, alive: (pid: number) => b
   return readRunningFile(file).filter((r) => typeof r.pid === "number" && alive(r.pid));
 }
 
-export function withRunningGemini<T>(id: string, account: string, fn: () => T, file = RUNNING_FILE): T {
+/** Serialize `pickGemini -> selectGeminiAccount -> launch/register` so concurrent launches cannot switch accounts under each other. */
+export function withGeminiLaunchLock<T>(fn: () => T, file = LAUNCH_LOCK): T {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const add = () =>
-    withLock(file, () => {
-      const live = loadRunningGemini(file);
-      live.push({ id, account, pid: process.pid, ts: Math.floor(Date.now() / 1000) });
-      writeAtomic(file, JSON.stringify(live));
-    });
-  const remove = () =>
-    withLock(file, () => {
-      const live = loadRunningGemini(file).filter((r) => r.id !== id);
-      writeAtomic(file, JSON.stringify(live));
-    });
-  add();
+  const wrapped = withLock(file, () => ({ value: fn() }));
+  if (!wrapped) throw new Error("timed out waiting for Gemini launch lock");
+  return wrapped.value;
+}
+
+export function registerRunningGemini(id: string, account: string, file = RUNNING_FILE): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  withLock(file, () => {
+    const live = loadRunningGemini(file);
+    live.push({ id, account, pid: process.pid, ts: Math.floor(Date.now() / 1000) });
+    writeAtomic(file, JSON.stringify(live));
+  });
+}
+
+export function unregisterRunningGemini(id: string, file = RUNNING_FILE): void {
+  if (!existsSync(file)) return;
+  withLock(file, () => {
+    const live = loadRunningGemini(file).filter((r) => r.id !== id);
+    writeAtomic(file, JSON.stringify(live));
+  });
+}
+
+export function withRunningGemini<T>(id: string, account: string, fn: () => T, file = RUNNING_FILE): T {
+  registerRunningGemini(id, account, file);
   try {
     return fn();
   } finally {
-    remove();
+    unregisterRunningGemini(id, file);
   }
 }
 

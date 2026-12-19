@@ -29,10 +29,13 @@ import {
   parseProvider,
   pickGemini,
   recordGeminiTokens,
+  registerRunningGemini,
   resolveModel,
   resolveWorktreePath,
   syncGeminiUsage,
+  unregisterRunningGemini,
   validateGeminiEffort,
+  withGeminiLaunchLock,
   withRunningGemini,
 } from "../src/gemini.ts";
 import { ASK_RULE } from "../src/launch.ts";
@@ -230,6 +233,97 @@ test("pickGemini: honors forced account, pins, and project restrictions when idl
   if (pinned.ok) {
     assert.equal(pinned.account.id, "gemini-a");
     assert.equal(pinned.switchAccount, true);
+  }
+
+  // Finding 10: pin to an account not allowed on the project is refused even when idle.
+  const pinnedDisallowed = pickGemini(
+    accounts,
+    [],
+    new Set(),
+    { project: `${HOME}/Projects/other`, size: "s", pins: { "~/Projects/other": "gemini-a" } },
+    NOW,
+    HOME,
+  );
+  assert.equal(pinnedDisallowed.ok, false);
+  if (!pinnedDisallowed.ok) assert.match(pinnedDisallowed.reason, /may not serve/);
+
+  // Finding 10: pin specified by email or orcaId matches the locked account while a session runs.
+  const activeRun = [sess("gemini-b", { terminal: "term_pin" })];
+  const pinnedByEmail = pickGemini(
+    accounts,
+    activeRun,
+    new Set(["term_pin"]),
+    { project: `${HOME}/Projects/other`, size: "s", pins: { "~/Projects/other": "gemini-b@example.com" } },
+    NOW,
+    HOME,
+  );
+  assert.equal(pinnedByEmail.ok, true);
+  if (pinnedByEmail.ok) {
+    assert.equal(pinnedByEmail.account.id, "gemini-b");
+    assert.equal(pinnedByEmail.switchAccount, false);
+  }
+  const pinnedByOrcaId = pickGemini(
+    accounts,
+    activeRun,
+    new Set(["term_pin"]),
+    { project: `${HOME}/Projects/other`, size: "s", pins: { "~/Projects/other": "uuid-gemini-b" } },
+    NOW,
+    HOME,
+  );
+  assert.equal(pinnedByOrcaId.ok, true);
+});
+
+test("pickGemini refuses account switching when Orca live terminals cannot be verified (Finding 3) & launch lock/headless registration (Finding 4)", () => {
+  const accounts = [acct("gemini-a", { active: true }), acct("gemini-b", { active: false })];
+  // gemini-a has heavy 5h load, gemini-b has 0 load, but liveTerminals is undefined (Orca timeout/truncated).
+  const heavy = [sess("gemini-a", { ts: NOW - 60, size: "l" })];
+
+  // Must keep active account without switching rather than switching to gemini-b.
+  const kept = pickGemini(accounts, heavy, undefined, { project: `${HOME}/Projects/app`, size: "m" }, NOW, HOME);
+  assert.equal(kept.ok, true);
+  if (kept.ok) {
+    assert.equal(kept.account.id, "gemini-a");
+    assert.equal(kept.switchAccount, false);
+  }
+
+  // Requesting a non-active account while live terminals are unknown must be refused.
+  const refusedSwitch = pickGemini(
+    accounts,
+    heavy,
+    undefined,
+    { project: `${HOME}/Projects/app`, size: "m", account: "gemini-b" },
+    NOW,
+    HOME,
+  );
+  assert.equal(refusedSwitch.ok, false);
+  if (!refusedSwitch.ok) assert.match(refusedSwitch.reason, /cannot verify live Orca terminals/);
+
+  // Finding 4: registerRunningGemini inside launch lock immediately locks concurrent picks to the active account.
+  const dir = mkdtempSync(join(tmpdir(), "acr-gem-lock-"));
+  try {
+    const runFile = join(dir, "running.json");
+    const lockFile = join(dir, "launch.lock");
+    withGeminiLaunchLock(() => {
+      registerRunningGemini("head-1", "gemini-a", runFile);
+      const concurrent = pickGemini(
+        accounts,
+        [...heavy, sess("gemini-a", { id: "head-1", mode: "headless", ts: NOW })],
+        new Set(),
+        { project: `${HOME}/Projects/app`, size: "s" },
+        NOW,
+        HOME,
+        loadRunningGemini(runFile),
+      );
+      assert.equal(concurrent.ok, true);
+      if (concurrent.ok) {
+        assert.equal(concurrent.account.id, "gemini-a");
+        assert.equal(concurrent.switchAccount, false);
+      }
+    }, lockFile);
+    unregisterRunningGemini("head-1", runFile);
+    assert.equal(loadRunningGemini(runFile).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

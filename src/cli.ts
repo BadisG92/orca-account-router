@@ -72,11 +72,14 @@ import {
   pickGemini,
   readGeminiAccounts,
   recordGeminiTokens,
+  registerRunningGemini,
   resolveModel,
   runGeminiHeadless,
   selectGeminiAccount,
   syncGeminiUsage,
+  unregisterRunningGemini,
   validateGeminiEffort,
+  withGeminiLaunchLock,
 } from "./gemini.ts";
 import { AGY_BRAIN_DIR, agyTurnRunningOnScreen, findGeminiTranscript, geminiLastMessages, geminiLastTurnEnd } from "./gemini-transcript.ts";
 import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.ts";
@@ -346,7 +349,7 @@ function cmdPick(): void {
     const r = pickGemini(
       readGeminiAccounts(cfg.gemini),
       readSessions(),
-      liveTerminals(),
+      readLiveTerminals(),
       { project: req.project, size: req.size, account: req.account, pins: cfg.gemini?.pins, fullAccounts: loadGeminiFull(t) },
       t,
       HOME,
@@ -476,45 +479,88 @@ function cmdLaunch(headless: boolean): void {
 
 function launchGemini(headless: boolean, req: PickRequest, task: string, prompt: string): void {
   const cfg = loadConfig();
-  const sessions = readSessions();
-  const live = liveTerminals();
-  const t = now();
-  const r = pickGemini(
-    readGeminiAccounts(cfg.gemini),
-    sessions,
-    live,
-    { project: req.project, size: req.size, account: req.account, pins: cfg.gemini?.pins, fullAccounts: loadGeminiFull(t) },
-    t,
-    HOME,
-    loadRunningGemini(),
-  );
-  if (!r.ok) fail(`refused: ${r.reason}`);
-  if (!r.ok) return;
-  if (r.switchAccount) selectGeminiAccount(r.account);
   const id = newSessionId();
   const trusted = isTrusted(req.project, cfg.trustedRoots);
-  const session: Session = {
-    id,
-    ts: t,
-    provider: "gemini",
-    account: r.account.id,
-    project: req.project,
-    task,
-    model: req.model,
-    size: req.size,
-    mode: headless ? "headless" : "terminal",
-    reason: r.reason,
-    parent: process.env.ACR_ROLE === "orchestrator" ? process.env.ORCA_TERMINAL_HANDLE : undefined,
-  };
-  if (headless) {
+
+  // Findings 3 & 4: serialize pick -> selectAccount -> start/register under a lock, and use
+  // readLiveTerminals() (never silent empty Set on Orca timeout) so concurrent launches cannot
+  // switch Antigravity accounts out from under a running session.
+  const started = withGeminiLaunchLock(() => {
+    const sessions = readSessions();
+    const live = readLiveTerminals();
+    const t = now();
+    const r = pickGemini(
+      readGeminiAccounts(cfg.gemini),
+      sessions,
+      live,
+      { project: req.project, size: req.size, account: req.account, pins: cfg.gemini?.pins, fullAccounts: loadGeminiFull(t) },
+      t,
+      HOME,
+      loadRunningGemini(),
+    );
+    if (!r.ok) return { ok: false as const, reason: r.reason };
+    if (r.switchAccount) selectGeminiAccount(r.account);
+    const session: Session = {
+      id,
+      ts: t,
+      provider: "gemini",
+      account: r.account.id,
+      project: req.project,
+      task,
+      model: req.model,
+      size: req.size,
+      mode: headless ? "headless" : "terminal",
+      reason: r.reason,
+      parent: process.env.ACR_ROLE === "orchestrator" ? process.env.ORCA_TERMINAL_HANDLE : undefined,
+    };
+    if (headless) {
+      // Register PID in gemini-running.json BEFORE releasing the lock and before refresh() runs.
+      registerRunningGemini(id, r.account.id);
+      logSession(session);
+      return { ok: true as const, account: r.account, reason: r.reason, session };
+    }
+    session.terminal = launchGeminiTerminal({
+      prompt,
+      id,
+      title: `[${r.account.id}] ${task}`.slice(0, 60),
+      project: req.project,
+      worktree: (v.worktree as string) ?? `path:${req.project}`,
+      trusted,
+      trustedRoots: cfg.trustedRoots,
+      model: req.model,
+    });
+    if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
     logSession(session);
-    refresh();
-    const out = runGeminiHeadless({ id, account: r.account, prompt, project: req.project, trusted, model: req.model });
+    return { ok: true as const, account: r.account, reason: r.reason, session };
+  });
+
+  if (!started.ok) {
+    fail(`refused: ${started.reason}`);
+    return;
+  }
+
+  const { account, reason, session } = started;
+  if (headless) {
+    let out: { ok: boolean; output: string; stderr: string };
+    try {
+      refresh();
+      out = runGeminiHeadless({
+        id,
+        account,
+        prompt,
+        project: req.project,
+        trusted,
+        model: req.model,
+        alreadyRegistered: true,
+      });
+    } finally {
+      unregisterRunningGemini(id);
+    }
     const finishedAt = now();
     const quotaErr = detectGeminiQuotaError(out.stderr) ?? (!out.ok ? detectGeminiQuotaError(out.output) : undefined);
-    if (quotaErr) markGeminiAccountFull(r.account.id, finishedAt, quotaErr, id);
+    if (quotaErr) markGeminiAccountFull(account.id, finishedAt, quotaErr, id);
     const jsonCounts = parseGeminiJsonUsage(out.output);
-    if (jsonCounts) recordGeminiTokens(r.account.id, `session:${id}`, { [localDateKey(finishedAt)]: jsonCounts }, finishedAt);
+    if (jsonCounts) recordGeminiTokens(account.id, `session:${id}`, { [localDateKey(finishedAt)]: jsonCounts }, finishedAt);
     try {
       syncGeminiUsage(readSessions(), finishedAt);
     } catch {
@@ -525,24 +571,12 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
     if (!out.ok) process.exit(1);
     return;
   }
-  session.terminal = launchGeminiTerminal({
-    prompt,
-    id,
-    title: `[${r.account.id}] ${task}`.slice(0, 60),
-    project: req.project,
-    worktree: (v.worktree as string) ?? `path:${req.project}`,
-    trusted,
-    trustedRoots: cfg.trustedRoots,
-    model: req.model,
-  });
-  if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
-  logSession(session);
   refresh();
   const trust = session.terminal ? checkGeminiStartup(session.terminal) : "ready";
   if (trust === "needs-owner") console.error(`acr: ${req.project} is outside trustedRoots; answer Antigravity's trust prompt in Orca`);
   if (trust === "timeout") console.error(`acr: could not confirm the Gemini agent started; check terminal ${session.terminal}`);
   if (v.json) console.log(JSON.stringify({ ...session, trust }));
-  else console.log(`${id} on ${r.account.id} (${r.reason}); terminal ${session.terminal || "?"}`);
+  else console.log(`${id} on ${account.id} (${reason}); terminal ${session.terminal || "?"}`);
 }
 
 // --- weekly pace (burn.ts) ---------------------------------------------------------------------
