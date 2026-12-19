@@ -13,6 +13,7 @@ import { loadApprovals, loadRoles, pendingApprovals, undeliveredAnswers, visible
 import { accountBurns, type Burn } from "./burn.ts";
 import type { FableWeek } from "./fable.ts";
 import { facts } from "./facts.ts";
+import { type GeminiFullMap, geminiTokensTodayMap, geminiUsageLabel, loadGeminiFull, loadGeminiUsage } from "./gemini.ts";
 import { readHudLog } from "./hud.ts";
 import type { ScopedLimit } from "./limits.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
@@ -103,6 +104,9 @@ export interface Snapshot {
     limits?: ScopedLimit[] | null; // added by the hub: per-model weekly limits the plan reports (Fable…)
     limitsAt?: number | null; // when those limits were read (before a Fable launch, at most hourly)
     burn?: Burn | null; // weekly pace over 24 h and projected exhaustion (burn.ts)
+    tokensToday?: number; // for Gemini accounts: local tokens consumed today
+    usageLabel?: string; // for Gemini accounts: "utilisé aujourd'hui : N tokens"
+    fullUntil?: number | null; // for Gemini accounts: next local midnight when marked full, else null
   }[];
   // state: last status Orca reported for its terminal (working | waiting | done), "stopped" when
   // the terminal is gone, "running" when no status was seen yet.
@@ -163,6 +167,8 @@ export function buildSnapshot(
   now: number,
   system: SystemStats | undefined, // Mac health, read beforehand without blocking (undefined: unreadable)
   geminiAccounts: GeminiAccount[] = [],
+  geminiUsageToday: Record<string, number> = {},
+  geminiFull: GeminiFullMap = {},
 ): Snapshot {
   const agentStates = readAgentStates();
   const recent = sessions.filter((s) => s.ts > now - 48 * 3600).slice(-80);
@@ -210,20 +216,28 @@ export function buildSnapshot(
       burn: burns[s.account.id] ?? null,
     };
   });
-  const gemini: Snapshot["accounts"] = geminiAccounts.map((g) => ({
-    id: g.id,
-    provider: "gemini",
-    role: "worker",
-    loggedIn: g.loggedIn,
-    active: g.active,
-    five: null,
-    fiveReset: null,
-    seven: null,
-    sevenReset: null,
-    seenAt: null,
-    agents: agents.filter((a) => a.account === g.id && activeStates.includes(a.state)).length,
-    burn: null,
-  }));
+  const gemini: Snapshot["accounts"] = geminiAccounts.map((g) => {
+    const tokensToday = geminiUsageToday[g.id] ?? 0;
+    const mark = geminiFull[g.id];
+    const fullUntil = mark && mark.until > now ? mark.until : null;
+    return {
+      id: g.id,
+      provider: "gemini",
+      role: "worker",
+      loggedIn: g.loggedIn,
+      active: g.active,
+      five: null,
+      fiveReset: null,
+      seven: null,
+      sevenReset: null,
+      seenAt: null,
+      agents: agents.filter((a) => a.account === g.id && activeStates.includes(a.state)).length,
+      burn: null,
+      tokensToday,
+      usageLabel: geminiUsageLabel(tokensToday),
+      fullUntil,
+    };
+  });
   return {
     ts: now,
     accounts: [...claudeAccounts, ...gemini],
@@ -314,7 +328,20 @@ export async function currentSnapshot(): Promise<Snapshot> {
   const now = Math.floor(Date.now() / 1000);
   const orchestrators = loadOrchestrators();
   const states = accountStates(cfg, sessions, (dir) => loggedIn.has(dir));
-  const built = buildSnapshot(states, sessions, orchestrators, new Set(f.terminals), now, system, f.geminiAccounts ?? []);
+  const geminiAccounts = f.geminiAccounts ?? [];
+  const geminiUsageToday = geminiAccounts.length ? geminiTokensTodayMap(loadGeminiUsage(), now) : {};
+  const geminiFull = geminiAccounts.length ? loadGeminiFull(now) : {};
+  const built = buildSnapshot(
+    states,
+    sessions,
+    orchestrators,
+    new Set(f.terminals),
+    now,
+    system,
+    geminiAccounts,
+    geminiUsageToday,
+    geminiFull,
+  );
   // Orca can miss the end of a turn: a "working" Claude agent whose transcript closed its turn is shown done.
   const byId = new Map(sessions.map((x) => [x.id, x]));
   const snap = checkStates(

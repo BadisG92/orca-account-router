@@ -1,21 +1,35 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { geminiAccountViews, renderMarkdown } from "../src/dashboard.ts";
 import {
   buildGeminiPrompt,
+  checkGeminiTerminalQuotaErrors,
+  detectGeminiQuotaError,
   GEMINI_MODEL,
+  GEMINI_MODELS,
   geminiHeadlessArgs,
   geminiHeadlessEnv,
   geminiSettings,
   geminiTerminalCommand,
+  geminiTokensTodayMap,
+  geminiUsageLabel,
+  loadGeminiFull,
+  loadGeminiUsage,
   loadRunningGemini,
+  localDateKey,
+  markGeminiAccountFull,
+  nextLocalMidnight,
   parseGeminiAccounts,
+  parseGeminiJsonUsage,
+  parseGeminiTranscript,
   parseProvider,
   pickGemini,
+  recordGeminiTokens,
   resolveModel,
+  syncGeminiUsage,
   validateGeminiEffort,
   withRunningGemini,
 } from "../src/gemini.ts";
@@ -51,7 +65,7 @@ const sess = (account: string, over: Partial<Session> = {}): Session => ({
   ...over,
 });
 
-test("provider & model enforcement: Gemini allows only gemini-4-neon-high", () => {
+test("provider & model enforcement: Gemini allows only neon-high (default), neon-xhigh, carbon-high", () => {
   assert.equal(parseProvider(undefined), "claude");
   assert.equal(parseProvider("claude"), "claude");
   assert.equal(parseProvider("gemini"), "gemini");
@@ -59,16 +73,40 @@ test("provider & model enforcement: Gemini allows only gemini-4-neon-high", () =
 
   assert.equal(resolveModel("claude", undefined), "opus");
   assert.equal(resolveModel("claude", "sonnet"), "sonnet");
-  assert.equal(resolveModel("gemini", undefined), GEMINI_MODEL);
-  assert.equal(resolveModel("gemini", GEMINI_MODEL), GEMINI_MODEL);
-  for (const bad of ["opus", "sonnet", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon-low"]) {
-    assert.throws(() => resolveModel("gemini", bad), /only allows model/);
+
+  assert.deepEqual(GEMINI_MODELS, ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-high"]);
+  assert.equal(resolveModel("gemini", undefined), "gemini-4-neon-high");
+  for (const ok of GEMINI_MODELS) {
+    assert.equal(resolveModel("gemini", ok), ok);
+  }
+  for (const bad of [
+    "opus",
+    "sonnet",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-low",
+    "gemini-4-carbon",
+    "gemini-4-helium",
+    "gemini-4-helium-high",
+    "gemini-4-hydrogen",
+  ]) {
+    assert.throws(
+      () => resolveModel("gemini", bad),
+      /only allows models gemini-4-neon-high, gemini-4-neon-xhigh, gemini-4-carbon-high/,
+      `should refuse ${bad}`,
+    );
   }
 
-  assert.doesNotThrow(() => validateGeminiEffort(undefined));
-  assert.doesNotThrow(() => validateGeminiEffort("high"));
-  assert.throws(() => validateGeminiEffort("low"));
-  assert.throws(() => validateGeminiEffort("medium"));
+  assert.doesNotThrow(() => validateGeminiEffort(undefined, "gemini-4-neon-high"));
+  assert.doesNotThrow(() => validateGeminiEffort("high", "gemini-4-neon-high"));
+  assert.doesNotThrow(() => validateGeminiEffort("high", "gemini-4-carbon-high"));
+  assert.doesNotThrow(() => validateGeminiEffort("xhigh", "gemini-4-neon-xhigh"));
+  assert.throws(() => validateGeminiEffort("low", "gemini-4-neon-high"));
+  assert.throws(() => validateGeminiEffort("medium", "gemini-4-neon-high"));
+  assert.throws(() => validateGeminiEffort("xhigh", "gemini-4-neon-high"));
+  assert.throws(() => validateGeminiEffort("high", "gemini-4-neon-xhigh"));
+  assert.throws(() => validateGeminiEffort("medium", "gemini-4-carbon-high"));
 });
 
 test("parseGeminiAccounts: discovers Orca Antigravity accounts with collision-safe ids", () => {
@@ -235,8 +273,22 @@ test("worker prompt, session settings and launch commands", () => {
   assert.ok(cmd.includes(`agy --model '${GEMINI_MODEL}' --mode auto --settings '/tmp/s.json'`));
   assert.ok(cmd.includes("-i \"$(cat '/tmp/p.md')\""));
 
+  const cmdXhigh = geminiTerminalCommand("/tmp/p.md", "/tmp/s.json", "20261219-abcdef", "gemini-4-neon-xhigh");
+  assert.ok(cmdXhigh.includes("agy --model 'gemini-4-neon-xhigh' --mode auto"));
+
   const hArgs = geminiHeadlessArgs("/tmp/s.json");
   assert.deepEqual(hArgs, ["-p", "--model", GEMINI_MODEL, "--mode", "auto", "--output-format", "text", "--settings", "/tmp/s.json"]);
+  assert.deepEqual(geminiHeadlessArgs("/tmp/s.json", "gemini-4-carbon-high"), [
+    "-p",
+    "--model",
+    "gemini-4-carbon-high",
+    "--mode",
+    "auto",
+    "--output-format",
+    "text",
+    "--settings",
+    "/tmp/s.json",
+  ]);
 
   const env = geminiHeadlessEnv({ PATH: "/usr/bin", ORCA_TERMINAL_HANDLE: "term_1" }, "id-1");
   assert.equal("ORCA_TERMINAL_HANDLE" in env, false);
@@ -267,7 +319,237 @@ test("withRunningGemini tracks live headless PID and cleans up on completion", (
   }
 });
 
-test("dashboard and snapshot include Gemini accounts without emails or fake quotas", () => {
+test("local daily token usage: parses agy transcripts & JSON output, syncs idempotently per account and day", () => {
+  const todayIso = new Date(NOW * 1000).toISOString();
+  const yesterdayIso = new Date((NOW - 86400) * 1000).toISOString();
+  const todayKey = localDateKey(NOW);
+  const yesterdayKey = localDateKey(NOW - 86400);
+
+  // 1. Parse agy transcript.jsonl: deduplicates step_index and buckets per local calendar day.
+  const promptText = buildGeminiPrompt("Audit tests", { project: `${HOME}/Projects/app`, agentId: "20261219-aaa111" });
+  const transcriptLines = [
+    JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: todayIso,
+      content: `<USER_REQUEST>\n${promptText}\n</USER_REQUEST>`,
+    }),
+    JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: yesterdayIso,
+      model: "gemini-4-neon-high",
+      input_tokens: 1000,
+      cache_read_tokens: 2000,
+      output_tokens: 500,
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: todayIso,
+      model: "gemini-4-neon-high",
+      input_tokens: 8000,
+      cache_read_tokens: 12000,
+      output_tokens: 580,
+    }),
+    // Duplicate step_index 2 should overwrite (not double count).
+    JSON.stringify({
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: todayIso,
+      model: "gemini-4-neon-high",
+      input_tokens: 8000,
+      cache_read_tokens: 12000,
+      output_tokens: 580,
+    }),
+  ].join("\n");
+
+  const parsed = parseGeminiTranscript(transcriptLines, NOW);
+  assert.equal(parsed.agentId, "20261219-aaa111");
+  assert.equal(parsed.byDay[yesterdayKey]?.tokens, 3500);
+  assert.equal(parsed.byDay[todayKey]?.tokens, 20580);
+  assert.equal(parsed.quotaError, undefined);
+
+  // 2. Parse agy JSON & stream-json outputs.
+  const jsonUsage = parseGeminiJsonUsage(
+    JSON.stringify({ result: "ok", usage: { input_tokens: 1200, cache_read_tokens: 300, output_tokens: 400 } }),
+  );
+  assert.deepEqual(jsonUsage, { tokens: 1900, input: 1200, cacheRead: 300, output: 400 });
+
+  const ndjsonUsage = parseGeminiJsonUsage(
+    [
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 500, cache_read_tokens: 100, output_tokens: 50 }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 700, cache_read_tokens: 200, output_tokens: 80 }),
+    ].join("\n"),
+  );
+  assert.deepEqual(ndjsonUsage, { tokens: 1630, input: 1200, cacheRead: 300, output: 130 });
+  assert.equal(parseGeminiJsonUsage("plain text response"), null);
+
+  // 3. Sync from local brain directory into gemini-usage.json without double counting.
+  const dir = mkdtempSync(join(tmpdir(), "acr-gem-usage-"));
+  try {
+    const brainDir = join(dir, "brain");
+    const convLogs = join(brainDir, "conv-1", ".system_generated", "logs");
+    mkdirSync(convLogs, { recursive: true });
+    writeFileSync(join(convLogs, "transcript.jsonl"), `${transcriptLines}\n`);
+
+    const usageFile = join(dir, "gemini-usage.json");
+    const limitsFile = join(dir, "gemini-limits.json");
+    const sessions = [sess("gemini-a", { id: "20261219-aaa111", ts: NOW - 60 })];
+
+    const first = syncGeminiUsage(sessions, NOW, { brainDir, usageFile, limitsFile });
+    assert.equal(geminiTokensTodayMap(first.usage, NOW)["gemini-a"], 20580);
+
+    // Syncing again with unchanged transcript is idempotent (still 20580, never 41160).
+    const second = syncGeminiUsage(sessions, NOW + 10, { brainDir, usageFile, limitsFile });
+    assert.equal(geminiTokensTodayMap(second.usage, NOW)["gemini-a"], 20580);
+
+    // Recording a headless run on gemini-b adds to gemini-b without affecting gemini-a.
+    recordGeminiTokens(
+      "gemini-b",
+      "session:20261219-bbb222",
+      { [todayKey]: { tokens: 1900, input: 1200, cacheRead: 300, output: 400 } },
+      NOW,
+      {
+        file: usageFile,
+      },
+    );
+    const todayTotals = geminiTokensTodayMap(loadGeminiUsage(usageFile), NOW);
+    assert.equal(todayTotals["gemini-a"], 20580);
+    assert.equal(todayTotals["gemini-b"], 1900);
+    assert.equal(geminiUsageLabel(todayTotals["gemini-a"]), "utilisé aujourd'hui : 20580 tokens");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("quota / rate-limit error detection marks account full until local midnight and picker skips it", () => {
+  // 1. Detection patterns: matches genuine Gemini/Antigravity rate-limit/quota errors and ignores normal text.
+  assert.ok(detectGeminiQuotaError("\u001b[31mError: 429 Too Many Requests: RESOURCE_EXHAUSTED\u001b[0m"));
+  assert.ok(detectGeminiQuotaError("API error (429): Quota exceeded for quota metric 'GenerateContent'"));
+  assert.ok(detectGeminiQuotaError("You have exceeded your current quota, please check your plan."));
+  assert.ok(detectGeminiQuotaError("Rate limit exceeded. Please try again tomorrow."));
+  assert.ok(detectGeminiQuotaError("You've hit your daily usage limit for Gemini."));
+  assert.equal(detectGeminiQuotaError("Quota non relevé en local (aucun appel réseau)."), undefined);
+  assert.equal(detectGeminiQuotaError("detect a quota / rate-limit error in a Gemini worker's terminal"), undefined);
+  assert.equal(detectGeminiQuotaError("const status = 429; // all 207 tests passed"), undefined);
+
+  // 2. Local midnight calculation.
+  const midnight = nextLocalMidnight(NOW);
+  const midnightDate = new Date(midnight * 1000);
+  assert.ok(midnight > NOW);
+  assert.ok(midnight - NOW <= 86400);
+  assert.equal(midnightDate.getHours(), 0);
+  assert.equal(midnightDate.getMinutes(), 0);
+  assert.equal(midnightDate.getSeconds(), 0);
+
+  // 3. Terminal & transcript detection mark the account full until local midnight.
+  const dir = mkdtempSync(join(tmpdir(), "acr-gem-limit-"));
+  try {
+    const limitsFile = join(dir, "gemini-limits.json");
+    const brainDir = join(dir, "brain");
+    const usageFile = join(dir, "gemini-usage.json");
+
+    // (a) Terminal detection marks gemini-a full until local midnight.
+    const termSess = sess("gemini-a", { id: "20261219-term1", terminal: "term_q1", ts: NOW - 120 });
+    const termHits = checkGeminiTerminalQuotaErrors(
+      [termSess],
+      new Set(["term_q1"]),
+      NOW,
+      () => ["Working...", "Error: 429 Too Many Requests: RESOURCE_EXHAUSTED"],
+      limitsFile,
+    );
+    assert.equal(termHits.length, 1);
+    assert.equal(termHits[0].account, "gemini-a");
+    assert.equal(termHits[0].until, midnight);
+
+    // (b) Transcript error entry marks gemini-b full until local midnight.
+    const convLogs = join(brainDir, "conv-err", ".system_generated", "logs");
+    mkdirSync(convLogs, { recursive: true });
+    const promptB = buildGeminiPrompt("Run audit", { agentId: "20261219-log1" });
+    const errTranscript = [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(NOW * 1000).toISOString(),
+        content: promptB,
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "ERROR",
+        created_at: new Date(NOW * 1000).toISOString(),
+        error: "Quota exceeded for quota metric 'GenerateContent'",
+      }),
+    ].join("\n");
+    writeFileSync(join(convLogs, "transcript.jsonl"), `${errTranscript}\n`);
+    const logSess = sess("gemini-b", { id: "20261219-log1", ts: NOW - 60 });
+    const synced = syncGeminiUsage([logSess], NOW, { brainDir, usageFile, limitsFile });
+    assert.equal(synced.markedFull.length, 1);
+    assert.equal(synced.markedFull[0].account, "gemini-b");
+
+    // 4. Picker skips full accounts today and re-enables them after local midnight.
+    const accounts = [acct("gemini-a", { active: true }), acct("gemini-b"), acct("gemini-c")];
+    const fullNow = loadGeminiFull(NOW, limitsFile);
+    assert.ok(fullNow["gemini-a"]);
+    assert.ok(fullNow["gemini-b"]);
+
+    const picked = pickGemini(accounts, [], new Set(), { project: `${HOME}/Projects/app`, size: "m", fullAccounts: fullNow }, NOW, HOME);
+    assert.equal(picked.ok, true);
+    if (picked.ok) {
+      assert.equal(picked.account.id, "gemini-c");
+      assert.match(picked.reason, /skipped full until midnight: gemini-a, gemini-b/);
+    }
+
+    // Forcing or pinning a full account is refused.
+    const forcedFull = pickGemini(
+      accounts,
+      [],
+      new Set(),
+      { project: `${HOME}/Projects/app`, size: "m", account: "gemini-a", fullAccounts: fullNow },
+      NOW,
+      HOME,
+    );
+    assert.equal(forcedFull.ok, false);
+    if (!forcedFull.ok) assert.match(forcedFull.reason, /full until local midnight/);
+
+    // When every eligible account is marked full, picker refuses clearly.
+    markGeminiAccountFull("gemini-c", NOW, "Rate limit exceeded", "20261219-c", limitsFile);
+    const allFull = pickGemini(
+      accounts,
+      [],
+      new Set(),
+      { project: `${HOME}/Projects/app`, size: "m", fullAccounts: loadGeminiFull(NOW, limitsFile) },
+      NOW,
+      HOME,
+    );
+    assert.equal(allFull.ok, false);
+    if (!allFull.ok) assert.match(allFull.reason, /every eligible Gemini account is full until local midnight/);
+
+    // After local midnight, expired marks drop out and gemini-a (active) is selectable again.
+    const afterMidnight = midnight + 1;
+    assert.deepEqual(loadGeminiFull(afterMidnight, limitsFile), {});
+    const pickedNextDay = pickGemini(
+      accounts,
+      [],
+      new Set(),
+      { project: `${HOME}/Projects/app`, size: "m", fullAccounts: loadGeminiFull(afterMidnight, limitsFile) },
+      afterMidnight,
+      HOME,
+    );
+    assert.equal(pickedNextDay.ok, true);
+    if (pickedNextDay.ok) assert.equal(pickedNextDay.account.id, "gemini-a");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("dashboard and snapshot show local daily Gemini token consumption without fake remaining quotas", () => {
   const claudeStates: AccountState[] = [
     {
       account: {
@@ -285,17 +567,20 @@ test("dashboard and snapshot include Gemini accounts without emails or fake quot
   const geminiAccounts = [acct("gemini-a", { active: true }), acct("gemini-b")];
   const sessions = [sess("gemini-a", { terminal: "term_g1", task: "Audit docs" })];
   const live = new Set(["term_g1"]);
+  const usageToday = { "gemini-a": 20580, "gemini-b": 0 };
+  const midnight = nextLocalMidnight(NOW);
+  const fullMap = { "gemini-b": { until: midnight, markedAt: NOW - 30, reason: "429 RESOURCE_EXHAUSTED" } };
 
-  // Dashboard Markdown
-  const gViews = geminiAccountViews(geminiAccounts, sessions, live, NOW);
+  // Dashboard Markdown (`acr status` & DASHBOARD.md)
+  const gViews = geminiAccountViews(geminiAccounts, sessions, live, NOW, usageToday, fullMap);
   const md = renderMarkdown([], sessions, live, NOW, { gemini: gViews });
   assert.ok(md.includes("## Comptes Gemini (Antigravity)"));
-  assert.ok(md.includes(GEMINI_MODEL));
-  assert.ok(md.includes("| gemini-a | **oui** | oui | 1 | 1 | non relevé en local |"));
-  assert.ok(md.includes("| gemini-b | non | oui | 0 | 0 | non relevé en local |"));
+  for (const m of GEMINI_MODELS) assert.ok(md.includes(m));
+  assert.ok(md.includes("| gemini-a | **oui** | oui | 1 | 1 | utilisé aujourd'hui : 20580 tokens |"));
+  assert.ok(md.includes("| gemini-b | non | oui | 0 | 0 | utilisé aujourd'hui : 0 tokens (**plein jusqu'à minuit**) |"));
 
   // Snapshot for Le Hub
-  const snap = buildSnapshot(claudeStates, sessions, [], live, NOW, undefined, geminiAccounts);
+  const snap = buildSnapshot(claudeStates, sessions, [], live, NOW, undefined, geminiAccounts, usageToday, fullMap);
   const snapClaude = snap.accounts.find((a) => a.id === "perso");
   const snapGemA = snap.accounts.find((a) => a.id === "gemini-a");
   const snapGemB = snap.accounts.find((a) => a.id === "gemini-b");
@@ -305,8 +590,15 @@ test("dashboard and snapshot include Gemini accounts without emails or fake quot
   assert.equal(snapGemA?.agents, 1);
   assert.equal(snapGemA?.five, null);
   assert.equal(snapGemA?.seven, null);
+  assert.equal(snapGemA?.tokensToday, 20580);
+  assert.equal(snapGemA?.usageLabel, "utilisé aujourd'hui : 20580 tokens");
+  assert.equal(snapGemA?.fullUntil, null);
+
   assert.equal(snapGemB?.provider, "gemini");
   assert.equal(snapGemB?.active, false);
+  assert.equal(snapGemB?.tokensToday, 0);
+  assert.equal(snapGemB?.usageLabel, "utilisé aujourd'hui : 0 tokens");
+  assert.equal(snapGemB?.fullUntil, midnight);
   assert.equal(JSON.stringify(snap).includes("@example.com"), false, "snapshot must never expose emails");
 
   const snapAgent = snap.agents.find((a) => a.task === "Audit docs");

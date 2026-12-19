@@ -58,15 +58,24 @@ import { refreshFacts } from "./facts.ts";
 import { freezeBlocks, loadFreeze, saveFreeze } from "./freeze.ts";
 import {
   checkGeminiStartup,
-  GEMINI_MODEL,
+  checkGeminiTerminalQuotaErrors,
+  detectGeminiQuotaError,
+  GEMINI_MODELS,
+  geminiTokensTodayMap,
   launchGeminiTerminal,
+  loadGeminiFull,
   loadRunningGemini,
+  localDateKey,
+  markGeminiAccountFull,
+  parseGeminiJsonUsage,
   parseProvider,
   pickGemini,
   readGeminiAccounts,
+  recordGeminiTokens,
   resolveModel,
   runGeminiHeadless,
   selectGeminiAccount,
+  syncGeminiUsage,
   validateGeminiEffort,
 } from "./gemini.ts";
 import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.ts";
@@ -234,7 +243,17 @@ function refresh(): void {
   try {
     const cfg = loadConfig();
     const sessions = readSessions();
-    writeDashboard(accountStates(cfg, sessions), sessions, liveTerminals(), now(), readGeminiAccounts(cfg.gemini));
+    const t = now();
+    const geminiAccounts = readGeminiAccounts(cfg.gemini);
+    let usageToday: Record<string, number> | undefined;
+    if (geminiAccounts.length) {
+      try {
+        usageToday = geminiTokensTodayMap(syncGeminiUsage(sessions, t).usage, t);
+      } catch {
+        // transcript sync is best-effort
+      }
+    }
+    writeDashboard(accountStates(cfg, sessions), sessions, liveTerminals(), t, geminiAccounts, usageToday, loadGeminiFull(t));
   } catch {
     // the dashboard is a convenience; never let it break a launch
   }
@@ -288,7 +307,17 @@ function cmdStatus(): void {
   const sessions = readSessions();
   const states = accountStates(cfg, sessions);
   const live = liveTerminals();
-  writeDashboard(states, sessions, live, now(), readGeminiAccounts(cfg.gemini));
+  const t = now();
+  const geminiAccounts = readGeminiAccounts(cfg.gemini);
+  let usageToday: Record<string, number> | undefined;
+  if (geminiAccounts.length) {
+    try {
+      usageToday = geminiTokensTodayMap(syncGeminiUsage(sessions, t).usage, t);
+    } catch {
+      // best-effort sync
+    }
+  }
+  writeDashboard(states, sessions, live, t, geminiAccounts, usageToday, loadGeminiFull(t));
   const queue = loadQueue();
   if (v.json) {
     const dash = JSON.parse(readFileSync(`${CONFIG_FILE.replace(/accounts\.json$/, "")}dashboard.json`, "utf8"));
@@ -307,17 +336,18 @@ function cmdPick(): void {
   const req = request(provider);
   if (provider === "gemini") {
     try {
-      validateGeminiEffort(v.effort as string | undefined);
+      validateGeminiEffort(v.effort as string | undefined, req.model);
     } catch (e) {
       fail((e as Error).message);
     }
     const cfg = loadConfig();
+    const t = now();
     const r = pickGemini(
       readGeminiAccounts(cfg.gemini),
       readSessions(),
       liveTerminals(),
-      { project: req.project, size: req.size, account: req.account, pins: cfg.gemini?.pins },
-      now(),
+      { project: req.project, size: req.size, account: req.account, pins: cfg.gemini?.pins, fullAccounts: loadGeminiFull(t) },
+      t,
       HOME,
       loadRunningGemini(),
     );
@@ -330,14 +360,14 @@ function cmdPick(): void {
                 provider,
                 account: r.account.id,
                 orcaId: r.account.orcaId,
-                model: GEMINI_MODEL,
+                model: req.model,
                 switchAccount: r.switchAccount,
                 reason: r.reason,
               }
             : r,
         ),
       );
-    } else console.log(r.ok ? `${r.account.id}: ${r.reason} (model ${GEMINI_MODEL})` : `refused: ${r.reason}`);
+    } else console.log(r.ok ? `${r.account.id}: ${r.reason} (model ${req.model})` : `refused: ${r.reason}`);
     if (!r.ok) process.exit(2);
     return;
   }
@@ -354,11 +384,11 @@ function cmdLaunch(headless: boolean): void {
   const req = request(provider);
   if (provider === "gemini") {
     try {
-      validateGeminiEffort(v.effort as string | undefined);
+      validateGeminiEffort(v.effort as string | undefined, req.model);
     } catch (e) {
       fail((e as Error).message);
     }
-    if (v.mechanical) fail(`--mechanical uses Sonnet (Claude); Gemini agents always run "${GEMINI_MODEL}"`);
+    if (v.mechanical) fail(`--mechanical uses Sonnet (Claude); Gemini agents only run ${GEMINI_MODELS.join(", ")}`);
   }
   const effort = provider === "claude" ? (effortOption() ?? defaultEffort(req.model)) : undefined;
   const allowed = launchAllowed(process.env, req.project);
@@ -447,12 +477,13 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
   const cfg = loadConfig();
   const sessions = readSessions();
   const live = liveTerminals();
+  const t = now();
   const r = pickGemini(
     readGeminiAccounts(cfg.gemini),
     sessions,
     live,
-    { project: req.project, size: req.size, account: req.account, pins: cfg.gemini?.pins },
-    now(),
+    { project: req.project, size: req.size, account: req.account, pins: cfg.gemini?.pins, fullAccounts: loadGeminiFull(t) },
+    t,
     HOME,
     loadRunningGemini(),
   );
@@ -463,12 +494,12 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
   const trusted = isTrusted(req.project, cfg.trustedRoots);
   const session: Session = {
     id,
-    ts: now(),
+    ts: t,
     provider: "gemini",
     account: r.account.id,
     project: req.project,
     task,
-    model: GEMINI_MODEL,
+    model: req.model,
     size: req.size,
     mode: headless ? "headless" : "terminal",
     reason: r.reason,
@@ -477,7 +508,18 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
   if (headless) {
     logSession(session);
     refresh();
-    const out = runGeminiHeadless({ id, account: r.account, prompt, project: req.project, trusted });
+    const out = runGeminiHeadless({ id, account: r.account, prompt, project: req.project, trusted, model: req.model });
+    const finishedAt = now();
+    const quotaErr = detectGeminiQuotaError(out.stderr) ?? (!out.ok ? detectGeminiQuotaError(out.output) : undefined);
+    if (quotaErr) markGeminiAccountFull(r.account.id, finishedAt, quotaErr, id);
+    const jsonCounts = parseGeminiJsonUsage(out.output);
+    if (jsonCounts) recordGeminiTokens(r.account.id, `session:${id}`, { [localDateKey(finishedAt)]: jsonCounts }, finishedAt);
+    try {
+      syncGeminiUsage(readSessions(), finishedAt);
+    } catch {
+      // best-effort local transcript sync
+    }
+    refresh();
     console.log(out.output);
     if (!out.ok) process.exit(1);
     return;
@@ -489,6 +531,7 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
     project: req.project,
     worktree: (v.worktree as string) ?? `path:${req.project}`,
     trusted,
+    model: req.model,
   });
   if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
   logSession(session);
@@ -1142,6 +1185,25 @@ function notifyAgentParent(): Record<string, unknown> {
     turn = end.turn;
   }
   if (told === "blocked" && session.provider !== "gemini") transcript ??= findTranscript(session, v.session as string | undefined);
+  if (session.provider === "gemini") {
+    const t = now();
+    try {
+      const synced = syncGeminiUsage([session], t);
+      const hits = checkGeminiTerminalQuotaErrors([session], new Set([session.terminal]), t);
+      if (hits.length || synced.markedFull.length) {
+        told = "blocked";
+        writeAgentState(session.id, "blocked", t);
+        logNotify({
+          source: "gemini-quota",
+          account: session.account,
+          matched: session.id,
+          reason: hits[0]?.reason ?? synced.markedFull[0]?.reason,
+        });
+      }
+    } catch {
+      // best-effort Gemini usage/quota check
+    }
+  }
   return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told)) };
 }
 
@@ -1870,6 +1932,15 @@ const commands: Record<string, () => void> = {
       // Each step on its own: one failing (no config, Orca busy) must not skip the others.
       const steps = [
         () => recordSample(accountStates(loadConfig()), now()),
+        () => {
+          // Local Gemini daily token usage & terminal/log quota error detection (no network calls).
+          const t = now();
+          const sessions = readSessions();
+          const synced = syncGeminiUsage(sessions, t);
+          const hits = checkGeminiTerminalQuotaErrors(sessions, liveTerminals(), t);
+          for (const h of hits) logNotify({ source: "gemini-quota", account: h.account, matched: h.sessionId, reason: h.reason });
+          if (hits.length || synced.markedFull.length) refresh();
+        },
         redeliver, // questions Jarvis or Friday could not receive yet
         catchMissedTurnEnds, // agents whose end of turn Orca did not report
         watchClaudeStatus, // stalled orchestrators: is Claude itself down?

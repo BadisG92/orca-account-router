@@ -4,7 +4,7 @@
 
 import { join } from "node:path";
 import { accountBurns, type Burn, burnLabel } from "./burn.ts";
-import { GEMINI_MODEL } from "./gemini.ts";
+import { GEMINI_MODELS, type GeminiFullMap, geminiTokensTodayMap, geminiUsageLabel, loadGeminiFull, loadGeminiUsage } from "./gemini.ts";
 import { effectivePct } from "./pick.ts";
 import { readAgentStates } from "./snapshot.ts";
 import { type ClaudeStatus, type Failures, knownDegraded, readFailures, statusNote } from "./status.ts";
@@ -61,19 +61,37 @@ export interface GeminiAccountView {
   loggedIn: boolean;
   running: number;
   recent24h: number;
+  tokensToday: number; // local consumption recorded today for this account
+  usageLabel: string; // "utilisé aujourd'hui : N tokens"
+  fullUntil: number | null; // epoch seconds (next local midnight) when rate-limited, else null
 }
 
-export function geminiAccountViews(accounts: GeminiAccount[], sessions: Session[], live: Set<string>, now: number): GeminiAccountView[] {
-  return accounts.map((a) => ({
-    id: a.id,
-    label: a.label,
-    provider: "gemini",
-    role: "worker",
-    active: a.active,
-    loggedIn: a.loggedIn,
-    running: sessions.filter((x) => x.provider === "gemini" && x.account === a.id && x.terminal && live.has(x.terminal)).length,
-    recent24h: sessions.filter((x) => x.provider === "gemini" && x.account === a.id && x.ts > now - 24 * 3600).length,
-  }));
+export function geminiAccountViews(
+  accounts: GeminiAccount[],
+  sessions: Session[],
+  live: Set<string>,
+  now: number,
+  usageToday: Record<string, number> = {},
+  fullAccounts: GeminiFullMap = {},
+): GeminiAccountView[] {
+  return accounts.map((a) => {
+    const tokensToday = usageToday[a.id] ?? 0;
+    const mark = fullAccounts[a.id];
+    const fullUntil = mark && mark.until > now ? mark.until : null;
+    return {
+      id: a.id,
+      label: a.label,
+      provider: "gemini",
+      role: "worker",
+      active: a.active,
+      loggedIn: a.loggedIn,
+      running: sessions.filter((x) => x.provider === "gemini" && x.account === a.id && x.terminal && live.has(x.terminal)).length,
+      recent24h: sessions.filter((x) => x.provider === "gemini" && x.account === a.id && x.ts > now - 24 * 3600).length,
+      tokensToday,
+      usageLabel: geminiUsageLabel(tokensToday),
+      fullUntil,
+    };
+  });
 }
 
 export function renderMarkdown(
@@ -110,18 +128,20 @@ export function renderMarkdown(
   }
   const gemini = claude.gemini ?? [];
   if (gemini.length) {
+    const models = GEMINI_MODELS.map((m, i) => `\`${m}\`${i === 0 ? " (défaut)" : ""}`).join(", ");
     lines.push(
       "",
       "## Comptes Gemini (Antigravity)",
       "",
-      `Modèle imposé : \`${GEMINI_MODEL}\`. Quota non relevé en local (aucun appel réseau).`,
+      `Modèles autorisés : ${models}. Pas de quota restant en direct (consommation locale enregistrée par jour).`,
       "",
-      "| Compte | Actif | Connecté | Agents actifs | Lancés (24 h) | Quota |",
+      "| Compte | Actif | Connecté | Agents actifs | Lancés (24 h) | Usage local |",
       "|---|---|---|---|---|---|",
     );
     for (const g of gemini) {
+      const status = g.fullUntil ? `${g.usageLabel} (**plein jusqu'à minuit**)` : g.usageLabel;
       lines.push(
-        `| ${g.id} | ${g.active ? "**oui**" : "non"} | ${g.loggedIn ? "oui" : "**non**"} | ${g.running} | ${g.recent24h} | non relevé en local |`,
+        `| ${g.id} | ${g.active ? "**oui**" : "non"} | ${g.loggedIn ? "oui" : "**non**"} | ${g.running} | ${g.recent24h} | ${status} |`,
       );
     }
   }
@@ -171,11 +191,15 @@ export function writeDashboard(
   live: Set<string>,
   now = Math.floor(Date.now() / 1000),
   geminiAccounts: GeminiAccount[] = [],
+  geminiUsageToday?: Record<string, number>,
+  geminiFull?: GeminiFullMap,
 ): void {
   const base = accountViews(states, sessions, live, now);
   const burns = accountBurns(states, (id) => base.find((x) => x.id === id)?.sevenDay ?? null, now);
   const views = base.map((x) => ({ ...x, burn: burns[x.id] ?? null }));
-  const gemini = geminiAccountViews(geminiAccounts, sessions, live, now);
+  const usageToday = geminiUsageToday ?? (geminiAccounts.length ? geminiTokensTodayMap(loadGeminiUsage(), now) : {});
+  const full = geminiFull ?? (geminiAccounts.length ? loadGeminiFull(now) : {});
+  const gemini = geminiAccountViews(geminiAccounts, sessions, live, now, usageToday, full);
   writeAtomic(
     join(DATA, "DASHBOARD.md"),
     renderMarkdown(views, sessions, live, now, {

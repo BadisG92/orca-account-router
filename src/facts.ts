@@ -18,9 +18,9 @@ import { execFile, spawn } from "node:child_process";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { readGeminiAccountsAsync } from "./gemini.ts";
+import { readGeminiAccountsAsync, syncGeminiUsage } from "./gemini.ts";
 import { readLiveTerminals } from "./launch.ts";
-import { DATA, loadConfig, writeAtomic } from "./store.ts";
+import { DATA, loadConfig, readSessions, writeAtomic } from "./store.ts";
 import { type AppMemory, appMemory, PS, SIMCTL, type Simulators, simulatorsOf, TOP } from "./system.ts";
 import type { GeminiAccount } from "./types.ts";
 
@@ -90,6 +90,11 @@ export async function refreshFacts(): Promise<void> {
     // unreadable output: keep the previous reading
   }
   const simAt = simDue ? Date.now() : prev?.simAt;
+  try {
+    syncGeminiUsage(readSessions(), Math.floor(Date.now() / 1000));
+  } catch {
+    // local transcript sync must never break facts refresh
+  }
   try {
     writeAtomic(
       FILE,

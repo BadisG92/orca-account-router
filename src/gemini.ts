@@ -1,12 +1,17 @@
 // Gemini (Antigravity CLI, `agy`) as a second worker provider alongside Claude Code.
 //
 // Accounts come from Orca (`orca account list --json`), never by reading credentials or vault files.
-// Quota is NOT read over the network: no `agy usage` call is made here (owner's local-only rule).
-// Every Gemini worker runs `gemini-4-neon-high` only, and acr never switches the active Antigravity
-// account while another Gemini session is running.
+// Quota is NOT read over the network: no `agy usage` call is made here (owner's local-only rule,
+// and Google Teams trial accounts expose no live remaining quota anyway).
+// Instead, acr tracks local daily token consumption per Antigravity account from each worker's own
+// local `agy` transcripts (or JSON output), and marks an account full until the next local midnight
+// whenever a quota / rate-limit error appears in a worker's terminal or logs.
+// Allowed models: `gemini-4-neon-high` (default), `gemini-4-neon-xhigh`, `gemini-4-carbon-high`.
+// Never lower (no medium/low, no helium), and acr never switches the active Antigravity account
+// while another Gemini session is running.
 
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { pidAlive } from "./admission.ts";
@@ -18,13 +23,20 @@ import type { GeminiAccount, GeminiConfig, Provider, Session, Size } from "./typ
 
 const runAsync = promisify(execFile);
 
-// Badis's rule: every Gemini agent runs Gemini Neon High, nothing else.
+// Badis's rule (2026-12-19): Gemini workers may run only these three models, never lower.
 export const GEMINI_MODEL = "gemini-4-neon-high";
+export const GEMINI_MODELS = ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-high"] as const;
+export type GeminiModel = (typeof GEMINI_MODELS)[number];
 export const PROVIDERS: readonly Provider[] = ["claude", "gemini"];
 
-const AGY_SETTINGS_PATH = join(HOME, ".gemini", "antigravity-cli", "settings.json");
+const AGY_DIR = join(HOME, ".gemini", "antigravity-cli");
+const AGY_SETTINGS_PATH = join(AGY_DIR, "settings.json");
+const AGY_BRAIN_DIR = join(AGY_DIR, "brain");
 const RUNNING_FILE = join(DATA, "gemini-running.json");
+const USAGE_FILE = join(DATA, "gemini-usage.json");
+const LIMITS_FILE = join(DATA, "gemini-limits.json");
 const CHILD_ENV = "JARVIS_CHILD=1 ACR_ROLE=worker ACR_PROVIDER=gemini";
+const USAGE_RETENTION_DAYS = 30;
 
 export interface RunningGemini {
   id: string;
@@ -33,11 +45,42 @@ export interface RunningGemini {
   ts: number;
 }
 
+export interface GeminiTokenCounts {
+  tokens: number; // total tokens consumed (input + cacheRead + output)
+  input: number;
+  cacheRead: number;
+  output: number;
+}
+
+export interface GeminiUsageSource {
+  account: string;
+  byDay: Record<string, GeminiTokenCounts>; // local YYYY-MM-DD -> counts
+  convId?: string;
+  mtimeMs?: number;
+  size?: number;
+}
+
+export interface GeminiUsageStore {
+  version: 1;
+  sources: Record<string, GeminiUsageSource>; // keyed by "session:<id>" so syncing is idempotent
+  daily: Record<string, Record<string, GeminiTokenCounts>>; // accountId -> local YYYY-MM-DD -> counts
+}
+
+export interface GeminiFullMark {
+  until: number; // epoch seconds (next local midnight)
+  markedAt: number; // epoch seconds when detected
+  reason: string; // short matched error snippet
+  sessionId?: string;
+}
+
+export type GeminiFullMap = Record<string, GeminiFullMark>;
+
 export interface GeminiPickRequest {
   project: string;
   size: Size;
   account?: string;
   pins?: Record<string, string>;
+  fullAccounts?: GeminiFullMap;
 }
 
 export type GeminiPickResult = { ok: true; account: GeminiAccount; switchAccount: boolean; reason: string } | { ok: false; reason: string };
@@ -51,20 +94,21 @@ export function parseProvider(value: string | undefined): Provider {
 
 /**
  * Resolve the model for a provider.
- * Claude defaults to "opus" and accepts any alias; Gemini is strictly locked to GEMINI_MODEL.
+ * Claude defaults to "opus" and accepts any alias; Gemini accepts only the three allowed high/xhigh models.
  */
 export function resolveModel(provider: Provider, rawModel: string | undefined): string {
   if (provider === "claude") return rawModel ?? "opus";
-  if (rawModel !== undefined && rawModel !== GEMINI_MODEL) {
-    throw new Error(`Gemini provider only allows model "${GEMINI_MODEL}" (got "${rawModel}")`);
-  }
-  return GEMINI_MODEL;
+  if (rawModel === undefined) return GEMINI_MODEL;
+  if ((GEMINI_MODELS as readonly string[]).includes(rawModel)) return rawModel;
+  throw new Error(`Gemini provider only allows models ${GEMINI_MODELS.join(", ")} (got "${rawModel}")`);
 }
 
-/** Gemini Neon High has fixed high effort; reject conflicting --effort flags. */
-export function validateGeminiEffort(rawEffort: string | undefined): void {
-  if (rawEffort !== undefined && rawEffort !== "high") {
-    throw new Error(`Gemini model "${GEMINI_MODEL}" has fixed high effort; omit --effort (got "${rawEffort}")`);
+/** Each allowed Gemini model encodes its fixed effort (`high` or `xhigh`); reject conflicting `--effort`. */
+export function validateGeminiEffort(rawEffort: string | undefined, model: string = GEMINI_MODEL): void {
+  if (rawEffort === undefined) return;
+  const expected = model.endsWith("-xhigh") ? "xhigh" : "high";
+  if (rawEffort !== expected) {
+    throw new Error(`Gemini model "${model}" has fixed ${expected} effort; omit --effort (got "${rawEffort}")`);
   }
 }
 
@@ -174,8 +218,9 @@ export function runningGeminiSessions(
  * Rules:
  * 1. Never switch the active Antigravity account while another Gemini session is running: `agy` shares
  *    one active login on the host, so switching would pull the account out from under a live session.
- *    While one runs, we keep using the active account (when eligible) or refuse if another was requested.
- * 2. When no Gemini session is running: honor `--account` or a project pin; otherwise spread the load
+ *    While one runs, we keep using the active account (when eligible and not marked full) or refuse.
+ * 2. Accounts marked full on a quota / rate-limit error stay skipped until the next local midnight.
+ * 3. When no Gemini session is running: honor `--account` or a project pin; otherwise spread the load
  *    across eligible logged-in accounts by lowest 5 h weighted load, fewest 24 h launches, least recently
  *    used, and finally the currently active account (avoids unnecessary switches when tied).
  */
@@ -193,6 +238,10 @@ export function pickGemini(
   const matchAccount = (selector: string): GeminiAccount | undefined =>
     accounts.find((a) => a.id === selector || a.orcaId === selector || (a.email && a.email === selector));
   const allowsProject = (a: GeminiAccount) => a.projects.some((g) => matchesProject(g, req.project, home));
+  const fullMark = (a: GeminiAccount): GeminiFullMark | undefined => {
+    const m = req.fullAccounts?.[a.id];
+    return m && m.until > now ? m : undefined;
+  };
 
   const running = runningGeminiSessions(sessions, liveTerminals, liveHeadless);
   const pinned = pinForGemini(req.pins, req.project, home);
@@ -217,6 +266,13 @@ export function pickGemini(
       };
     }
     if (!locked.loggedIn) return { ok: false, reason: `active Gemini account "${locked.id}" is signed out` };
+    const lockedFull = fullMark(locked);
+    if (lockedFull) {
+      return {
+        ok: false,
+        reason: `active Gemini account "${locked.id}" is marked full until local midnight (${lockedFull.reason}); wait for running session to finish`,
+      };
+    }
     if (!allowsProject(locked)) {
       return {
         ok: false,
@@ -236,6 +292,8 @@ export function pickGemini(
     if (!a) return { ok: false, reason: `unknown Gemini account "${req.account}"` };
     if (!a.loggedIn) return { ok: false, reason: `Gemini account "${a.id}" is not logged in` };
     if (!allowsProject(a)) return { ok: false, reason: `Gemini account "${a.id}" may not serve ${req.project}` };
+    const full = fullMark(a);
+    if (full) return { ok: false, reason: `Gemini account "${a.id}" is marked full until local midnight (${full.reason})` };
     return { ok: true, account: a, switchAccount: !a.active, reason: "forced by caller" };
   }
 
@@ -243,11 +301,21 @@ export function pickGemini(
     const a = matchAccount(pinned);
     if (!a) return { ok: false, reason: `project is pinned to unknown Gemini account "${pinned}"` };
     if (!a.loggedIn) return { ok: false, reason: `pinned Gemini account "${a.id}" is not logged in` };
+    const full = fullMark(a);
+    if (full) return { ok: false, reason: `pinned Gemini account "${a.id}" is marked full until local midnight (${full.reason})` };
     return { ok: true, account: a, switchAccount: !a.active, reason: "pinned to this project" };
   }
 
-  const eligible = accounts.filter((a) => a.loggedIn && allowsProject(a));
-  if (!eligible.length) return { ok: false, reason: `no logged-in Gemini account may serve ${req.project}` };
+  const allowed = accounts.filter((a) => a.loggedIn && allowsProject(a));
+  if (!allowed.length) return { ok: false, reason: `no logged-in Gemini account may serve ${req.project}` };
+  const skippedFull = allowed.filter((a) => !!fullMark(a));
+  const eligible = allowed.filter((a) => !fullMark(a));
+  if (!eligible.length) {
+    return {
+      ok: false,
+      reason: `every eligible Gemini account is full until local midnight (${skippedFull.map((a) => a.id).join(", ")})`,
+    };
+  }
 
   const geminiSessions = sessions.filter((s) => s.provider === "gemini");
   const stats = eligible.map((a) => {
@@ -269,16 +337,497 @@ export function pickGemini(
   );
 
   const best = stats[0];
-  const why =
+  const baseWhy =
     best.count24h === 0
-      ? "least recent Gemini load (0 launches in 24h; quota not read locally)"
-      : `least recent Gemini load (${best.count5h} in 5h, ${best.count24h} in 24h; quota not read locally)`;
+      ? "least recent Gemini load (0 launches in 24h)"
+      : `least recent Gemini load (${best.count5h} in 5h, ${best.count24h} in 24h)`;
+  const why = skippedFull.length ? `${baseWhy}; skipped full until midnight: ${skippedFull.map((a) => a.id).join(", ")}` : baseWhy;
   return { ok: true, account: best.a, switchAccount: !best.a.active, reason: why };
 }
 
 /** Switch Orca's active Antigravity account before launching a Gemini worker. */
 export function selectGeminiAccount(account: GeminiAccount): void {
   orca(["account", "select", "--agent", "antigravity", "--account", account.orcaId]);
+}
+
+// --- local daily token usage & rate-limit tracking -------------------------------------------
+
+/** Local calendar day key ("YYYY-MM-DD") for an epoch timestamp in seconds. */
+export function localDateKey(epochSec: number): string {
+  const d = new Date(epochSec * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/** Epoch seconds of the next local midnight (00:00:00 of the following local calendar day). */
+export function nextLocalMidnight(nowSec: number): number {
+  const d = new Date(nowSec * 1000);
+  d.setHours(24, 0, 0, 0);
+  return Math.floor(d.getTime() / 1000);
+}
+
+/** Honest French display string for local daily Gemini consumption (no fake remaining quota). */
+export function geminiUsageLabel(tokensToday: number): string {
+  return `utilisé aujourd'hui : ${Math.max(0, Math.round(tokensToday))} tokens`;
+}
+
+// Patterns for genuine Gemini / Antigravity quota or rate-limit errors.
+// Kept specific so ordinary docs/code mentioning the word "quota" or number 429 never false-trigger.
+const ANSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[a-zA-Z]`, "g");
+const GEMINI_QUOTA_PATTERNS: readonly RegExp[] = [
+  /\bRESOURCE_EXHAUSTED\b/,
+  /\b(?:http|status|code|error)\s*[:(]?\s*429\b/i,
+  /\b429\s+too\s+many\s+requests\b/i,
+  /\btoo\s+many\s+requests\b/i,
+  /\bquota\s+(?:exceeded|exhausted|depleted|limit\s+(?:reached|exceeded))\b/i,
+  /\bexceeded\s+(?:your|the)\s+(?:current\s+|daily\s+)?quota\b/i,
+  /\bout\s+of\s+quota\b/i,
+  /\brate[\s-]limit(?:ed|\s+(?:exceeded|reached|hit))\b/i,
+  /\b(?:hit|reached)\s+(?:your|the)\s+(?:daily\s+)?(?:rate|usage|quota)\s+limit\b/i,
+  /\b(?:daily|account)\s+(?:quota|usage)\s+limit\s+(?:reached|exceeded)\b/i,
+];
+
+/**
+ * Detect a quota / rate-limit error in a Gemini worker's terminal output, headless stderr/stdout,
+ * or log text. Returns the short matching line (<= 120 chars), or undefined when none is found.
+ */
+export function detectGeminiQuotaError(text: string): string | undefined {
+  const clean = text.replace(ANSI_RE, "");
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/\s+/g, " ");
+    if (!line) continue;
+    for (const re of GEMINI_QUOTA_PATTERNS) {
+      if (re.test(line)) return line.slice(0, 120);
+    }
+  }
+  return undefined;
+}
+
+const emptyCounts = (): GeminiTokenCounts => ({ tokens: 0, input: 0, cacheRead: 0, output: 0 });
+const addCounts = (a: GeminiTokenCounts, b: GeminiTokenCounts): GeminiTokenCounts => ({
+  tokens: a.tokens + b.tokens,
+  input: a.input + b.input,
+  cacheRead: a.cacheRead + b.cacheRead,
+  output: a.output + b.output,
+});
+
+function nonNegInt(v: unknown): number {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v) ? Number(v) : 0;
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function countsFromObject(obj: Record<string, unknown>): GeminiTokenCounts | null {
+  const input = nonNegInt(obj.input_tokens ?? obj.inputTokens ?? obj.prompt_tokens ?? obj.promptTokenCount ?? obj.input ?? obj.prompt);
+  const cacheRead = nonNegInt(
+    obj.cache_read_tokens ??
+      obj.cacheReadTokens ??
+      obj.cached_content_token_count ??
+      obj.cachedContentTokenCount ??
+      obj.cached ??
+      obj.cacheRead,
+  );
+  const output = nonNegInt(
+    obj.output_tokens ?? obj.outputTokens ?? obj.completion_tokens ?? obj.candidatesTokenCount ?? obj.output ?? obj.candidates,
+  );
+  const total = nonNegInt(obj.total_tokens ?? obj.totalTokens ?? obj.totalTokenCount ?? obj.total);
+  const sum = input + cacheRead + output;
+  if (sum > 0) return { tokens: sum, input, cacheRead, output };
+  if (total > 0) return { tokens: total, input: 0, cacheRead: 0, output: 0 };
+  return null;
+}
+
+/**
+ * Extract token usage from `agy`'s JSON or NDJSON output (`--output-format json` / `stream-json`).
+ * Returns null if the string is not JSON or carries no positive token counts.
+ */
+export function parseGeminiJsonUsage(raw: string): GeminiTokenCounts | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const extractFromEntry = (entry: unknown): GeminiTokenCounts | null => {
+    if (!entry || typeof entry !== "object") return null;
+    const o = entry as Record<string, unknown>;
+    for (const key of ["usage", "tokenUsage", "token_usage", "usageMetadata", "metrics"]) {
+      const sub = o[key];
+      if (sub && typeof sub === "object") {
+        const c = countsFromObject(sub as Record<string, unknown>);
+        if (c) return c;
+      }
+    }
+    const stats = o.stats as { models?: Record<string, { tokens?: Record<string, unknown> }> } | undefined;
+    if (stats?.models && typeof stats.models === "object") {
+      let acc = emptyCounts();
+      for (const m of Object.values(stats.models)) {
+        const c = m?.tokens && typeof m.tokens === "object" ? countsFromObject(m.tokens) : null;
+        if (c) acc = addCounts(acc, c);
+      }
+      if (acc.tokens > 0) return acc;
+    }
+    return countsFromObject(o);
+  };
+
+  // Single JSON document first.
+  try {
+    return extractFromEntry(JSON.parse(trimmed));
+  } catch {
+    // Fall through to NDJSON (`stream-json`).
+  }
+
+  let acc = emptyCounts();
+  let resultUsage: GeminiTokenCounts | null = null;
+  for (const line of trimmed.split("\n")) {
+    const l = line.trim();
+    if (!l.startsWith("{")) continue;
+    try {
+      const obj = JSON.parse(l) as Record<string, unknown>;
+      const c = extractFromEntry(obj);
+      if (!c) continue;
+      if (obj.type === "result" || obj.type === "summary") resultUsage = c;
+      else acc = addCounts(acc, c);
+    } catch {
+      // ignore non-JSON lines
+    }
+  }
+  if (resultUsage && resultUsage.tokens > 0) return resultUsage;
+  return acc.tokens > 0 ? acc : null;
+}
+
+export interface ParsedGeminiTranscript {
+  agentId?: string;
+  firstUserPrompt?: string;
+  firstUserAt?: number;
+  byDay: Record<string, GeminiTokenCounts>;
+  quotaError?: { at: number; reason: string };
+}
+
+function stripUserRequestWrapper(content: string): string {
+  const trimmed = content.trim();
+  const m = /^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>$/.exec(trimmed);
+  return (m ? m[1] : trimmed).trim();
+}
+
+function parseIsoEpoch(ts: unknown): number | undefined {
+  if (typeof ts !== "string") return undefined;
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : undefined;
+}
+
+/**
+ * Parse an Antigravity CLI `transcript.jsonl` file (`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`).
+ * Sums `PLANNER_RESPONSE` token counts per local day (deduplicated by `step_index`) and inspects error entries
+ * for quota / rate-limit errors (ignoring normal prompt and tool output text to avoid false positives).
+ */
+export function parseGeminiTranscript(jsonlText: string, fallbackTs = Math.floor(Date.now() / 1000)): ParsedGeminiTranscript {
+  let agentId: string | undefined;
+  let firstUserPrompt: string | undefined;
+  let firstUserAt: number | undefined;
+  const plannerSteps = new Map<string, { day: string; counts: GeminiTokenCounts }>();
+  let quotaError: { at: number; reason: string } | undefined;
+
+  const lines = jsonlText.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let e: Record<string, unknown>;
+    try {
+      e = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue; // partial line while agy writes
+    }
+    const type = typeof e.type === "string" ? e.type : "";
+    const status = typeof e.status === "string" ? e.status : "";
+    const at = parseIsoEpoch(e.created_at) ?? fallbackTs;
+
+    if (type === "USER_INPUT" && firstUserPrompt === undefined && typeof e.content === "string") {
+      firstUserPrompt = stripUserRequestWrapper(e.content);
+      firstUserAt = at;
+      const m = /^Agent ID:\s*([a-zA-Z0-9_-]+)\s*$/m.exec(firstUserPrompt);
+      if (m) agentId = m[1];
+      continue;
+    }
+
+    if (type === "PLANNER_RESPONSE") {
+      const c = countsFromObject(e);
+      if (c) {
+        const key = typeof e.step_index === "number" ? `step:${e.step_index}` : `line:${i}`;
+        plannerSteps.set(key, { day: localDateKey(at), counts: c });
+      }
+    }
+
+    // Only inspect genuine error entries/fields for quota errors, never USER_INPUT or tool outputs.
+    const isErrorEntry = status === "ERROR" || type.includes("ERROR") || e.error !== undefined;
+    if (isErrorEntry) {
+      const parts: string[] = [];
+      if (typeof e.error === "string") parts.push(e.error);
+      else if (e.error && typeof e.error === "object") {
+        const errObj = e.error as Record<string, unknown>;
+        if (typeof errObj.message === "string") parts.push(errObj.message);
+        if (typeof errObj.status === "string") parts.push(errObj.status);
+        if (typeof errObj.code === "number" || typeof errObj.code === "string") parts.push(`code ${errObj.code}`);
+        parts.push(JSON.stringify(e.error));
+      }
+      if (typeof e.message === "string") parts.push(e.message);
+      if (typeof e.content === "string") parts.push(e.content);
+      const found = detectGeminiQuotaError(parts.join("\n"));
+      if (found && (!quotaError || at >= quotaError.at)) quotaError = { at, reason: found };
+    }
+  }
+
+  const byDay: Record<string, GeminiTokenCounts> = {};
+  for (const { day, counts } of plannerSteps.values()) {
+    byDay[day] = byDay[day] ? addCounts(byDay[day], counts) : counts;
+  }
+  return { agentId, firstUserPrompt, firstUserAt, byDay, quotaError };
+}
+
+function emptyUsageStore(): GeminiUsageStore {
+  return { version: 1, sources: {}, daily: {} };
+}
+
+function recomputeDaily(sources: Record<string, GeminiUsageSource>, cutoffDay: string): Record<string, Record<string, GeminiTokenCounts>> {
+  const daily: Record<string, Record<string, GeminiTokenCounts>> = {};
+  for (const src of Object.values(sources)) {
+    for (const [day, counts] of Object.entries(src.byDay)) {
+      if (day < cutoffDay || counts.tokens <= 0) continue;
+      daily[src.account] ??= {};
+      daily[src.account][day] = daily[src.account][day] ? addCounts(daily[src.account][day], counts) : { ...counts };
+    }
+  }
+  return daily;
+}
+
+/** Read `~/.acr/gemini-usage.json` (fast local read, safe for `acr hub serve`). */
+export function loadGeminiUsage(file = USAGE_FILE): GeminiUsageStore {
+  if (!existsSync(file)) return emptyUsageStore();
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<GeminiUsageStore>;
+    return {
+      version: 1,
+      sources: parsed.sources && typeof parsed.sources === "object" ? parsed.sources : {},
+      daily: parsed.daily && typeof parsed.daily === "object" ? parsed.daily : {},
+    };
+  } catch {
+    return emptyUsageStore();
+  }
+}
+
+/** Tokens recorded today (local date) for each Antigravity account. */
+export function geminiTokensTodayMap(store: GeminiUsageStore, nowSec: number): Record<string, number> {
+  const today = localDateKey(nowSec);
+  const out: Record<string, number> = {};
+  for (const [account, byDay] of Object.entries(store.daily)) {
+    out[account] = byDay[today]?.tokens ?? 0;
+  }
+  return out;
+}
+
+/**
+ * Record local token usage for an account under `sourceId` (idempotent per sourceId: re-recording the
+ * same session replaces its counts rather than double-counting).
+ */
+export function recordGeminiTokens(
+  account: string,
+  sourceId: string,
+  byDay: Record<string, GeminiTokenCounts>,
+  nowSec: number,
+  opts: { mtimeMs?: number; size?: number; file?: string } = {},
+): GeminiUsageStore {
+  const file = opts.file ?? USAGE_FILE;
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const cutoffDay = localDateKey(nowSec - USAGE_RETENTION_DAYS * 86400);
+  const prunedByDay: Record<string, GeminiTokenCounts> = {};
+  for (const [day, counts] of Object.entries(byDay)) {
+    if (day >= cutoffDay && counts.tokens > 0) prunedByDay[day] = counts;
+  }
+  return (
+    withLock(file, () => {
+      const store = loadGeminiUsage(file);
+      store.sources[sourceId] = {
+        account,
+        byDay: prunedByDay,
+        ...(opts.mtimeMs !== undefined ? { mtimeMs: opts.mtimeMs } : {}),
+        ...(opts.size !== undefined ? { size: opts.size } : {}),
+      };
+      store.daily = recomputeDaily(store.sources, cutoffDay);
+      writeAtomic(file, JSON.stringify(store));
+      return store;
+    }) ?? loadGeminiUsage(file)
+  );
+}
+
+/** Read active full-until-midnight marks from `~/.acr/gemini-limits.json` (expired marks are filtered out). */
+export function loadGeminiFull(nowSec: number, file = LIMITS_FILE): GeminiFullMap {
+  if (!existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as GeminiFullMap;
+    if (!parsed || typeof parsed !== "object") return {};
+    const active: GeminiFullMap = {};
+    for (const [id, mark] of Object.entries(parsed)) {
+      if (mark && typeof mark.until === "number" && mark.until > nowSec) active[id] = mark;
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Mark an Antigravity account full until the next local midnight (00:00:00 tomorrow) after a
+ * quota / rate-limit error. Expired entries are pruned on write.
+ */
+export function markGeminiAccountFull(
+  account: string,
+  nowSec: number,
+  reason: string,
+  sessionId?: string,
+  file = LIMITS_FILE,
+): GeminiFullMark {
+  const until = nextLocalMidnight(nowSec);
+  const mark: GeminiFullMark = { until, markedAt: nowSec, reason: reason.slice(0, 120), ...(sessionId ? { sessionId } : {}) };
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  withLock(file, () => {
+    const current = loadGeminiFull(nowSec, file);
+    if (!current[account] || current[account].until < until) {
+      current[account] = mark;
+      writeAtomic(file, JSON.stringify(current));
+    }
+  });
+  return mark;
+}
+
+/**
+ * Sync local Gemini token usage and transcript quota errors from Antigravity's local `brain` directory.
+ * Matches each conversation's `transcript.jsonl` to an acr Gemini session by its embedded `Agent ID:`
+ * header (or exact saved prompt within +/- 15 min) and caches `(mtimeMs, size)` so unchanged transcripts
+ * are skipped without re-reading.
+ */
+export function syncGeminiUsage(
+  sessions: Session[],
+  nowSec: number,
+  opts: { brainDir?: string; promptsDir?: string; usageFile?: string; limitsFile?: string } = {},
+): { usage: GeminiUsageStore; markedFull: { account: string; reason: string; until: number }[] } {
+  const brainDir = opts.brainDir ?? AGY_BRAIN_DIR;
+  const promptsDir = opts.promptsDir ?? join(DATA, "prompts");
+  const usageFile = opts.usageFile ?? USAGE_FILE;
+  const limitsFile = opts.limitsFile ?? LIMITS_FILE;
+
+  const store = loadGeminiUsage(usageFile);
+  const markedFull: { account: string; reason: string; until: number }[] = [];
+  const geminiSessions = sessions.filter((s) => s.provider === "gemini");
+  if (!geminiSessions.length || !existsSync(brainDir)) return { usage: store, markedFull };
+
+  const byId = new Map(geminiSessions.map((s) => [s.id, s]));
+  const promptCache = new Map<string, string | null>();
+  const savedPrompt = (id: string): string | null => {
+    if (promptCache.has(id)) return promptCache.get(id) ?? null;
+    const p = join(promptsDir, `${id}.md`);
+    const text = existsSync(p) ? readFileSync(p, "utf8").trim() : null;
+    promptCache.set(id, text);
+    return text;
+  };
+
+  // Cache by conversation id too so unmatched non-acr conversations are not re-read every tick.
+  const cutoffSec = nowSec - USAGE_RETENTION_DAYS * 86400;
+  const cutoffDay = localDateKey(cutoffSec);
+  const updates = new Map<string, GeminiUsageSource>();
+
+  let dirs: string[];
+  try {
+    dirs = readdirSync(brainDir);
+  } catch {
+    return { usage: store, markedFull };
+  }
+
+  for (const convId of dirs) {
+    const file = join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
+    if (!existsSync(file)) continue;
+    let st: { mtimeMs: number; size: number };
+    try {
+      st = statSync(file);
+    } catch {
+      continue;
+    }
+    if (st.mtimeMs / 1000 < cutoffSec || st.size === 0) continue;
+
+    // Fast path: already matched to a session and unchanged on disk.
+    const cached = Object.values(store.sources).find((v) => v.convId === convId && v.mtimeMs === st.mtimeMs && v.size === st.size);
+    if (cached) continue;
+
+    let text: string;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    const parsed = parseGeminiTranscript(text, Math.floor(st.mtimeMs / 1000));
+    let matched: Session | undefined = parsed.agentId ? byId.get(parsed.agentId) : undefined;
+    if (!matched && parsed.firstUserPrompt) {
+      const refAt = parsed.firstUserAt ?? Math.floor(st.mtimeMs / 1000);
+      matched = geminiSessions.find((s) => Math.abs(s.ts - refAt) <= 900 && savedPrompt(s.id) === parsed.firstUserPrompt);
+    }
+    if (!matched) continue;
+
+    const sourceId = `session:${matched.id}`;
+    const prev = store.sources[sourceId];
+    if (!prev || prev.convId !== convId || prev.mtimeMs !== st.mtimeMs || prev.size !== st.size) {
+      const pruned: Record<string, GeminiTokenCounts> = {};
+      for (const [day, counts] of Object.entries(parsed.byDay)) {
+        if (day >= cutoffDay && counts.tokens > 0) pruned[day] = counts;
+      }
+      updates.set(sourceId, { account: matched.account, byDay: pruned, convId, mtimeMs: st.mtimeMs, size: st.size });
+    }
+
+    // If a quota / rate-limit error happened today in this worker's transcript, mark its account full until midnight.
+    if (parsed.quotaError && nextLocalMidnight(parsed.quotaError.at) > nowSec) {
+      const mark = markGeminiAccountFull(matched.account, parsed.quotaError.at, parsed.quotaError.reason, matched.id, limitsFile);
+      markedFull.push({ account: matched.account, reason: mark.reason, until: mark.until });
+    }
+  }
+
+  if (!updates.size) return { usage: store, markedFull };
+
+  mkdirSync(dirname(usageFile), { recursive: true, mode: 0o700 });
+  const updated =
+    withLock(usageFile, () => {
+      const fresh = loadGeminiUsage(usageFile);
+      for (const [k, v] of updates) fresh.sources[k] = v;
+      fresh.daily = recomputeDaily(fresh.sources, cutoffDay);
+      writeAtomic(usageFile, JSON.stringify(fresh));
+      return fresh;
+    }) ?? loadGeminiUsage(usageFile);
+  return { usage: updated, markedFull };
+}
+
+/**
+ * Inspect live Gemini worker terminals for quota / rate-limit errors and mark affected accounts full
+ * until local midnight. Accepts an optional screen reader for unit tests.
+ */
+export function checkGeminiTerminalQuotaErrors(
+  sessions: Session[],
+  live: Set<string>,
+  nowSec: number,
+  readScreen: (handle: string) => string[] = (handle) =>
+    orca(["terminal", "read", "--terminal", handle, "--screen"], 4000).terminal?.tail ?? [],
+  limitsFile = LIMITS_FILE,
+): { sessionId: string; account: string; reason: string; until: number }[] {
+  const hits: { sessionId: string; account: string; reason: string; until: number }[] = [];
+  for (const s of sessions) {
+    if (s.provider !== "gemini" || s.mode !== "terminal" || !s.terminal || !live.has(s.terminal)) continue;
+    if (s.ts < nowSec - 48 * 3600) continue;
+    let tail: string[];
+    try {
+      tail = readScreen(s.terminal);
+    } catch {
+      continue;
+    }
+    const reason = detectGeminiQuotaError(tail.join("\n"));
+    if (!reason) continue;
+    const mark = markGeminiAccountFull(s.account, nowSec, reason, s.id, limitsFile);
+    hits.push({ sessionId: s.id, account: s.account, reason: mark.reason, until: mark.until });
+  }
+  return hits;
 }
 
 // --- headless live-session tracking ----------------------------------------------------------
@@ -337,13 +886,17 @@ export function loadOwnerRules(home = HOME): { claudeMd?: string; userMd?: strin
  * flag. We prepend the worker rules and Badis's profile directly so every Gemini worker follows
  * the same rules without needing workspace access to `~/.claude`.
  */
-export function buildGeminiPrompt(taskPrompt: string, opts: { claudeMd?: string; userMd?: string; project?: string } = {}): string {
+export function buildGeminiPrompt(
+  taskPrompt: string,
+  opts: { claudeMd?: string; userMd?: string; project?: string; agentId?: string } = {},
+): string {
   const parts = [
     "# Worker rules (acr · Gemini)",
     CHILD_LANGUAGE,
     "Read and obey the project's `AGENTS.md` completely (Antigravity truncates auto-loaded rule files past 24 KB: read the full file before editing).",
     "You are a delegated worker (`ACR_ROLE=worker`): never launch other agents; ask your orchestrator instead.",
   ];
+  if (opts.agentId) parts.push(`Agent ID: ${opts.agentId}`);
   if (opts.project) parts.push(`Project workspace: ${opts.project}`);
   if (opts.claudeMd) parts.push("## Global rules (~/.claude/CLAUDE.md)", opts.claudeMd);
   if (opts.userMd) parts.push("## Owner profile (~/.claude/USER.md)", opts.userMd);
@@ -386,13 +939,13 @@ function saveGeminiSettings(id: string, opts: { project: string; worktreePath?: 
 }
 
 /** Shell command run in an Orca terminal for a Gemini worker. */
-export function geminiTerminalCommand(promptFile: string, settingsFile: string, id: string): string {
-  return `${CHILD_ENV} ACR_AGENT_ID=${shq(id)} agy --model ${shq(GEMINI_MODEL)} --mode auto --settings ${shq(settingsFile)} -i "$(cat ${shq(promptFile)})"`;
+export function geminiTerminalCommand(promptFile: string, settingsFile: string, id: string, model: string = GEMINI_MODEL): string {
+  return `${CHILD_ENV} ACR_AGENT_ID=${shq(id)} agy --model ${shq(model)} --mode auto --settings ${shq(settingsFile)} -i "$(cat ${shq(promptFile)})"`;
 }
 
 /** Arguments for a headless `agy -p` run (prompt goes on stdin). */
-export function geminiHeadlessArgs(settingsFile: string): string[] {
-  return ["-p", "--model", GEMINI_MODEL, "--mode", "auto", "--output-format", "text", "--settings", settingsFile];
+export function geminiHeadlessArgs(settingsFile: string, model: string = GEMINI_MODEL): string[] {
+  return ["-p", "--model", model, "--mode", "auto", "--output-format", "text", "--settings", settingsFile];
 }
 
 /** Environment for a headless Gemini run: drops Orca per-terminal variables so the child stands alone. */
@@ -410,8 +963,10 @@ export function launchGeminiTerminal(opts: {
   project: string;
   worktree: string;
   trusted: boolean;
+  model?: string;
 }): string {
-  const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project });
+  const model = opts.model ?? GEMINI_MODEL;
+  const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project, agentId: opts.id });
   const promptFile = savePrompt(opts.id, fullPrompt);
   const worktreePath = opts.worktree.startsWith("path:") ? opts.worktree.slice(5) : undefined;
   const settingsFile = saveGeminiSettings(opts.id, { project: opts.project, worktreePath, trusted: opts.trusted });
@@ -423,7 +978,7 @@ export function launchGeminiTerminal(opts: {
     "--title",
     opts.title,
     "--command",
-    geminiTerminalCommand(promptFile, settingsFile, opts.id),
+    geminiTerminalCommand(promptFile, settingsFile, opts.id, model),
     "--keep-open",
   ]);
   return result?.terminal?.handle ?? result?.handle ?? "";
@@ -451,21 +1006,32 @@ export function checkGeminiStartup(handle: string, timeoutMs = 15_000): "ready" 
   return "timeout";
 }
 
-/** Run Antigravity CLI headless (`agy -p`) in `project`; returns its text answer. */
-export function runGeminiHeadless(opts: { id: string; account: GeminiAccount; prompt: string; project: string; trusted: boolean }): {
+/** Run Antigravity CLI headless (`agy -p`) in `project`; returns its text answer and stderr. */
+export function runGeminiHeadless(opts: {
+  id: string;
+  account: GeminiAccount;
+  prompt: string;
+  project: string;
+  trusted: boolean;
+  model?: string;
+}): {
   ok: boolean;
   output: string;
+  stderr: string;
 } {
-  const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project });
+  const model = opts.model ?? GEMINI_MODEL;
+  const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project, agentId: opts.id });
   const settingsFile = saveGeminiSettings(opts.id, { project: opts.project, trusted: opts.trusted });
   return withRunningGemini(opts.id, opts.account.id, () => {
-    const r = spawnSync("agy", geminiHeadlessArgs(settingsFile), {
+    const r = spawnSync("agy", geminiHeadlessArgs(settingsFile, model), {
       cwd: opts.project,
       env: geminiHeadlessEnv(process.env, opts.id),
       input: fullPrompt,
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
     });
-    return { ok: r.status === 0, output: (r.stdout || r.stderr || "").trim() };
+    const stdout = (r.stdout || "").trim();
+    const stderr = (r.stderr || "").trim();
+    return { ok: r.status === 0, output: stdout || stderr, stderr };
   });
 }
