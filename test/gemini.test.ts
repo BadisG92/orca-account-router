@@ -16,6 +16,7 @@ import {
   geminiTerminalCommand,
   geminiTokensTodayMap,
   geminiUsageLabel,
+  gitWorktreeCommonDir,
   loadGeminiFull,
   loadGeminiUsage,
   loadRunningGemini,
@@ -29,6 +30,7 @@ import {
   pickGemini,
   recordGeminiTokens,
   resolveModel,
+  resolveWorktreePath,
   syncGeminiUsage,
   validateGeminiEffort,
   withRunningGemini,
@@ -258,6 +260,18 @@ test("worker prompt, session settings and launch commands", () => {
     `${HOME}/Projects/app.worktrees/feat`,
   ]);
 
+  // Untrusted worktree is NOT auto-trusted even when the main project is trusted (Finding 9).
+  const untrustedWt = JSON.parse(
+    geminiSettings({
+      project: `${HOME}/Projects/app`,
+      worktreePath: "/tmp/foreign-wt",
+      trusted: true,
+      worktreeTrusted: false,
+      existingTrusted: [`${HOME}/Projects/other`],
+    }),
+  );
+  assert.deepEqual(untrustedWt.trustedWorkspaces, [`${HOME}/Projects/other`, `${HOME}/Projects/app`]);
+
   // Untrusted project is NOT added to trustedWorkspaces.
   const untrustedSettings = JSON.parse(
     geminiSettings({
@@ -268,18 +282,31 @@ test("worker prompt, session settings and launch commands", () => {
   );
   assert.deepEqual(untrustedSettings.trustedWorkspaces, [`${HOME}/Projects/other`]);
 
+  // Finding 5: --no-server isolates the language server so ACR_ROLE=worker and ORCA_TERMINAL_HANDLE hold.
   const cmd = geminiTerminalCommand("/tmp/p.md", "/tmp/s.json", "20261219-abcdef");
   assert.ok(cmd.includes("JARVIS_CHILD=1 ACR_ROLE=worker ACR_PROVIDER=gemini"));
-  assert.ok(cmd.includes(`agy --model '${GEMINI_MODEL}' --mode auto --settings '/tmp/s.json'`));
-  assert.ok(cmd.includes("-i \"$(cat '/tmp/p.md')\""));
+  assert.ok(cmd.includes(`agy --no-server --model '${GEMINI_MODEL}' --mode auto --settings '/tmp/s.json'`));
+  assert.ok(cmd.includes("-i=\"$(cat '/tmp/p.md')\""));
 
-  const cmdXhigh = geminiTerminalCommand("/tmp/p.md", "/tmp/s.json", "20261219-abcdef", "gemini-4-neon-xhigh");
-  assert.ok(cmdXhigh.includes("agy --model 'gemini-4-neon-xhigh' --mode auto"));
+  const cmdXhigh = geminiTerminalCommand("/tmp/p.md", "/tmp/s.json", "20261219-abcdef", "gemini-4-neon-xhigh", ["/repo/.git"]);
+  assert.ok(cmdXhigh.includes("agy --no-server --model 'gemini-4-neon-xhigh' --mode auto --settings '/tmp/s.json' --add-dir '/repo/.git'"));
 
-  const hArgs = geminiHeadlessArgs("/tmp/s.json");
-  assert.deepEqual(hArgs, ["-p", "--model", GEMINI_MODEL, "--mode", "auto", "--output-format", "text", "--settings", "/tmp/s.json"]);
-  assert.deepEqual(geminiHeadlessArgs("/tmp/s.json", "gemini-4-carbon-high"), [
-    "-p",
+  // Finding 1 & 5: -p=<prompt> passes prompt without swallowing --model, and --no-server isolates headless runs.
+  const hArgs = geminiHeadlessArgs("/tmp/s.json", GEMINI_MODEL, "Audit docs");
+  assert.deepEqual(hArgs, [
+    "--no-server",
+    "--model",
+    GEMINI_MODEL,
+    "--mode",
+    "auto",
+    "--output-format",
+    "text",
+    "--settings",
+    "/tmp/s.json",
+    "-p=Audit docs",
+  ]);
+  assert.deepEqual(geminiHeadlessArgs("/tmp/s.json", "gemini-4-carbon-high", "-leading-dash", ["/repo/.git"]), [
+    "--no-server",
     "--model",
     "gemini-4-carbon-high",
     "--mode",
@@ -288,7 +315,46 @@ test("worker prompt, session settings and launch commands", () => {
     "text",
     "--settings",
     "/tmp/s.json",
+    "--add-dir",
+    "/repo/.git",
+    "-p=-leading-dash",
   ]);
+
+  // Finding 1: ordinary business JSON with generic keys (`total`, `input`, `output`) must not count as tokens.
+  assert.equal(parseGeminiJsonUsage(JSON.stringify({ total: 42, input: 10, output: 32 })), null);
+
+  // Finding 9: resolveWorktreePath supports non-`path:` Orca selectors and gitWorktreeCommonDir finds `<main>/.git`.
+  const fakeWorktrees = [{ id: "r1::/Users/dev/wt-id", path: "/Users/dev/wt-id", name: "feat-x", branch: "feat/x", identity: "id-x" }];
+  assert.equal(
+    resolveWorktreePath("path:/Users/dev/p", () => fakeWorktrees),
+    "/Users/dev/p",
+  );
+  assert.equal(
+    resolveWorktreePath("branch:feat/x", () => fakeWorktrees),
+    "/Users/dev/wt-id",
+  );
+  assert.equal(
+    resolveWorktreePath("name:feat-x", () => fakeWorktrees),
+    "/Users/dev/wt-id",
+  );
+  assert.equal(
+    resolveWorktreePath("id:r1::/Users/dev/wt-id", () => fakeWorktrees),
+    "/Users/dev/wt-id",
+  );
+  const wtTmp = mkdtempSync(join(tmpdir(), "acr-wt-"));
+  try {
+    const mainGit = join(wtTmp, "main", ".git");
+    const wtGit = join(mainGit, "worktrees", "gem");
+    const wtDir = join(wtTmp, "wt-gem");
+    mkdirSync(wtGit, { recursive: true });
+    mkdirSync(wtDir, { recursive: true });
+    writeFileSync(join(wtGit, "commondir"), "../..\n");
+    writeFileSync(join(wtDir, ".git"), `gitdir: ${wtGit}\n`);
+    assert.equal(gitWorktreeCommonDir(wtDir), mainGit);
+    assert.equal(gitWorktreeCommonDir(join(wtTmp, "main")), undefined);
+  } finally {
+    rmSync(wtTmp, { recursive: true, force: true });
+  }
 
   const env = geminiHeadlessEnv({ PATH: "/usr/bin", ORCA_TERMINAL_HANDLE: "term_1" }, "id-1");
   assert.equal("ORCA_TERMINAL_HANDLE" in env, false);

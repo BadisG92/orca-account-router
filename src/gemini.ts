@@ -12,12 +12,12 @@
 
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { pidAlive } from "./admission.ts";
 import { withLock } from "./approvals.ts";
 import { unwrapUserRequest } from "./gemini-transcript.ts";
-import { CHILD_LANGUAGE, orca, savePrompt, shq } from "./launch.ts";
+import { CHILD_LANGUAGE, isTrusted, orca, savePrompt, shq } from "./launch.ts";
 import { COST_5H, matchesProject } from "./pick.ts";
 import { DATA, HOME, writeAtomic } from "./store.ts";
 import type { GeminiAccount, GeminiConfig, Provider, Session, Size } from "./types.ts";
@@ -419,20 +419,29 @@ function nonNegInt(v: unknown): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
-function countsFromObject(obj: Record<string, unknown>): GeminiTokenCounts | null {
-  const input = nonNegInt(obj.input_tokens ?? obj.inputTokens ?? obj.prompt_tokens ?? obj.promptTokenCount ?? obj.input ?? obj.prompt);
+function countsFromObject(obj: Record<string, unknown>, allowGeneric: boolean): GeminiTokenCounts | null {
+  const input = nonNegInt(
+    obj.input_tokens ??
+      obj.inputTokens ??
+      obj.prompt_tokens ??
+      obj.promptTokenCount ??
+      (allowGeneric ? (obj.input ?? obj.prompt) : undefined),
+  );
   const cacheRead = nonNegInt(
     obj.cache_read_tokens ??
       obj.cacheReadTokens ??
       obj.cached_content_token_count ??
       obj.cachedContentTokenCount ??
-      obj.cached ??
-      obj.cacheRead,
+      (allowGeneric ? (obj.cached ?? obj.cacheRead) : undefined),
   );
   const output = nonNegInt(
-    obj.output_tokens ?? obj.outputTokens ?? obj.completion_tokens ?? obj.candidatesTokenCount ?? obj.output ?? obj.candidates,
+    obj.output_tokens ??
+      obj.outputTokens ??
+      obj.completion_tokens ??
+      obj.candidatesTokenCount ??
+      (allowGeneric ? (obj.output ?? obj.candidates) : undefined),
   );
-  const total = nonNegInt(obj.total_tokens ?? obj.totalTokens ?? obj.totalTokenCount ?? obj.total);
+  const total = nonNegInt(obj.total_tokens ?? obj.totalTokens ?? obj.totalTokenCount ?? (allowGeneric ? obj.total : undefined));
   const sum = input + cacheRead + output;
   if (sum > 0) return { tokens: sum, input, cacheRead, output };
   if (total > 0) return { tokens: total, input: 0, cacheRead: 0, output: 0 };
@@ -441,7 +450,8 @@ function countsFromObject(obj: Record<string, unknown>): GeminiTokenCounts | nul
 
 /**
  * Extract token usage from `agy`'s JSON or NDJSON output (`--output-format json` / `stream-json`).
- * Returns null if the string is not JSON or carries no positive token counts.
+ * Returns null if the string is not JSON or carries no explicit token usage fields (ordinary
+ * business JSON with generic keys like `total`/`input`/`output` is ignored).
  */
 export function parseGeminiJsonUsage(raw: string): GeminiTokenCounts | null {
   const trimmed = raw.trim();
@@ -453,7 +463,7 @@ export function parseGeminiJsonUsage(raw: string): GeminiTokenCounts | null {
     for (const key of ["usage", "tokenUsage", "token_usage", "usageMetadata", "metrics"]) {
       const sub = o[key];
       if (sub && typeof sub === "object") {
-        const c = countsFromObject(sub as Record<string, unknown>);
+        const c = countsFromObject(sub as Record<string, unknown>, true);
         if (c) return c;
       }
     }
@@ -461,12 +471,12 @@ export function parseGeminiJsonUsage(raw: string): GeminiTokenCounts | null {
     if (stats?.models && typeof stats.models === "object") {
       let acc = emptyCounts();
       for (const m of Object.values(stats.models)) {
-        const c = m?.tokens && typeof m.tokens === "object" ? countsFromObject(m.tokens) : null;
+        const c = m?.tokens && typeof m.tokens === "object" ? countsFromObject(m.tokens, true) : null;
         if (c) acc = addCounts(acc, c);
       }
       if (acc.tokens > 0) return acc;
     }
-    return countsFromObject(o);
+    return countsFromObject(o, false);
   };
 
   // Single JSON document first.
@@ -548,7 +558,7 @@ export function parseGeminiTranscript(jsonlText: string, fallbackTs = Math.floor
     }
 
     if (type === "PLANNER_RESPONSE") {
-      const c = countsFromObject(e);
+      const c = countsFromObject(e, false);
       if (c) {
         const key = typeof e.step_index === "number" ? `step:${e.step_index}` : `line:${i}`;
         plannerSteps.set(key, { day: localDateKey(at), counts: c });
@@ -915,21 +925,93 @@ export function readExistingAgyTrustedWorkspaces(file = AGY_SETTINGS_PATH): stri
 }
 
 /**
- * Session-only `--settings` JSON for `agy`.
- * When `trusted` is true (project inside acr's `trustedRoots`), pre-trusts the workspace for this
- * session so the agent does not block on Antigravity's first-run folder trust prompt, without
- * modifying the owner's `~/.gemini/antigravity-cli/settings.json`.
+ * If `dir` is a git worktree (its `.git` is a file pointing to `<mainRepo>/.git/worktrees/<name>`),
+ * return `<mainRepo>/.git` so `agy --add-dir` grants sandbox write access for git commits/branches.
  */
-export function geminiSettings(opts: { project: string; worktreePath?: string; trusted: boolean; existingTrusted?: string[] }): string {
-  const workspaces = new Set<string>(opts.existingTrusted ?? []);
-  if (opts.trusted) {
-    workspaces.add(opts.project);
-    if (opts.worktreePath) workspaces.add(opts.worktreePath);
+export function gitWorktreeCommonDir(dir: string): string | undefined {
+  const dotGit = join(dir, ".git");
+  if (!existsSync(dotGit)) return undefined;
+  try {
+    if (!statSync(dotGit).isFile()) return undefined;
+    const raw = readFileSync(dotGit, "utf8");
+    const m = /^gitdir:\s*(.+?)\s*$/m.exec(raw);
+    if (!m) return undefined;
+    const gitdir = resolve(dir, m[1]);
+    const commondirFile = join(gitdir, "commondir");
+    if (existsSync(commondirFile)) {
+      const rel = readFileSync(commondirFile, "utf8").trim();
+      const common = resolve(gitdir, rel);
+      return existsSync(common) ? common : undefined;
+    }
+    const idx = gitdir.lastIndexOf("/worktrees/");
+    if (idx > 0) {
+      const common = gitdir.slice(0, idx);
+      return existsSync(common) ? common : undefined;
+    }
+  } catch {
+    return undefined;
   }
+  return undefined;
+}
+
+export interface OrcaWorktreeInfo {
+  id?: string | null;
+  path?: string | null;
+  name?: string | null;
+  branch?: string | null;
+  identity?: string | null;
+}
+
+/** Resolve an Orca worktree selector (`path:`, `id:`, `name:`, `branch:`, `identity:`) to its filesystem path. */
+export function resolveWorktreePath(
+  selector: string,
+  listWorktrees: () => OrcaWorktreeInfo[] = () => {
+    try {
+      return (orca(["worktree", "ps"], 4000).worktrees ?? []) as OrcaWorktreeInfo[];
+    } catch {
+      return [];
+    }
+  },
+): string | undefined {
+  if (selector.startsWith("path:")) return selector.slice(5);
+  const sep = selector.indexOf(":");
+  if (sep < 0) return undefined;
+  const kind = selector.slice(0, sep);
+  const value = selector.slice(sep + 1);
+  if (!value) return undefined;
+  const list = listWorktrees();
+  const hit = list.find((w) => {
+    if (kind === "id") return w.id === value;
+    if (kind === "name") return w.name === value;
+    if (kind === "branch") return w.branch === value;
+    if (kind === "identity") return w.identity === value;
+    return false;
+  });
+  return typeof hit?.path === "string" && hit.path ? hit.path : undefined;
+}
+
+/**
+ * Session-only `--settings` JSON for `agy`.
+ * Pre-trusts `project` when `trusted` is true and `worktreePath` only when `worktreeTrusted` (defaults
+ * to `trusted` when omitted) is true, without modifying the owner's `~/.gemini/antigravity-cli/settings.json`.
+ */
+export function geminiSettings(opts: {
+  project: string;
+  worktreePath?: string;
+  trusted: boolean;
+  worktreeTrusted?: boolean;
+  existingTrusted?: string[];
+}): string {
+  const workspaces = new Set<string>(opts.existingTrusted ?? []);
+  if (opts.trusted) workspaces.add(opts.project);
+  if (opts.worktreePath && (opts.worktreeTrusted ?? opts.trusted)) workspaces.add(opts.worktreePath);
   return JSON.stringify({ trustedWorkspaces: [...workspaces] });
 }
 
-function saveGeminiSettings(id: string, opts: { project: string; worktreePath?: string; trusted: boolean }): string {
+function saveGeminiSettings(
+  id: string,
+  opts: { project: string; worktreePath?: string; trusted: boolean; worktreeTrusted?: boolean },
+): string {
   mkdirSync(join(DATA, "hooks"), { recursive: true, mode: 0o700 });
   const file = join(DATA, "hooks", `${id}.agy.json`);
   const content = geminiSettings({ ...opts, existingTrusted: readExistingAgyTrustedWorkspaces() });
@@ -937,14 +1019,43 @@ function saveGeminiSettings(id: string, opts: { project: string; worktreePath?: 
   return file;
 }
 
-/** Shell command run in an Orca terminal for a Gemini worker. */
-export function geminiTerminalCommand(promptFile: string, settingsFile: string, id: string, model: string = GEMINI_MODEL): string {
-  return `${CHILD_ENV} ACR_AGENT_ID=${shq(id)} agy --model ${shq(model)} --mode auto --settings ${shq(settingsFile)} -i "$(cat ${shq(promptFile)})"`;
+/**
+ * Shell command run in an Orca terminal for a Gemini worker.
+ * Always passes `--no-server` so the worker runs its own embedded language server with this
+ * terminal's `ACR_ROLE=worker`, `ACR_AGENT_ID`, `ORCA_TERMINAL_HANDLE` and active account.
+ */
+export function geminiTerminalCommand(
+  promptFile: string,
+  settingsFile: string,
+  id: string,
+  model: string = GEMINI_MODEL,
+  addDirs: string[] = [],
+): string {
+  const extras = addDirs.map((d) => ` --add-dir ${shq(d)}`).join("");
+  return `${CHILD_ENV} ACR_AGENT_ID=${shq(id)} agy --no-server --model ${shq(model)} --mode auto --settings ${shq(settingsFile)}${extras} -i="$(cat ${shq(promptFile)})"`;
 }
 
-/** Arguments for a headless `agy -p` run (prompt goes on stdin). */
-export function geminiHeadlessArgs(settingsFile: string, model: string = GEMINI_MODEL): string[] {
-  return ["-p", "--model", model, "--mode", "auto", "--output-format", "text", "--settings", settingsFile];
+/**
+ * Arguments for a headless `agy` run.
+ * `agy`'s `-p` / `--print` requires the prompt as its flag value (unlike Claude's `-p` boolean
+ * that reads stdin), so we pass `-p=<prompt>` (with `=` so prompts starting with `-` are safe).
+ * `--no-server` isolates the embedded language server to this worker's environment and account.
+ */
+export function geminiHeadlessArgs(settingsFile: string, model: string = GEMINI_MODEL, prompt = "", addDirs: string[] = []): string[] {
+  const extras = addDirs.flatMap((d) => ["--add-dir", d]);
+  return [
+    "--no-server",
+    "--model",
+    model,
+    "--mode",
+    "auto",
+    "--output-format",
+    "text",
+    "--settings",
+    settingsFile,
+    ...extras,
+    `-p=${prompt}`,
+  ];
 }
 
 /** Environment for a headless Gemini run: drops Orca per-terminal variables so the child stands alone. */
@@ -962,13 +1073,22 @@ export function launchGeminiTerminal(opts: {
   project: string;
   worktree: string;
   trusted: boolean;
+  trustedRoots?: string[];
   model?: string;
 }): string {
   const model = opts.model ?? GEMINI_MODEL;
   const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project, agentId: opts.id });
   const promptFile = savePrompt(opts.id, fullPrompt);
-  const worktreePath = opts.worktree.startsWith("path:") ? opts.worktree.slice(5) : undefined;
-  const settingsFile = saveGeminiSettings(opts.id, { project: opts.project, worktreePath, trusted: opts.trusted });
+  const worktreePath = resolveWorktreePath(opts.worktree);
+  const worktreeTrusted = worktreePath ? (opts.trustedRoots ? isTrusted(worktreePath, opts.trustedRoots) : opts.trusted) : false;
+  const settingsFile = saveGeminiSettings(opts.id, {
+    project: opts.project,
+    worktreePath,
+    trusted: opts.trusted,
+    worktreeTrusted,
+  });
+  const gitCommon = gitWorktreeCommonDir(worktreePath ?? opts.project);
+  const addDirs = gitCommon ? [gitCommon] : [];
   const result = orca([
     "terminal",
     "create",
@@ -977,7 +1097,7 @@ export function launchGeminiTerminal(opts: {
     "--title",
     opts.title,
     "--command",
-    geminiTerminalCommand(promptFile, settingsFile, opts.id, model),
+    geminiTerminalCommand(promptFile, settingsFile, opts.id, model, addDirs),
     "--keep-open",
   ]);
   return result?.terminal?.handle ?? result?.handle ?? "";
@@ -1005,7 +1125,7 @@ export function checkGeminiStartup(handle: string, timeoutMs = 15_000): "ready" 
   return "timeout";
 }
 
-/** Run Antigravity CLI headless (`agy -p`) in `project`; returns its text answer and stderr. */
+/** Run Antigravity CLI headless (`agy -p=`) in `project`; returns its text answer and stderr. */
 export function runGeminiHeadless(opts: {
   id: string;
   account: GeminiAccount;
@@ -1013,6 +1133,7 @@ export function runGeminiHeadless(opts: {
   project: string;
   trusted: boolean;
   model?: string;
+  alreadyRegistered?: boolean;
 }): {
   ok: boolean;
   output: string;
@@ -1021,16 +1142,18 @@ export function runGeminiHeadless(opts: {
   const model = opts.model ?? GEMINI_MODEL;
   const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project, agentId: opts.id });
   const settingsFile = saveGeminiSettings(opts.id, { project: opts.project, trusted: opts.trusted });
-  return withRunningGemini(opts.id, opts.account.id, () => {
-    const r = spawnSync("agy", geminiHeadlessArgs(settingsFile, model), {
+  const gitCommon = gitWorktreeCommonDir(opts.project);
+  const addDirs = gitCommon ? [gitCommon] : [];
+  const exec = () => {
+    const r = spawnSync("agy", geminiHeadlessArgs(settingsFile, model, fullPrompt, addDirs), {
       cwd: opts.project,
       env: geminiHeadlessEnv(process.env, opts.id),
-      input: fullPrompt,
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
     });
     const stdout = (r.stdout || "").trim();
     const stderr = (r.stderr || "").trim();
     return { ok: r.status === 0, output: stdout || stderr, stderr };
-  });
+  };
+  return opts.alreadyRegistered ? exec() : withRunningGemini(opts.id, opts.account.id, exec);
 }

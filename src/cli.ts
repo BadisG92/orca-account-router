@@ -532,6 +532,7 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
     project: req.project,
     worktree: (v.worktree as string) ?? `path:${req.project}`,
     trusted,
+    trustedRoots: cfg.trustedRoots,
     model: req.model,
   });
   if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
