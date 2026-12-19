@@ -3,6 +3,22 @@
 
 export type Role = "orchestrator" | "worker";
 export type Size = "s" | "m" | "l";
+export type Provider = "claude" | "gemini";
+
+export interface GeminiAccount {
+  id: string; // short name, "gemini-<local>", [a-z0-9-], used in titles, snapshots and logs
+  orcaId: string; // Orca's managed Antigravity account UUID (for `orca account select`)
+  label: string;
+  email?: string; // local only: never included in Le Hub snapshots
+  active: boolean; // currently selected in Orca
+  loggedIn: boolean;
+  projects: string[]; // project path globs this account may serve, or ["*"]
+}
+
+export interface GeminiConfig {
+  pins?: Record<string, string>; // project path prefix -> gemini account id
+  projects?: Record<string, string[]>; // gemini account id -> allowed project path globs
+}
 
 export interface Account {
   id: string; // short name, [a-z0-9-], used in titles and logs
@@ -22,6 +38,8 @@ export interface Config {
   // Folders whose projects an agent may trust on its own when Claude Code asks "do you trust this
   // folder?" (the owner's own code). Anything else waits for the owner.
   trustedRoots: string[];
+  // Optional overrides (pins, project allowlists) for Orca-managed Antigravity (Gemini) accounts.
+  gemini?: GeminiConfig;
 }
 
 export interface Window {
@@ -41,6 +59,7 @@ export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export interface Session {
   id: string;
   ts: number; // launch time (epoch seconds)
+  provider?: Provider; // absent in older logs = "claude"
   account: string;
   project: string;
   task: string;
