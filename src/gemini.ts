@@ -4,7 +4,7 @@
 // Quota is NOT read over the network: no `agy usage` call is made here (owner's local-only rule,
 // and Google Teams trial accounts expose no live remaining quota anyway).
 // Instead, acr tracks local daily token consumption per Antigravity account from each worker's own
-// local `agy` transcripts (or JSON output), and marks an account full until the next local midnight
+// local `agy` transcripts (or JSON output), and marks an account full for 1 hour (GEMINI_FULL_HOLD_SEC)
 // whenever a quota / rate-limit error appears in a worker's terminal or logs.
 // Allowed models: `gemini-4-neon-high` (default), `gemini-4-neon-xhigh`, `gemini-4-carbon-high`.
 // Never lower (no medium/low, no helium), and acr never switches the active Antigravity account
@@ -31,6 +31,8 @@ export const GEMINI_MODEL = "gemini-4-neon-high";
 export const GEMINI_MODELS = ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-high"] as const;
 export type GeminiModel = (typeof GEMINI_MODELS)[number];
 export const PROVIDERS: readonly Provider[] = ["claude", "gemini"];
+// Measured 2026-12-20: Gemini Teams Premium quota refreshes within ~1 hour, not at local midnight.
+export const GEMINI_FULL_HOLD_SEC = 3600;
 
 const AGY_DIR = join(HOME, ".gemini", "antigravity-cli");
 const AGY_SETTINGS_PATH = join(AGY_DIR, "settings.json");
@@ -74,7 +76,7 @@ export interface GeminiUsageStore {
 }
 
 export interface GeminiFullMark {
-  until: number; // epoch seconds (next local midnight)
+  until: number; // epoch seconds when the full hold expires (markedAt + GEMINI_FULL_HOLD_SEC)
   markedAt: number; // epoch seconds when detected
   reason: string; // short matched error snippet
   sessionId?: string;
@@ -226,7 +228,7 @@ export function runningGeminiSessions(
  * 1. Never switch the active Antigravity account while another Gemini session is running: `agy` shares
  *    one active login on the host, so switching would pull the account out from under a live session.
  *    While one runs, we keep using the active account (when eligible and not marked full) or refuse.
- * 2. Accounts marked full on a quota / rate-limit error stay skipped until the next local midnight.
+ * 2. Accounts marked full on a quota / rate-limit error stay skipped until their 1-hour hold expires.
  * 3. When no Gemini session is running: honor `--account` or a project pin; otherwise spread the load
  *    across eligible logged-in accounts by lowest 5 h weighted load, fewest 24 h launches, least recently
  *    used, and finally the currently active account (avoids unnecessary switches when tied).
@@ -262,7 +264,7 @@ export function pickGemini(
       if (!a.loggedIn) return { ok: false, reason: `Gemini account "${a.id}" is not logged in` };
       if (!allowsProject(a)) return { ok: false, reason: `Gemini account "${a.id}" may not serve ${req.project}` };
       const full = fullMark(a);
-      if (full) return { ok: false, reason: `Gemini account "${a.id}" is marked full until local midnight (${full.reason})` };
+      if (full) return { ok: false, reason: `Gemini account "${a.id}" is marked full until ${hhmm(full.until)} (${full.reason})` };
       return { ok: true, account: a, switchAccount: !a.active, reason: "forced by caller" };
     }
 
@@ -272,18 +274,24 @@ export function pickGemini(
       if (!a.loggedIn) return { ok: false, reason: `pinned Gemini account "${a.id}" is not logged in` };
       if (!allowsProject(a)) return { ok: false, reason: `pinned Gemini account "${a.id}" may not serve ${req.project}` };
       const full = fullMark(a);
-      if (full) return { ok: false, reason: `pinned Gemini account "${a.id}" is marked full until local midnight (${full.reason})` };
+      if (full) return { ok: false, reason: `pinned Gemini account "${a.id}" is marked full until ${hhmm(full.until)} (${full.reason})` };
       return { ok: true, account: a, switchAccount: !a.active, reason: "pinned to this project" };
     }
 
     const allowed = pool.filter((a) => a.loggedIn && allowsProject(a));
     if (!allowed.length) return { ok: false, reason: `no logged-in Gemini account may serve ${req.project}` };
-    const skippedFull = allowed.filter((a) => !!fullMark(a));
-    const eligible = allowed.filter((a) => !fullMark(a));
+    const skippedFull: { a: GeminiAccount; full: GeminiFullMark }[] = [];
+    const eligible: GeminiAccount[] = [];
+    for (const a of allowed) {
+      const full = fullMark(a);
+      if (full) skippedFull.push({ a, full });
+      else eligible.push(a);
+    }
     if (!eligible.length) {
+      const soonest = Math.min(...skippedFull.map((x) => x.full.until));
       return {
         ok: false,
-        reason: `every eligible Gemini account is full until local midnight (${skippedFull.map((a) => a.id).join(", ")})`,
+        reason: `every eligible Gemini account is full until ${hhmm(soonest)} (${skippedFull.map((x) => `${x.a.id} until ${hhmm(x.full.until)}`).join(", ")})`,
       };
     }
 
@@ -311,7 +319,9 @@ export function pickGemini(
       best.count24h === 0
         ? "least recent Gemini load (0 launches in 24h)"
         : `least recent Gemini load (${best.count5h} in 5h, ${best.count24h} in 24h)`;
-    const why = skippedFull.length ? `${baseWhy}; skipped full until midnight: ${skippedFull.map((a) => a.id).join(", ")}` : baseWhy;
+    const why = skippedFull.length
+      ? `${baseWhy}; skipped: ${skippedFull.map((x) => `${x.a.id} full until ${hhmm(x.full.until)}`).join(", ")}`
+      : baseWhy;
     return { ok: true, account: best.a, switchAccount: !best.a.active, reason: why };
   };
 
@@ -364,7 +374,7 @@ export function pickGemini(
         ok: false,
         reason:
           whyLocked ??
-          `active Gemini account "${locked.id}" is marked full until local midnight (${lockedFull.reason}); wait for running session to finish`,
+          `active Gemini account "${locked.id}" is marked full until ${hhmm(lockedFull.until)} (${lockedFull.reason}); wait for running session to finish`,
       };
     }
     if (!allowsProject(locked)) {
@@ -392,6 +402,8 @@ export function selectGeminiAccount(account: GeminiAccount): void {
 }
 
 // --- local daily token usage & rate-limit tracking -------------------------------------------
+
+const hhmm = (epochSec: number) => new Date(epochSec * 1000).toTimeString().slice(0, 5);
 
 /** Local calendar day key ("YYYY-MM-DD") for an epoch timestamp in seconds. */
 export function localDateKey(epochSec: number): string {
@@ -716,7 +728,7 @@ export function recordGeminiTokens(
   );
 }
 
-/** Read active full-until-midnight marks from `~/.acr/gemini-limits.json` (expired marks are filtered out). */
+/** Read active full marks from `~/.acr/gemini-limits.json` (expired marks are filtered out). */
 export function loadGeminiFull(nowSec: number, file = LIMITS_FILE): GeminiFullMap {
   if (!existsSync(file)) return {};
   try {
@@ -733,8 +745,8 @@ export function loadGeminiFull(nowSec: number, file = LIMITS_FILE): GeminiFullMa
 }
 
 /**
- * Mark an Antigravity account full until the next local midnight (00:00:00 tomorrow) after a
- * quota / rate-limit error. Expired entries are pruned on write.
+ * Mark an Antigravity account full for `GEMINI_FULL_HOLD_SEC` (1 hour) after a quota / rate-limit
+ * error. Expired entries are pruned on write.
  */
 export function markGeminiAccountFull(
   account: string,
@@ -743,7 +755,7 @@ export function markGeminiAccountFull(
   sessionId?: string,
   file = LIMITS_FILE,
 ): GeminiFullMark {
-  const until = nextLocalMidnight(nowSec);
+  const until = nowSec + GEMINI_FULL_HOLD_SEC;
   const mark: GeminiFullMark = { until, markedAt: nowSec, reason: reason.slice(0, 120), ...(sessionId ? { sessionId } : {}) };
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   withLock(file, () => {
@@ -851,8 +863,8 @@ export function syncGeminiUsage(
       updates.set(sourceId, { account: matched.account, byDay: pruned, convId, mtimeMs: st.mtimeMs, size: st.size });
     }
 
-    // If a quota / rate-limit error happened today in this worker's transcript, mark its account full until midnight.
-    if (parsed.quotaError && nextLocalMidnight(parsed.quotaError.at) > nowSec) {
+    // If a quota / rate-limit error happened within GEMINI_FULL_HOLD_SEC in this worker's transcript, mark its account full.
+    if (parsed.quotaError && parsed.quotaError.at + GEMINI_FULL_HOLD_SEC > nowSec) {
       const mark = markGeminiAccountFull(matched.account, parsed.quotaError.at, parsed.quotaError.reason, matched.id, limitsFile);
       markedFull.push({ account: matched.account, reason: mark.reason, until: mark.until });
     }
@@ -880,9 +892,9 @@ export function syncGeminiUsage(
 
 /**
  * Inspect live Gemini worker terminals started today for genuine quota / rate-limit error lines
- * and mark affected accounts full until local midnight (Finding 2: skips terminals from previous
- * calendar days so `--keep-open` terminals never re-block a freshly reset account after midnight,
- * and skips accounts already marked full today to prevent repeated hits).
+ * and mark affected accounts full for `GEMINI_FULL_HOLD_SEC` (1 hour). Finding 2: skips terminals
+ * from previous calendar days so `--keep-open` terminals never re-block a freshly reset account
+ * on a later day, and skips accounts already marked full to prevent repeated hits.
  */
 export function checkGeminiTerminalQuotaErrors(
   sessions: Session[],

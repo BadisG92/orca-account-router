@@ -16,6 +16,7 @@ const {
   buildGeminiPrompt,
   checkGeminiTerminalQuotaErrors,
   detectGeminiQuotaError,
+  GEMINI_FULL_HOLD_SEC,
   GEMINI_LAUNCH_LOCK_STALE_MS,
   GEMINI_LAUNCH_LOCK_TIMEOUT_MS,
   GEMINI_MODEL,
@@ -692,7 +693,7 @@ test("local daily token usage: parses agy transcripts & JSON output, syncs idemp
   }
 });
 
-test("quota / rate-limit error detection marks account full until local midnight and picker skips it", () => {
+test("quota / rate-limit error detection marks account full for 1 hour and picker skips it", () => {
   // 1. Detection patterns: matches genuine Gemini/Antigravity rate-limit/quota errors and ignores normal text.
   assert.ok(detectGeminiQuotaError("\u001b[31mError: 429 Too Many Requests: RESOURCE_EXHAUSTED\u001b[0m"));
   assert.ok(detectGeminiQuotaError("API error (429): Quota exceeded for quota metric 'GenerateContent'"));
@@ -703,7 +704,8 @@ test("quota / rate-limit error detection marks account full until local midnight
   assert.equal(detectGeminiQuotaError("detect a quota / rate-limit error in a Gemini worker's terminal"), undefined);
   assert.equal(detectGeminiQuotaError("const status = 429; // all 207 tests passed"), undefined);
 
-  // 2. Local midnight calculation.
+  // 2. Local midnight calculation (kept for daily token-usage day keys) & 1-hour hold constant.
+  assert.equal(GEMINI_FULL_HOLD_SEC, 3600);
   const midnight = nextLocalMidnight(NOW);
   const midnightDate = new Date(midnight * 1000);
   assert.ok(midnight > NOW);
@@ -712,14 +714,17 @@ test("quota / rate-limit error detection marks account full until local midnight
   assert.equal(midnightDate.getMinutes(), 0);
   assert.equal(midnightDate.getSeconds(), 0);
 
-  // 3. Terminal & transcript detection mark the account full until local midnight.
+  const expectedUntil = NOW + GEMINI_FULL_HOLD_SEC;
+  const untilHhmm = new Date(expectedUntil * 1000).toTimeString().slice(0, 5);
+
+  // 3. Terminal & transcript detection mark the account full for 1 hour.
   const dir = mkdtempSync(join(tmpdir(), "acr-gem-limit-"));
   try {
     const limitsFile = join(dir, "gemini-limits.json");
     const brainDir = join(dir, "brain");
     const usageFile = join(dir, "gemini-usage.json");
 
-    // (a) Terminal detection marks gemini-a full until local midnight.
+    // (a) Terminal detection marks gemini-a full for 1 hour.
     const termSess = sess("gemini-a", { id: "20261219-term1", terminal: "term_q1", ts: NOW - 120 });
     const termHits = checkGeminiTerminalQuotaErrors(
       [termSess],
@@ -730,9 +735,9 @@ test("quota / rate-limit error detection marks account full until local midnight
     );
     assert.equal(termHits.length, 1);
     assert.equal(termHits[0].account, "gemini-a");
-    assert.equal(termHits[0].until, midnight);
+    assert.equal(termHits[0].until, expectedUntil);
 
-    // (b) Transcript error entry marks gemini-b full until local midnight.
+    // (b) Transcript error entry marks gemini-b full for 1 hour.
     const convLogs = join(brainDir, "conv-err", ".system_generated", "logs");
     mkdirSync(convLogs, { recursive: true });
     const promptB = buildGeminiPrompt("Run audit", { agentId: "20261219-log1" });
@@ -757,8 +762,9 @@ test("quota / rate-limit error detection marks account full until local midnight
     const synced = syncGeminiUsage([logSess], NOW, { brainDir, usageFile, limitsFile });
     assert.equal(synced.markedFull.length, 1);
     assert.equal(synced.markedFull[0].account, "gemini-b");
+    assert.equal(synced.markedFull[0].until, expectedUntil);
 
-    // 4. Picker skips full accounts today and re-enables them after local midnight.
+    // 4. Picker skips full accounts during the 1-hour hold and re-enables them after 1 hour.
     const accounts = [acct("gemini-a", { active: true }), acct("gemini-b"), acct("gemini-c")];
     const fullNow = loadGeminiFull(NOW, limitsFile);
     assert.ok(fullNow["gemini-a"]);
@@ -877,10 +883,13 @@ test("quota / rate-limit error detection marks account full until local midnight
     assert.equal(picked.ok, true);
     if (picked.ok) {
       assert.equal(picked.account.id, "gemini-c");
-      assert.match(picked.reason, /skipped full until midnight: gemini-a, gemini-b/);
+      assert.equal(
+        picked.reason,
+        `least recent Gemini load (0 launches in 24h); skipped: gemini-a full until ${untilHhmm}, gemini-b full until ${untilHhmm}`,
+      );
     }
 
-    // Forcing or pinning a full account is refused.
+    // Forcing or pinning a full account is refused with the real expiry time.
     const forcedFull = pickGemini(
       accounts,
       [],
@@ -890,9 +899,33 @@ test("quota / rate-limit error detection marks account full until local midnight
       HOME,
     );
     assert.equal(forcedFull.ok, false);
-    if (!forcedFull.ok) assert.match(forcedFull.reason, /full until local midnight/);
+    if (!forcedFull.ok) assert.ok(forcedFull.reason.includes(`full until ${untilHhmm}`), forcedFull.reason);
 
-    // When every eligible account is marked full, picker refuses clearly.
+    const pinnedFull = pickGemini(
+      accounts,
+      [],
+      new Set(),
+      { project: `${HOME}/Projects/app`, size: "m", pins: { "~/Projects/app": "gemini-b" }, fullAccounts: fullNow },
+      NOW,
+      HOME,
+    );
+    assert.equal(pinnedFull.ok, false);
+    if (!pinnedFull.ok) assert.ok(pinnedFull.reason.includes(`pinned Gemini account "gemini-b" is marked full until ${untilHhmm}`));
+
+    // Locked active account marked full while another session runs reports the real expiry time.
+    const lockedSess = sess("gemini-a", { terminal: "term_live" });
+    const lockedFull = pickGemini(
+      accounts,
+      [lockedSess],
+      new Set(["term_live"]),
+      { project: `${HOME}/Projects/app`, size: "m", fullAccounts: fullNow },
+      NOW,
+      HOME,
+    );
+    assert.equal(lockedFull.ok, false);
+    if (!lockedFull.ok) assert.ok(lockedFull.reason.includes(`active Gemini account "gemini-a" is marked full until ${untilHhmm}`));
+
+    // When every eligible account is marked full, picker refuses with the soonest expiry time.
     markGeminiAccountFull("gemini-c", NOW, "Rate limit exceeded", "20261219-c", limitsFile);
     const allFull = pickGemini(
       accounts,
@@ -903,21 +936,122 @@ test("quota / rate-limit error detection marks account full until local midnight
       HOME,
     );
     assert.equal(allFull.ok, false);
-    if (!allFull.ok) assert.match(allFull.reason, /every eligible Gemini account is full until local midnight/);
+    if (!allFull.ok) assert.ok(allFull.reason.includes(`every eligible Gemini account is full until ${untilHhmm}`), allFull.reason);
 
-    // After local midnight, expired marks drop out and gemini-a (active) is selectable again.
-    const afterMidnight = midnight + 1;
-    assert.deepEqual(loadGeminiFull(afterMidnight, limitsFile), {});
-    const pickedNextDay = pickGemini(
+    // Still full 1 second before the 1-hour mark, then expired once 1 hour has elapsed.
+    assert.equal(Object.keys(loadGeminiFull(expectedUntil - 1, limitsFile)).length, 3);
+    assert.deepEqual(loadGeminiFull(expectedUntil, limitsFile), {});
+    const afterOneHour = expectedUntil + 1;
+    assert.deepEqual(loadGeminiFull(afterOneHour, limitsFile), {});
+    const pickedAfter1h = pickGemini(
       accounts,
       [],
       new Set(),
-      { project: `${HOME}/Projects/app`, size: "m", fullAccounts: loadGeminiFull(afterMidnight, limitsFile) },
-      afterMidnight,
+      { project: `${HOME}/Projects/app`, size: "m", fullAccounts: loadGeminiFull(afterOneHour, limitsFile) },
+      afterOneHour,
       HOME,
     );
-    assert.equal(pickedNextDay.ok, true);
-    if (pickedNextDay.ok) assert.equal(pickedNextDay.account.id, "gemini-a");
+    assert.equal(pickedAfter1h.ok, true);
+    if (pickedAfter1h.ok) assert.equal(pickedAfter1h.account.id, "gemini-a");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Gemini full mark expires after 1 hour and transcript sync ignores quota errors older than 1 hour", () => {
+  const dir = mkdtempSync(join(tmpdir(), "acr-gem-1h-"));
+  try {
+    const limitsFile = join(dir, "gemini-limits.json");
+    const brainDir = join(dir, "brain");
+    const usageFile = join(dir, "gemini-usage.json");
+    const accounts = [acct("gemini-a", { active: true }), acct("gemini-b")];
+
+    // 1. Direct mark expires after GEMINI_FULL_HOLD_SEC (3600 s).
+    const mark = markGeminiAccountFull("gemini-a", NOW, "Quota limit reached (Gemini Teams Premium)", "20261220-1h", limitsFile);
+    assert.equal(mark.until, NOW + GEMINI_FULL_HOLD_SEC);
+
+    const beforeExpiry = NOW + GEMINI_FULL_HOLD_SEC - 1;
+    assert.ok(loadGeminiFull(beforeExpiry, limitsFile)["gemini-a"]);
+    const pickedBefore = pickGemini(
+      accounts,
+      [],
+      new Set(),
+      { project: `${HOME}/Projects/app`, size: "m", fullAccounts: loadGeminiFull(beforeExpiry, limitsFile) },
+      beforeExpiry,
+      HOME,
+    );
+    assert.equal(pickedBefore.ok, true);
+    if (pickedBefore.ok) assert.equal(pickedBefore.account.id, "gemini-b");
+
+    const afterExpiry = NOW + GEMINI_FULL_HOLD_SEC;
+    assert.deepEqual(loadGeminiFull(afterExpiry, limitsFile), {});
+    const pickedAfter = pickGemini(
+      accounts,
+      [],
+      new Set(),
+      { project: `${HOME}/Projects/app`, size: "m", fullAccounts: loadGeminiFull(afterExpiry, limitsFile) },
+      afterExpiry,
+      HOME,
+    );
+    assert.equal(pickedAfter.ok, true);
+    if (pickedAfter.ok) assert.equal(pickedAfter.account.id, "gemini-a");
+
+    // 2. Transcript sync ignores quota errors older than 1 hour (even on the same calendar day)
+    //    and only marks errors whose hold is still active (at + GEMINI_FULL_HOLD_SEC > nowSec).
+    const oldAt = NOW - GEMINI_FULL_HOLD_SEC - 30;
+    const oldLogs = join(brainDir, "conv-old-err", ".system_generated", "logs");
+    mkdirSync(oldLogs, { recursive: true });
+    writeFileSync(
+      join(oldLogs, "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(oldAt * 1000).toISOString(),
+          content: buildGeminiPrompt("Old run", { agentId: "20261220-old" }),
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "ERROR",
+          created_at: new Date(oldAt * 1000).toISOString(),
+          error: "Quota limit reached (Gemini Teams Premium)",
+        }),
+      ].join("\n")}\n`,
+    );
+    const oldSess = sess("gemini-b", { id: "20261220-old", ts: oldAt - 10 });
+    const syncedOld = syncGeminiUsage([oldSess], NOW, { brainDir, usageFile, limitsFile });
+    assert.equal(syncedOld.markedFull.length, 0);
+    assert.deepEqual(loadGeminiFull(NOW, limitsFile)["gemini-b"], undefined);
+
+    const freshAt = NOW - 600;
+    const freshLogs = join(brainDir, "conv-fresh-err", ".system_generated", "logs");
+    mkdirSync(freshLogs, { recursive: true });
+    writeFileSync(
+      join(freshLogs, "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(freshAt * 1000).toISOString(),
+          content: buildGeminiPrompt("Fresh run", { agentId: "20261220-fresh" }),
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "ERROR",
+          created_at: new Date(freshAt * 1000).toISOString(),
+          error: "Quota limit reached (Gemini Teams Premium)",
+        }),
+      ].join("\n")}\n`,
+    );
+    const freshSess = sess("gemini-b", { id: "20261220-fresh", ts: freshAt - 10 });
+    const syncedFresh = syncGeminiUsage([oldSess, freshSess], NOW, { brainDir, usageFile, limitsFile });
+    assert.equal(syncedFresh.markedFull.length, 1);
+    assert.equal(syncedFresh.markedFull[0].account, "gemini-b");
+    assert.equal(syncedFresh.markedFull[0].until, freshAt + GEMINI_FULL_HOLD_SEC);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -942,8 +1076,9 @@ test("dashboard and snapshot show local daily Gemini token consumption without f
   const sessions = [sess("gemini-a", { terminal: "term_g1", task: "Audit docs" })];
   const live = new Set(["term_g1"]);
   const usageToday = { "gemini-a": 20580, "gemini-b": 0 };
-  const midnight = nextLocalMidnight(NOW);
-  const fullMap = { "gemini-b": { until: midnight, markedAt: NOW - 30, reason: "429 RESOURCE_EXHAUSTED" } };
+  const fullUntil = NOW + GEMINI_FULL_HOLD_SEC;
+  const fullHhmm = new Date(fullUntil * 1000).toTimeString().slice(0, 5);
+  const fullMap = { "gemini-b": { until: fullUntil, markedAt: NOW - 30, reason: "429 RESOURCE_EXHAUSTED" } };
 
   // Dashboard Markdown (`acr status` & DASHBOARD.md)
   const gViews = geminiAccountViews(geminiAccounts, sessions, live, NOW, usageToday, fullMap);
@@ -951,7 +1086,7 @@ test("dashboard and snapshot show local daily Gemini token consumption without f
   assert.ok(md.includes("## Comptes Gemini (Antigravity)"));
   for (const m of GEMINI_MODELS) assert.ok(md.includes(m));
   assert.ok(md.includes("| gemini-a | **oui** | oui | 1 | 1 | utilisé aujourd'hui : 20580 tokens |"));
-  assert.ok(md.includes("| gemini-b | non | oui | 0 | 0 | utilisé aujourd'hui : 0 tokens (**plein jusqu'à minuit**) |"));
+  assert.ok(md.includes(`| gemini-b | non | oui | 0 | 0 | utilisé aujourd'hui : 0 tokens (**plein jusqu'à ${fullHhmm}**) |`));
 
   // Snapshot for Le Hub
   const snap = buildSnapshot(claudeStates, sessions, [], live, NOW, undefined, geminiAccounts, usageToday, fullMap);
@@ -972,7 +1107,7 @@ test("dashboard and snapshot show local daily Gemini token consumption without f
   assert.equal(snapGemB?.active, false);
   assert.equal(snapGemB?.tokensToday, 0);
   assert.equal(snapGemB?.usageLabel, "utilisé aujourd'hui : 0 tokens");
-  assert.equal(snapGemB?.fullUntil, midnight);
+  assert.equal(snapGemB?.fullUntil, fullUntil);
   assert.equal(JSON.stringify(snap).includes("@example.com"), false, "snapshot must never expose emails");
 
   const snapAgent = snap.agents.find((a) => a.task === "Audit docs");

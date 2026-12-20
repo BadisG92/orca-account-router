@@ -106,7 +106,7 @@ export interface Snapshot {
     burn?: Burn | null; // weekly pace over 24 h and projected exhaustion (burn.ts)
     tokensToday?: number; // for Gemini accounts: local tokens consumed today
     usageLabel?: string; // for Gemini accounts: "utilisé aujourd'hui : N tokens"
-    fullUntil?: number | null; // for Gemini accounts: next local midnight when marked full, else null
+    fullUntil?: number | null; // for Gemini accounts: epoch seconds when the full hold expires, else null
   }[];
   // state: last status Orca reported for its terminal (working | waiting | done), "stopped" when
   // the terminal is gone, "running" when no status was seen yet.

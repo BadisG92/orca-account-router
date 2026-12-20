@@ -63,7 +63,7 @@ export interface GeminiAccountView {
   recent24h: number;
   tokensToday: number; // local consumption recorded today for this account
   usageLabel: string; // "utilisé aujourd'hui : N tokens"
-  fullUntil: number | null; // epoch seconds (next local midnight) when rate-limited, else null
+  fullUntil: number | null; // epoch seconds when the full hold expires, else null
 }
 
 export function geminiAccountViews(
@@ -139,7 +139,7 @@ export function renderMarkdown(
       "|---|---|---|---|---|---|",
     );
     for (const g of gemini) {
-      const status = g.fullUntil ? `${g.usageLabel} (**plein jusqu'à minuit**)` : g.usageLabel;
+      const status = g.fullUntil ? `${g.usageLabel} (**plein jusqu'à ${hhmm(g.fullUntil)}**)` : g.usageLabel;
       lines.push(
         `| ${g.id} | ${g.active ? "**oui**" : "non"} | ${g.loggedIn ? "oui" : "**non**"} | ${g.running} | ${g.recent24h} | ${status} |`,
       );
