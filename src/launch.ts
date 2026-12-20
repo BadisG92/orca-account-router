@@ -229,13 +229,40 @@ export function headlessEnv(parent: NodeJS.ProcessEnv, account: Account): Record
 }
 
 export function headlessArgs(opts: { model: string; effort?: Effort; budgetUsd?: number }): string[] {
-  const args = ["-p", "--model", opts.model, "--output-format", "text"];
+  // JSON, not text: text prints only the last turn, while JSON (Claude Code >= 2.1.353) also carries
+  // the earlier turns of a run that waited on a background task or sub-agent (`earlier_results`).
+  const args = ["-p", "--model", opts.model, "--output-format", "json"];
   if (opts.effort) args.push("--effort", parseEffort(opts.effort));
   if (opts.budgetUsd) args.push("--max-budget-usd", String(opts.budgetUsd));
   return args;
 }
 
-/** Run Claude Code headless (`claude -p`) on `a` in `project`; returns its text answer. */
+/** Separator printed between the turns of a headless run. */
+export const TURN_SEPARATOR = "\n\n---\n\n";
+
+/**
+ * The text of a `claude -p --output-format json` run: every turn's answer in order
+ * (`earlier_results`, present only when the run had several turns, then `result`).
+ * Anything that is not such JSON (an old Claude Code, a crash message) is returned as is.
+ */
+export function headlessText(stdout: string): string {
+  const raw = stdout.trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  if (!parsed || typeof parsed !== "object" || typeof (parsed as { result?: unknown }).result !== "string") return raw;
+  const { result, earlier_results } = parsed as { result: string; earlier_results?: unknown };
+  const earlier = Array.isArray(earlier_results) ? earlier_results.filter((t): t is string => typeof t === "string") : [];
+  return [...earlier, result]
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .join(TURN_SEPARATOR);
+}
+
+/** Run Claude Code headless (`claude -p`) on `a` in `project`; returns the text of all its turns. */
 export function runHeadless(opts: {
   account: Account;
   model: string;
@@ -254,7 +281,7 @@ export function runHeadless(opts: {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
-  return { ok: r.status === 0, output: (r.stdout || r.stderr || "").trim() };
+  return { ok: r.status === 0, output: r.stdout?.trim() ? headlessText(r.stdout) : (r.stderr || "").trim() };
 }
 
 /** Handles of the Orca terminals that still exist (to tell running sessions from finished ones). */

@@ -37,13 +37,13 @@ test("terminal command: --effort only when given", () => {
 });
 
 test("headless args: --effort only when given", () => {
-  assert.deepEqual(headlessArgs({ model: "haiku" }), ["-p", "--model", "haiku", "--output-format", "text"]);
+  assert.deepEqual(headlessArgs({ model: "haiku" }), ["-p", "--model", "haiku", "--output-format", "json"]);
   assert.deepEqual(headlessArgs({ model: "haiku", effort: "low", budgetUsd: 0.5 }), [
     "-p",
     "--model",
     "haiku",
     "--output-format",
-    "text",
+    "json",
     "--effort",
     "low",
     "--max-budget-usd",
