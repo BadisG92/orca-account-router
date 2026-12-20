@@ -1133,7 +1133,8 @@ function saveGeminiSettings(
 
 /**
  * Shell command run in an Orca terminal for a Gemini worker.
- * Always passes `--no-server` so the worker runs its own embedded language server with this
+ * Always passes `--dangerously-skip-permissions` (guards run in ~/.gemini/config/hooks.json, like
+ * Claude workers' bypass mode, so a worker never waits on a permission prompt) and `--no-server` so the worker runs its own embedded language server with this
  * terminal's `ACR_ROLE=worker`, `ACR_AGENT_ID`, `ORCA_TERMINAL_HANDLE` and active account.
  */
 export function geminiTerminalCommand(
@@ -1144,7 +1145,7 @@ export function geminiTerminalCommand(
   addDirs: string[] = [],
 ): string {
   const extras = addDirs.map((d) => ` --add-dir ${shq(d)}`).join("");
-  return `${CHILD_ENV} ACR_AGENT_ID=${shq(id)} agy --no-server --model ${shq(model)} --mode auto --settings ${shq(settingsFile)}${extras} -i="$(cat ${shq(promptFile)})"`;
+  return `${CHILD_ENV} ACR_AGENT_ID=${shq(id)} agy --no-server --dangerously-skip-permissions --model ${shq(model)} --mode auto --settings ${shq(settingsFile)}${extras} -i="$(cat ${shq(promptFile)})"`;
 }
 
 /**
@@ -1157,6 +1158,7 @@ export function geminiHeadlessArgs(settingsFile: string, model: string = GEMINI_
   const extras = addDirs.flatMap((d) => ["--add-dir", d]);
   return [
     "--no-server",
+    "--dangerously-skip-permissions",
     "--model",
     model,
     "--mode",

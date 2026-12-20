@@ -389,16 +389,21 @@ test("worker prompt, session settings and launch commands", () => {
   // Finding 5: --no-server isolates the language server so ACR_ROLE=worker and ORCA_TERMINAL_HANDLE hold.
   const cmd = geminiTerminalCommand("/tmp/p.md", "/tmp/s.json", "20261219-abcdef");
   assert.ok(cmd.includes("JARVIS_CHILD=1 ACR_ROLE=worker ACR_PROVIDER=gemini"));
-  assert.ok(cmd.includes(`agy --no-server --model '${GEMINI_MODEL}' --mode auto --settings '/tmp/s.json'`));
+  assert.ok(cmd.includes(`agy --no-server --dangerously-skip-permissions --model '${GEMINI_MODEL}' --mode auto --settings '/tmp/s.json'`));
   assert.ok(cmd.includes("-i=\"$(cat '/tmp/p.md')\""));
 
   const cmdXhigh = geminiTerminalCommand("/tmp/p.md", "/tmp/s.json", "20261219-abcdef", "gemini-4-neon-xhigh", ["/repo/.git"]);
-  assert.ok(cmdXhigh.includes("agy --no-server --model 'gemini-4-neon-xhigh' --mode auto --settings '/tmp/s.json' --add-dir '/repo/.git'"));
+  assert.ok(
+    cmdXhigh.includes(
+      "agy --no-server --dangerously-skip-permissions --model 'gemini-4-neon-xhigh' --mode auto --settings '/tmp/s.json' --add-dir '/repo/.git'",
+    ),
+  );
 
   // Finding 1 & 5: -p=<prompt> passes prompt without swallowing --model, and --no-server isolates headless runs.
   const hArgs = geminiHeadlessArgs("/tmp/s.json", GEMINI_MODEL, "Audit docs");
   assert.deepEqual(hArgs, [
     "--no-server",
+    "--dangerously-skip-permissions",
     "--model",
     GEMINI_MODEL,
     "--mode",
@@ -411,6 +416,7 @@ test("worker prompt, session settings and launch commands", () => {
   ]);
   assert.deepEqual(geminiHeadlessArgs("/tmp/s.json", "gemini-4-carbon-high", "-leading-dash", ["/repo/.git"]), [
     "--no-server",
+    "--dangerously-skip-permissions",
     "--model",
     "gemini-4-carbon-high",
     "--mode",
