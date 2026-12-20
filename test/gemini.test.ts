@@ -263,28 +263,29 @@ test("own agy folders: an account signed in its own folder runs beside any other
   assert.equal(allFull.ok, false);
 });
 
-test("own agy folders: environment, mark and shared-data links", () => {
+test("own agy homes: environment, mark and shared-data links", () => {
   const root = mkdtempSync(join(tmpdir(), "acr-agy-"));
-  const shared = join(root, "shared");
-  mkdirSync(join(shared, "conversations"), { recursive: true });
-  mkdirSync(join(shared, "daemon"));
-  writeFileSync(join(shared, "settings.json"), "{}");
-  const dir = geminiProfileDir("gemini-test", join(root, "p"));
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "settings.json"), '{"own":true}');
-  assert.deepEqual(linkGeminiProfile(dir, shared), ["conversations"]);
-  assert.equal(readFileSync(join(dir, "settings.json"), "utf8"), '{"own":true}');
-  assert.equal(existsSync(join(dir, "daemon")), false);
-  assert.deepEqual(geminiProfileEnv("gemini-test", join(root, "p")), {
-    ANTIGRAVITY_APP_DATA_DIR: dir,
-    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
-  });
+  const real = join(root, "real");
+  mkdirSync(join(real, ".gemini", "antigravity-cli", "conversations"), { recursive: true });
+  mkdirSync(join(real, ".gemini", "antigravity-cli", "daemon"));
+  mkdirSync(join(real, ".gemini", "config"));
+  mkdirSync(join(real, "Projects"));
+  writeFileSync(join(real, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), "shared-login");
+  const home = join(geminiProfileDir("gemini-test", join(root, "p")), "home");
+  mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+  writeFileSync(join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), "own-login");
+  assert.deepEqual(linkGeminiProfile(home, real).sort(), ["Projects", "config", "conversations"]);
+  assert.equal(readFileSync(join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), "utf8"), "own-login");
+  assert.equal(existsSync(join(home, ".gemini", "antigravity-cli", "daemon")), false);
+  assert.deepEqual(linkGeminiProfile(home, real), []);
+  assert.deepEqual(geminiProfileEnv("gemini-test", join(root, "p")), { HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" });
   assert.throws(() => geminiProfileDir("../x"));
+  const dir = geminiProfileDir("gemini-test", join(root, "p"));
   assert.equal(withGeminiProfiles([acct("gemini-test")], join(root, "p"))[0].profile, undefined);
   writeFileSync(join(dir, ".acr-signed-in"), "x");
   assert.equal(withGeminiProfiles([acct("gemini-test")], join(root, "p"))[0].profile, true);
   const cmd = geminiTerminalCommand("/p.md", "/s.json", "id1", GEMINI_MODEL, [], "gemini-test");
-  assert.match(cmd, /AGY_CLI_FORCE_FILE_TOKEN_STORAGE='?1'? .*agy --no-server/);
+  assert.match(cmd, /HOME=.*AGY_CLI_FORCE_FILE_TOKEN_STORAGE='?1'? .*agy --no-server/);
   rmSync(root, { recursive: true, force: true });
 });
 

@@ -1,0 +1,61 @@
+- generic [ref=e1]:
+  - generic [ref=e3]:
+    - generic [ref=e4]:
+      - generic [aria-hidden] [ref=e6]:
+        - generic [ref=e7]: Chargement en cours…
+        - progressbar [aria-hidden] [ref=e8]
+      - main [ref=e15]:
+        - generic [ref=e16]:
+          - generic [ref=e18]:
+            - generic [ref=e19]: Se connecter avec Google
+            - img "Google Antigravity" [ref=e23]
+          - generic [ref=e24]:
+            - heading "Sélectionnez un compte" [level=1] [ref=e25]
+            - generic [ref=e27]:
+              - text: Accéder à l'application
+              - button "Google Antigravity" [ref=e28] [cursor=pointer]
+        - generic [ref=e31]:
+          - list [ref=e39]:
+            - listitem [ref=e40]:
+              - link "rawane gara rawanegara4@gmail.com" [ref=e41] [cursor=pointer]:
+                - generic [ref=e45]:
+                  - generic [ref=e46]: rawane gara
+                  - generic [ref=e47]: rawanegara4@gmail.com
+            - listitem [ref=e48]:
+              - link "badis badisga@hotmail.fr" [ref=e49] [cursor=pointer]:
+                - generic [ref=e53]:
+                  - generic [ref=e54]: badis
+                  - generic [ref=e55]: badisga@hotmail.fr
+            - listitem [ref=e56]:
+              - link "badis Gara contact@lehubcom.com" [ref=e57] [cursor=pointer]:
+                - generic [ref=e61]:
+                  - generic [ref=e62]: badis Gara
+                  - generic [ref=e63]: contact@lehubcom.com
+            - listitem [ref=e64]:
+              - link "Utiliser un autre compte" [ref=e65] [cursor=pointer]
+          - generic [ref=e74]:
+            - text: Avant d'utiliser l'appli Google Antigravity, vous pouvez consulter ses
+            - link "Règles de confidentialité" [ref=e75] [cursor=pointer]:
+              - /url: https://antigravity.google/privacy
+            - text: et ses
+            - link "Conditions d'utilisation" [ref=e76] [cursor=pointer]:
+              - /url: https://antigravity.google/terms
+            - text: .
+    - contentinfo [ref=e80]:
+      - combobox "Changer de langue Français (France)" [ref=e84] [cursor=pointer]:
+        - generic [aria-hidden]:
+          - generic: Français (France)
+      - list [ref=e86]:
+        - listitem [ref=e87]:
+          - link "Ouvrir le centre d'aide Compte Google (externe, s'ouvre dans une nouvelle fenêtre)" [ref=e88] [cursor=pointer]:
+            - /url: https://support.google.com/accounts?hl=fr&p=account_iph
+            - text: Aide
+        - listitem [ref=e89]:
+          - link "Règles de confidentialité (externe, s'ouvre dans une nouvelle fenêtre)" [ref=e90] [cursor=pointer]:
+            - /url: https://accounts.google.com/TOS?loc=FR&hl=fr&privacy=true
+            - text: Confidentialité
+        - listitem [ref=e91]:
+          - link "Conditions d'utilisation de Google (lien externe, s'ouvre dans une nouvelle fenêtre)" [ref=e92] [cursor=pointer]:
+            - /url: https://accounts.google.com/TOS?loc=FR&hl=fr
+            - text: Conditions
+  - iframe [ref=e93]

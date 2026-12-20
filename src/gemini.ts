@@ -9,7 +9,7 @@
 // Allowed models: `gemini-4-neon-high` (default), `gemini-4-neon-xhigh`, `gemini-4-carbon-high`.
 // Never lower (no medium/low, no helium), and acr never switches the active Antigravity account
 // while another Gemini session is running.
-// Own folders (Badis, 2026-12-20): an account signed in its own agy folder (~/.acr/agy/<id>, token in
+// Own homes (Badis, 2026-12-20): an account signed in its own agy home (~/.acr/agy/<id>/home, token in
 // agy's private file there) runs beside any other session, like Claude's per-account config dirs.
 
 import { execFile, spawnSync } from "node:child_process";
@@ -942,15 +942,13 @@ export function resolveGeminiNotifyOutcome(opts: {
 
 // --- own agy folder per account -------------------------------------------------------------
 
-/** Where each Gemini account's own agy folder lives (0700). */
+/** Where each Gemini account's own agy home lives (0700). */
 export const AGY_PROFILES = join(DATA, "agy");
-/** Written by `acr gemini-profiles` once `agy login --status` succeeds in that folder. */
+/** Written by `acr gemini-profiles` once `agy login --status` succeeds in that home. */
 const PROFILE_MARK = ".acr-signed-in";
-/**
- * Entries of the shared ~/.gemini/antigravity-cli NOT linked into an account folder: per-process
- * state, logs and anything that could hold a login. The login agy writes in the folder itself is
- * never replaced (existing entries are left alone).
- */
+/** agy's own login files (kept in each account's home, never linked). */
+const isAgyToken = (name: string) => name.startsWith("antigravity-oauth-token");
+/** Per-process state and logs of the shared ~/.gemini/antigravity-cli, never linked into an account home. */
 const PROFILE_PRIVATE = new Set([
   "daemon",
   "log",
@@ -968,9 +966,17 @@ export function geminiProfileDir(id: string, root = AGY_PROFILES): string {
   return join(root, id);
 }
 
-/** Environment that makes agy use this account's own folder and its own login file, not the shared keychain login. */
+/**
+ * agy keeps its login under `$HOME/.gemini/antigravity-cli` (it ignores ANTIGRAVITY_APP_DATA_DIR,
+ * checked 2026-12-20), so each account gets its own HOME: links to the real home's entries, and its
+ * own login file. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` keeps agy off the shared keychain login.
+ */
+export function geminiProfileHome(id: string, root = AGY_PROFILES): string {
+  return join(geminiProfileDir(id, root), "home");
+}
+
 export function geminiProfileEnv(id: string, root = AGY_PROFILES): Record<string, string> {
-  return { ANTIGRAVITY_APP_DATA_DIR: geminiProfileDir(id, root), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" };
+  return { HOME: geminiProfileHome(id, root), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" };
 }
 
 /** Same, as shell assignments to put before `agy`. */
@@ -980,54 +986,66 @@ export function geminiProfilePrefix(id: string, root = AGY_PROFILES): string {
     .join(" ");
 }
 
-/** Marks accounts whose own folder is signed in (`profile: true`). */
+/** Marks accounts whose own home is signed in (`profile: true`). */
 export function withGeminiProfiles(accounts: GeminiAccount[], root = AGY_PROFILES): GeminiAccount[] {
   return accounts.map((a) => (existsSync(join(geminiProfileDir(a.id, root), PROFILE_MARK)) ? { ...a, profile: true } : a));
 }
 
-/**
- * Link the shared agy data (conversations, brain, settings…) into an account folder, so a conversation
- * can be resumed on any account and usage reading keeps one place. Returns the names linked.
- */
-export function linkGeminiProfile(dir: string, shared = AGY_DIR): string[] {
+function linkMissing(fromDir: string, toDir: string, skip: (name: string) => boolean): string[] {
   const linked: string[] = [];
-  if (!existsSync(shared)) return linked;
-  for (const name of readdirSync(shared)) {
-    if (PROFILE_PRIVATE.has(name) || name.startsWith("settings.json.bak")) continue;
-    const target = join(dir, name);
-    let exists = true;
+  if (!existsSync(fromDir)) return linked;
+  mkdirSync(toDir, { recursive: true, mode: 0o700 });
+  for (const name of readdirSync(fromDir)) {
+    if (skip(name)) continue;
+    const target = join(toDir, name);
     try {
       lstatSync(target);
+      continue; // already there (a link, or the account's own file)
     } catch {
-      exists = false;
+      symlinkSync(join(fromDir, name), target);
+      linked.push(name);
     }
-    if (exists) continue;
-    symlinkSync(join(shared, name), target);
-    linked.push(name);
   }
   return linked;
 }
 
 /**
- * Check every account folder (`agy login --status` there), set or clear its mark and link shared data.
- * Folders are created by `acr gemini-login` (sign-in); this never signs in by itself.
+ * Build an account's home: every entry of the real home linked, except `.gemini`, rebuilt one level down
+ * so that `.gemini/antigravity-cli` shares conversations, brain and settings (resume works on any account,
+ * usage keeps one place) but keeps its own login file. Safe to run again: new entries get linked.
+ */
+export function linkGeminiProfile(home: string, realHome = HOME): string[] {
+  const shared = join(realHome, ".gemini", "antigravity-cli");
+  return [
+    ...linkMissing(realHome, home, (n) => n === ".gemini"),
+    ...linkMissing(join(realHome, ".gemini"), join(home, ".gemini"), (n) => n === "antigravity-cli"),
+    ...linkMissing(
+      shared,
+      join(home, ".gemini", "antigravity-cli"),
+      (n) => PROFILE_PRIVATE.has(n) || isAgyToken(n) || n.startsWith("settings.json.bak"),
+    ),
+  ];
+}
+
+/**
+ * Check every account home (`agy login --status` there), set or clear its mark and link new entries.
+ * Homes are created when Badis's account is signed in there; this never signs in by itself.
  */
 export function refreshGeminiProfiles(accounts: GeminiAccount[], root = AGY_PROFILES): { id: string; signedIn: boolean }[] {
   const out: { id: string; signedIn: boolean }[] = [];
   for (const a of accounts) {
     const dir = geminiProfileDir(a.id, root);
-    if (!existsSync(dir)) continue;
+    if (!existsSync(join(geminiProfileHome(a.id, root), ".gemini", "antigravity-cli"))) continue;
+    linkGeminiProfile(geminiProfileHome(a.id, root));
     const r = spawnSync("agy", ["login", "--status"], {
       env: { ...process.env, ...geminiProfileEnv(a.id, root) },
       encoding: "utf8",
       timeout: 20_000,
     });
-    const signedIn = r.status === 0;
+    const signedIn = r.status === 0 && (!a.email || (r.stdout ?? "").includes(a.email));
     const mark = join(dir, PROFILE_MARK);
-    if (signedIn) {
-      linkGeminiProfile(dir);
-      writeFileSync(mark, `${new Date().toISOString()}\n`, { mode: 0o600 });
-    } else if (existsSync(mark)) unlinkSync(mark);
+    if (signedIn) writeFileSync(mark, `${new Date().toISOString()}\n`, { mode: 0o600 });
+    else if (existsSync(mark)) unlinkSync(mark);
     out.push({ id: a.id, signedIn });
   }
   return out;
@@ -1308,6 +1326,7 @@ export function launchGeminiTerminal(opts: {
   profile?: string;
 }): string {
   const model = opts.model ?? GEMINI_MODEL;
+  if (opts.profile) linkGeminiProfile(geminiProfileHome(opts.profile)); // entries added to the real home since
   const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project, agentId: opts.id });
   const promptFile = savePrompt(opts.id, fullPrompt);
   const worktreePath = "worktreePath" in opts ? opts.worktreePath : resolveWorktreePath(opts.worktree);
@@ -1376,6 +1395,7 @@ export function runGeminiHeadless(opts: {
   const model = opts.model ?? GEMINI_MODEL;
   const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project, agentId: opts.id });
   const settingsFile = saveGeminiSettings(opts.id, { project: opts.project, trusted: opts.trusted });
+  if (opts.account.profile) linkGeminiProfile(geminiProfileHome(opts.account.id));
   const gitCommon = gitWorktreeCommonDir(opts.project);
   const addDirs = gitCommon ? [gitCommon] : [];
   const exec = () => {

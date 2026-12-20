@@ -8,7 +8,8 @@ import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import type { Account, AccountState, Config, Session, Size, Usage, Window } from "./types.ts";
 
-export const HOME = homedir();
+// The account's real home, not $HOME: Gemini workers run with HOME set to their account's own agy home.
+export const HOME = userInfo().homedir || homedir();
 export const DATA = process.env.ACR_HOME ?? join(HOME, ".acr");
 export const CONFIG_FILE = join(DATA, "accounts.json");
 export const SESSIONS_FILE = join(DATA, "sessions.jsonl");

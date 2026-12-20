@@ -1,0 +1,20 @@
+- generic [ref=f18e1]:
+  - region "antigravity.google utilise des cookies de Google pour fournir et améliorer la qualité de ses services et pour analyser le trafic." [ref=f18e2]:
+    - paragraph [ref=f18e3]:
+      - text: antigravity.google utilise des cookies de Google pour fournir et améliorer la qualité de ses services et pour analyser le trafic.
+      - link "En savoir plus sur la manière dont Google utilise les cookies. S'ouvre dans un autre onglet." [ref=f18e4] [cursor=pointer]:
+        - /url: https://policies.google.com/technologies/cookies?hl=fr
+        - text: En savoir plus.
+    - button "Accepter" [ref=f18e5] [cursor=pointer]
+  - main [ref=f18e6]:
+    - generic [ref=f18e9]:
+      - generic [ref=f18e31]:
+        - paragraph [ref=f18e32]: "Collez ce code dans votre application pour terminer l'authentification :"
+        - generic [ref=f18e33] [cursor=pointer]: 4/0Abco6UnwRIZTmtMv1EeYQBbU0a0y9d91wRq-7p51uBYnbTygk6WRz7WD654w1223AcJ6aA
+        - button "Copier dans le presse-papiers" [ref=f18e34] [cursor=pointer]
+      - generic [ref=f18e35]:
+        - link "Documentation" [ref=f18e36] [cursor=pointer]:
+          - /url: /docs/getting-started/
+        - generic [ref=f18e37]: "|"
+        - link "Twitter" [ref=f18e38] [cursor=pointer]:
+          - /url: https://x.com/antigravity

@@ -1,0 +1,42 @@
+- generic [ref=f10e3]:
+  - generic [ref=f10e4]:
+    - generic [aria-hidden] [ref=f10e6]:
+      - generic [ref=f10e7]: Chargement en cours…
+      - progressbar [aria-hidden] [ref=f10e8]
+    - main [ref=f10e15]:
+      - generic [ref=f10e19]:
+        - heading "Vérifiez que vous avez téléchargé cette appli depuis Google" [level=1] [ref=f10e20]
+        - generic [ref=f10e21]: contact@lehubcom.com
+      - generic [ref=f10e35]:
+        - generic [ref=f10e36]:
+          - text: Ne vous connectez à l'appli
+          - button "Google Antigravity" [ref=f10e37] [cursor=pointer]
+          - text: que si vous êtes sûr de l'avoir téléchargée depuis Google.
+        - generic [ref=f10e38]:
+          - text: Si vous avez téléchargé l'appli
+          - button "Google Antigravity" [ref=f10e39] [cursor=pointer]
+          - text: depuis Google, vous pouvez être invité à vous y reconnecter maintenant, car elle a récemment été mise à jour.
+        - generic [ref=f10e40]:
+          - text: Si vous n'êtes pas sûr d'avoir téléchargé l'appli
+          - button "Google Antigravity" [ref=f10e41] [cursor=pointer]
+          - text: depuis Google, vous devriez la supprimer.
+      - generic [ref=f10e44]:
+        - button "Annuler" [ref=f10e48]
+        - button "Se connecter" [ref=f10e54]
+  - contentinfo [ref=f10e60]:
+    - combobox "Changer de langue Français (France)" [ref=f10e64] [cursor=pointer]:
+      - generic [aria-hidden]:
+        - generic: Français (France)
+    - list [ref=f10e66]:
+      - listitem [ref=f10e67]:
+        - link "Ouvrir le centre d'aide Compte Google (externe, s'ouvre dans une nouvelle fenêtre)" [ref=f10e68] [cursor=pointer]:
+          - /url: https://support.google.com/accounts?hl=fr&p=account_iph
+          - text: Aide
+      - listitem [ref=f10e69]:
+        - link "Règles de confidentialité (externe, s'ouvre dans une nouvelle fenêtre)" [ref=f10e70] [cursor=pointer]:
+          - /url: https://accounts.google.com/TOS?loc=FR&hl=fr&privacy=true
+          - text: Confidentialité
+      - listitem [ref=f10e71]:
+        - link "Conditions d'utilisation de Google (lien externe, s'ouvre dans une nouvelle fenêtre)" [ref=f10e72] [cursor=pointer]:
+          - /url: https://accounts.google.com/TOS?loc=FR&hl=fr
+          - text: Conditions
