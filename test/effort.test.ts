@@ -4,7 +4,18 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CHILD_LANGUAGE, EFFORTS, effortFlag, headlessArgs, headlessEnv, parseEffort, shq, terminalCommand } from "../src/launch.ts";
+import {
+  CHILD_LANGUAGE,
+  changesCode,
+  EFFORTS,
+  effortFlag,
+  headlessArgs,
+  headlessEnv,
+  parseEffort,
+  REVIEW_RULE,
+  shq,
+  terminalCommand,
+} from "../src/launch.ts";
 import { orchestratorCommand } from "../src/orchestrator.ts";
 import type { Effort } from "../src/types.ts";
 
@@ -102,4 +113,22 @@ test("cli: an invalid --effort is refused with a clear message", () => {
     assert.equal(r.status, 1, cmd.join(" "));
     assert.match(r.stderr, /acr: --effort must be one of low, medium, high, xhigh, max \(got "turbo"\)/);
   }
+});
+
+test("code review rule: code tasks only, never mechanical ones", () => {
+  assert.equal(changesCode("opus"), true);
+  assert.equal(changesCode("fable"), true);
+  assert.equal(changesCode("claude-opus-5-5"), true);
+  assert.equal(changesCode("opus", true), false);
+  assert.equal(changesCode("sonnet"), false);
+  assert.equal(changesCode("haiku"), false);
+
+  const withRule = terminalCommand(account, "opus", "/p.md", undefined, undefined, true);
+  const without = terminalCommand(account, "sonnet", "/p.md");
+  assert.ok(withRule.includes("/code-review") && withRule.includes("at most 3 rounds"));
+  assert.ok(withRule.includes("plain French"));
+  assert.ok(!without.includes("/code-review") && without.includes("plain French"));
+
+  assert.deepEqual(headlessArgs({ model: "opus", review: true }).slice(-2), ["--append-system-prompt", REVIEW_RULE]);
+  assert.ok(!headlessArgs({ model: "sonnet" }).includes("--append-system-prompt"));
 });

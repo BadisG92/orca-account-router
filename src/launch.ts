@@ -57,9 +57,17 @@ const CHILD_ENV = "JARVIS_CHILD=1 ACR_ROLE=worker";
  * The shell command an Orca terminal runs. The prompt is kept in a file so that no quoting of
  * user text is needed, and an explicit CLAUDE_CONFIG_DIR wins over Orca's selected account.
  */
-export function terminalCommand(a: Account, model: string, promptFile: string, effort?: Effort, settingsFile?: string): string {
+export function terminalCommand(
+  a: Account,
+  model: string,
+  promptFile: string,
+  effort?: Effort,
+  settingsFile?: string,
+  review = false,
+): string {
   const settings = settingsFile ? ` --settings ${shq(settingsFile)}` : "";
-  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)}${effortFlag(effort)}${settings} --append-system-prompt ${shq(CHILD_LANGUAGE)} "$(cat ${shq(promptFile)})"`;
+  const system = review ? `${CHILD_LANGUAGE} ${REVIEW_RULE}` : CHILD_LANGUAGE;
+  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)}${effortFlag(effort)}${settings} --append-system-prompt ${shq(system)} "$(cat ${shq(promptFile)})"`;
 }
 
 const ACR_BIN = join(import.meta.dirname, "..", "bin", "acr");
@@ -99,6 +107,19 @@ export const ASK_RULE =
 
 export const CHILD_LANGUAGE = `Badis reads your messages on his phone: write every message to him, including the short progress lines between tool calls, in plain French. Code, commits and files stay in English. ${ASK_RULE}`;
 
+// Agents that change code review their own diff before reporting, so the orchestrator gets checked work.
+export const REVIEW_RULE =
+  "Before your final report, run `/code-review` on your diff, fix what is confirmed, at most 3 rounds, and list what remains.";
+
+/**
+ * Whether a delegated Claude task changes code, from what acr already knows: `--mechanical` marks
+ * builds, screenshots and readings, and Sonnet or Haiku are only asked for such work (token plan
+ * q-2b0c17: code runs in Opus, Fable for design or very hard work). Anything else counts as code.
+ */
+export function changesCode(model: string, mechanical = false): boolean {
+  return !mechanical && !/sonnet|haiku/i.test(model);
+}
+
 export function savePrompt(id: string, prompt: string): string {
   ensureData();
   const file = join(DATA, "prompts", `${id}.md`);
@@ -115,6 +136,7 @@ export function launchTerminal(opts: {
   id: string;
   title: string;
   worktree: string;
+  review?: boolean;
 }): string {
   const file = savePrompt(opts.id, opts.prompt);
   const result = orca([
@@ -125,7 +147,7 @@ export function launchTerminal(opts: {
     "--title",
     opts.title,
     "--command",
-    terminalCommand(opts.account, opts.model, file, opts.effort, saveWorkerSettings(opts.id)),
+    terminalCommand(opts.account, opts.model, file, opts.effort, saveWorkerSettings(opts.id), opts.review),
     "--keep-open",
   ]);
   return result?.terminal?.handle ?? result?.handle ?? "";
@@ -228,12 +250,13 @@ export function headlessEnv(parent: NodeJS.ProcessEnv, account: Account): Record
   return { ...env, CLAUDE_CONFIG_DIR: account.configDir, JARVIS_CHILD: "1", BRAIN_SYNC: "1", ACR_ROLE: "worker", [name]: value };
 }
 
-export function headlessArgs(opts: { model: string; effort?: Effort; budgetUsd?: number }): string[] {
+export function headlessArgs(opts: { model: string; effort?: Effort; budgetUsd?: number; review?: boolean }): string[] {
   // JSON, not text: text prints only the last turn, while JSON (Claude Code >= 2.1.353) also carries
   // the earlier turns of a run that waited on a background task or sub-agent (`earlier_results`).
   const args = ["-p", "--model", opts.model, "--output-format", "json"];
   if (opts.effort) args.push("--effort", parseEffort(opts.effort));
   if (opts.budgetUsd) args.push("--max-budget-usd", String(opts.budgetUsd));
+  if (opts.review) args.push("--append-system-prompt", REVIEW_RULE);
   return args;
 }
 
@@ -270,6 +293,7 @@ export function runHeadless(opts: {
   prompt: string;
   project: string;
   budgetUsd?: number;
+  review?: boolean;
 }): {
   ok: boolean;
   output: string;

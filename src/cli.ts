@@ -96,6 +96,7 @@ import { backgroundOnScreen, lastTypedShows, turnRunningOnScreen } from "./hub.t
 import { hubCommand } from "./hub-cli.ts";
 import {
   answerStartupScreens,
+  changesCode,
   defaultEffort,
   discoverAccounts,
   isIdle,
@@ -463,11 +464,14 @@ function cmdLaunch(headless: boolean): void {
     // An orchestrator's own terminal: it is told when this agent finishes (acr notify).
     parent: process.env.ACR_ROLE === "orchestrator" ? process.env.ORCA_TERMINAL_HANDLE : undefined,
   };
+  // Code tasks review their own diff before reporting (launch.ts changesCode, REVIEW_RULE).
+  const review = changesCode(req.model, Boolean(v.mechanical));
   if (headless) {
     logSession(session);
     refresh();
     const budget = v.budget ? Number(v.budget) : undefined;
-    const run = () => runHeadless({ account: r.account, model: req.model, effort, prompt, project: req.project, budgetUsd: budget });
+    const run = () =>
+      runHeadless({ account: r.account, model: req.model, effort, prompt, project: req.project, budgetUsd: budget, review });
     let out = run();
     // Failed: if Claude itself is down (status.claude.com), wait for it on the same account and try once more.
     if (!out.ok && waitOutIncident(id, `sous-tâche « ${task} »`)) out = run();
@@ -483,6 +487,7 @@ function cmdLaunch(headless: boolean): void {
     id,
     title: `[${r.account.id}] ${task}`.slice(0, 60),
     worktree: (v.worktree as string) ?? `path:${req.project}`,
+    review,
   });
   if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
   logSession(session);
