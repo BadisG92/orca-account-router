@@ -21,6 +21,10 @@ const {
   GEMINI_MODEL,
   GEMINI_MODELS,
   geminiHeadlessArgs,
+  geminiProfileDir,
+  geminiProfileEnv,
+  linkGeminiProfile,
+  withGeminiProfiles,
   geminiHeadlessEnv,
   geminiSettings,
   geminiTerminalCommand,
@@ -213,6 +217,75 @@ test("pickGemini: never switches account while a Gemini session is running (term
   const headless = [{ id: "h1", account: "gemini-b", pid: 99999, ts: NOW - 10 }];
   const blockedByHeadless = pickGemini(accounts, [], new Set(), { ...req, account: "gemini-a" }, NOW, HOME, headless);
   assert.equal(blockedByHeadless.ok, false);
+});
+
+test("own agy folders: an account signed in its own folder runs beside any other session (Badis, 2026-12-20)", () => {
+  const req = { project: `${HOME}/Projects/app`, size: "m" as const };
+  const support = acct("gemini-support", { active: true, profile: true });
+  const test_ = acct("gemini-test", { profile: true });
+  const legacy = acct("gemini-old");
+  const full = { "gemini-support": { until: NOW + 3600, reason: "quota", markedAt: NOW } };
+
+  // A shared-login session runs on support (full): an own-folder account is still picked, no Orca switch.
+  const busy = [sess("gemini-support", { terminal: "term_live" })];
+  const r = pickGemini([support, test_, legacy], busy, new Set(["term_live"]), { ...req, fullAccounts: full }, NOW, HOME);
+  assert.equal(r.ok, true);
+  if (r.ok) {
+    assert.equal(r.account.id, "gemini-test");
+    assert.equal(r.switchAccount, false);
+  }
+
+  // Forcing an own-folder account works while another session runs.
+  const forced = pickGemini([support, test_, legacy], busy, new Set(["term_live"]), { ...req, account: "gemini-test" }, NOW, HOME);
+  assert.equal(forced.ok && forced.account.id, "gemini-test");
+
+  // An account without its own folder keeps the old rule: no switch while the shared login is in use.
+  const sharedA = acct("gemini-a", { active: true });
+  const old = pickGemini(
+    [sharedA, legacy, test_],
+    [sess("gemini-a", { terminal: "t" })],
+    new Set(["t"]),
+    { ...req, account: "gemini-old" },
+    NOW,
+    HOME,
+  );
+  assert.equal(old.ok, false);
+
+  // Sessions started in their own folder never lock the shared login.
+  const ownBusy = [sess("gemini-test", { terminal: "t2", geminiProfile: true })];
+  const free = pickGemini([sharedA, legacy], ownBusy, new Set(["t2"]), { ...req, account: "gemini-old" }, NOW, HOME, [
+    { id: "h", account: "gemini-test", pid: 1, ts: NOW, profile: true },
+  ]);
+  assert.equal(free.ok && free.account.id, "gemini-old");
+
+  // Every own-folder account full and nothing else eligible: refused with the reason.
+  const allFull = pickGemini([support], [], new Set(), { ...req, fullAccounts: full }, NOW, HOME);
+  assert.equal(allFull.ok, false);
+});
+
+test("own agy folders: environment, mark and shared-data links", () => {
+  const root = mkdtempSync(join(tmpdir(), "acr-agy-"));
+  const shared = join(root, "shared");
+  mkdirSync(join(shared, "conversations"), { recursive: true });
+  mkdirSync(join(shared, "daemon"));
+  writeFileSync(join(shared, "settings.json"), "{}");
+  const dir = geminiProfileDir("gemini-test", join(root, "p"));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "settings.json"), '{"own":true}');
+  assert.deepEqual(linkGeminiProfile(dir, shared), ["conversations"]);
+  assert.equal(readFileSync(join(dir, "settings.json"), "utf8"), '{"own":true}');
+  assert.equal(existsSync(join(dir, "daemon")), false);
+  assert.deepEqual(geminiProfileEnv("gemini-test", join(root, "p")), {
+    ANTIGRAVITY_APP_DATA_DIR: dir,
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+  });
+  assert.throws(() => geminiProfileDir("../x"));
+  assert.equal(withGeminiProfiles([acct("gemini-test")], join(root, "p"))[0].profile, undefined);
+  writeFileSync(join(dir, ".acr-signed-in"), "x");
+  assert.equal(withGeminiProfiles([acct("gemini-test")], join(root, "p"))[0].profile, true);
+  const cmd = geminiTerminalCommand("/p.md", "/s.json", "id1", GEMINI_MODEL, [], "gemini-test");
+  assert.match(cmd, /AGY_CLI_FORCE_FILE_TOKEN_STORAGE='?1'? .*agy --no-server/);
+  rmSync(root, { recursive: true, force: true });
 });
 
 test("pickGemini: honors forced account, pins, and project restrictions when idle", () => {

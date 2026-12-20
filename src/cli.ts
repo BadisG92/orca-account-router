@@ -72,6 +72,7 @@ import {
   pickGemini,
   readGeminiAccounts,
   recordGeminiTokens,
+  refreshGeminiProfiles,
   registerRunningGemini,
   resolveGeminiNotifyOutcome,
   resolveModel,
@@ -530,11 +531,12 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
       size: req.size,
       mode: headless ? "headless" : "terminal",
       reason: r.reason,
+      ...(r.account.profile ? { geminiProfile: true } : {}),
       parent: process.env.ACR_ROLE === "orchestrator" ? process.env.ORCA_TERMINAL_HANDLE : undefined,
     };
     if (headless) {
       // Register PID in gemini-running.json BEFORE releasing the lock and before refresh() runs.
-      registerRunningGemini(id, r.account.id);
+      registerRunningGemini(id, r.account.id, undefined, !!r.account.profile);
       logSession(session);
       return { ok: true as const, account: r.account, reason: r.reason, session };
     }
@@ -548,6 +550,7 @@ function launchGemini(headless: boolean, req: PickRequest, task: string, prompt:
       trusted,
       trustedRoots: cfg.trustedRoots,
       model: req.model,
+      profile: r.account.profile ? r.account.id : undefined,
     });
     if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
     logSession(session);
@@ -2013,6 +2016,12 @@ const commands: Record<string, () => void> = {
       fail((e as Error).message),
     ),
   "worker-hook": cmdWorkerHook,
+  // Check each Gemini account's own agy folder (~/.acr/agy/<id>): signed in → used beside other sessions.
+  "gemini-profiles": () => {
+    for (const r of refreshGeminiProfiles(readGeminiAccounts(loadConfig().gemini))) {
+      console.log(`${r.id}: ${r.signedIn ? "dossier propre connecté" : "pas connecté"}`);
+    }
+  },
   "flush-outbox": cmdFlushOutbox,
   notify: () => {
     if (v.state === "working") cmdNotifyWorking();

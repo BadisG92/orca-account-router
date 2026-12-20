@@ -9,9 +9,11 @@
 // Allowed models: `gemini-4-neon-high` (default), `gemini-4-neon-xhigh`, `gemini-4-carbon-high`.
 // Never lower (no medium/low, no helium), and acr never switches the active Antigravity account
 // while another Gemini session is running.
+// Own folders (Badis, 2026-12-20): an account signed in its own agy folder (~/.acr/agy/<id>, token in
+// agy's private file there) runs beside any other session, like Claude's per-account config dirs.
 
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { pidAlive } from "./admission.ts";
@@ -45,6 +47,7 @@ export interface RunningGemini {
   account: string;
   pid: number;
   ts: number;
+  profile?: boolean; // runs in its account's own agy folder, not on the shared login
 }
 
 export interface GeminiTokenCounts {
@@ -169,7 +172,7 @@ export function parseGeminiAccounts(orcaResult: unknown, cfg?: GeminiConfig): Ge
 /** Read Orca-managed Antigravity accounts synchronously (CLI commands). Returns [] if Orca is unavailable. */
 export function readGeminiAccounts(cfg?: GeminiConfig): GeminiAccount[] {
   try {
-    return parseGeminiAccounts(orca(["account", "list"], 8000), cfg);
+    return withGeminiProfiles(parseGeminiAccounts(orca(["account", "list"], 8000), cfg));
   } catch {
     return [];
   }
@@ -181,7 +184,7 @@ export async function readGeminiAccountsAsync(cfg?: GeminiConfig): Promise<Gemin
     const { stdout } = await runAsync("orca", ["account", "list", "--json"], { timeout: 8000, maxBuffer: 4 << 20 });
     const parsed = JSON.parse(stdout) as { ok?: boolean; result?: unknown };
     if (parsed.ok === false) return undefined;
-    return parseGeminiAccounts(parsed.result, cfg);
+    return withGeminiProfiles(parseGeminiAccounts(parsed.result, cfg));
   } catch {
     return undefined;
   }
@@ -207,12 +210,12 @@ export function runningGeminiSessions(
 ): { id: string; account: string }[] {
   const active: { id: string; account: string }[] = [];
   for (const s of sessions) {
-    if (s.provider !== "gemini") continue;
+    if (s.provider !== "gemini" || s.geminiProfile) continue;
     if (s.mode === "terminal" && s.terminal && liveTerminals.has(s.terminal)) {
       active.push({ id: s.id, account: s.account });
     }
   }
-  for (const h of liveHeadless) active.push({ id: h.id, account: h.account });
+  for (const h of liveHeadless) if (!h.profile) active.push({ id: h.id, account: h.account });
   return active;
 }
 
@@ -247,14 +250,86 @@ export function pickGemini(
     return m && m.until > now ? m : undefined;
   };
 
-  const liveUnknown = liveTerminals === undefined;
   const running = runningGeminiSessions(sessions, liveTerminals ?? new Set(), liveHeadless);
   const pinned = pinForGemini(req.pins, req.project, home);
   const pinnedAccount = pinned ? matchAccount(pinned) : undefined;
 
+  /** Rule 3 over `pool` (no shared-login session in the way). */
+  const freePick = (pool: GeminiAccount[]): GeminiPickResult => {
+    if (req.account) {
+      const a = matchAccount(req.account);
+      if (!a) return { ok: false, reason: `unknown Gemini account "${req.account}"` };
+      if (!a.loggedIn) return { ok: false, reason: `Gemini account "${a.id}" is not logged in` };
+      if (!allowsProject(a)) return { ok: false, reason: `Gemini account "${a.id}" may not serve ${req.project}` };
+      const full = fullMark(a);
+      if (full) return { ok: false, reason: `Gemini account "${a.id}" is marked full until local midnight (${full.reason})` };
+      return { ok: true, account: a, switchAccount: !a.active, reason: "forced by caller" };
+    }
+
+    if (pinned) {
+      const a = pinnedAccount;
+      if (!a) return { ok: false, reason: `project is pinned to unknown Gemini account "${pinned}"` };
+      if (!a.loggedIn) return { ok: false, reason: `pinned Gemini account "${a.id}" is not logged in` };
+      if (!allowsProject(a)) return { ok: false, reason: `pinned Gemini account "${a.id}" may not serve ${req.project}` };
+      const full = fullMark(a);
+      if (full) return { ok: false, reason: `pinned Gemini account "${a.id}" is marked full until local midnight (${full.reason})` };
+      return { ok: true, account: a, switchAccount: !a.active, reason: "pinned to this project" };
+    }
+
+    const allowed = pool.filter((a) => a.loggedIn && allowsProject(a));
+    if (!allowed.length) return { ok: false, reason: `no logged-in Gemini account may serve ${req.project}` };
+    const skippedFull = allowed.filter((a) => !!fullMark(a));
+    const eligible = allowed.filter((a) => !fullMark(a));
+    if (!eligible.length) {
+      return {
+        ok: false,
+        reason: `every eligible Gemini account is full until local midnight (${skippedFull.map((a) => a.id).join(", ")})`,
+      };
+    }
+
+    const geminiSessions = sessions.filter((s) => s.provider === "gemini");
+    const stats = eligible.map((a) => {
+      const mine = geminiSessions.filter((s) => s.account === a.id);
+      const recent5h = mine.filter((s) => s.ts > now - 5 * 3600);
+      const recent24h = mine.filter((s) => s.ts > now - 24 * 3600);
+      const load5h = recent5h.reduce((sum, s) => sum + (COST_5H[s.size] ?? COST_5H.m), 0);
+      const lastUsed = mine.reduce((max, s) => Math.max(max, s.ts), 0);
+      return { a, load5h, count5h: recent5h.length, count24h: recent24h.length, lastUsed };
+    });
+
+    stats.sort(
+      (x, y) =>
+        x.load5h - y.load5h ||
+        x.count24h - y.count24h ||
+        x.lastUsed - y.lastUsed ||
+        Number(y.a.active) - Number(x.a.active) ||
+        x.a.id.localeCompare(y.a.id),
+    );
+
+    const best = stats[0];
+    const baseWhy =
+      best.count24h === 0
+        ? "least recent Gemini load (0 launches in 24h)"
+        : `least recent Gemini load (${best.count5h} in 5h, ${best.count24h} in 24h)`;
+    const why = skippedFull.length ? `${baseWhy}; skipped full until midnight: ${skippedFull.map((a) => a.id).join(", ")}` : baseWhy;
+    return { ok: true, account: best.a, switchAccount: !best.a.active, reason: why };
+  };
+
+  // Accounts signed in their own agy folder never share a login: pick among them freely, whatever runs.
+  const own = accounts.filter((a) => a.profile);
+  const shared = accounts.filter((a) => !a.profile);
+  const target = req.account ? matchAccount(req.account) : pinnedAccount;
+  if (own.length && (!target || target.profile)) {
+    const r = freePick(own);
+    if (r.ok) return { ...r, switchAccount: false };
+    if (target || !shared.length) return r;
+  }
+  if (!shared.length) return { ok: false, reason: "no Gemini account available" };
+  const liveUnknown = liveTerminals === undefined;
+
   if (running.length || liveUnknown) {
     const whyLocked = liveUnknown ? "cannot verify live Orca terminals; refusing to switch Antigravity account" : undefined;
-    const locked = accounts.find((a) => a.active) ?? (running.length ? accounts.find((a) => a.id === running[0].account) : undefined);
+    const locked = shared.find((a) => a.active) ?? (running.length ? shared.find((a) => a.id === running[0].account) : undefined);
     if (!locked) {
       return {
         ok: false,
@@ -308,63 +383,7 @@ export function pickGemini(
     };
   }
 
-  if (req.account) {
-    const a = matchAccount(req.account);
-    if (!a) return { ok: false, reason: `unknown Gemini account "${req.account}"` };
-    if (!a.loggedIn) return { ok: false, reason: `Gemini account "${a.id}" is not logged in` };
-    if (!allowsProject(a)) return { ok: false, reason: `Gemini account "${a.id}" may not serve ${req.project}` };
-    const full = fullMark(a);
-    if (full) return { ok: false, reason: `Gemini account "${a.id}" is marked full until local midnight (${full.reason})` };
-    return { ok: true, account: a, switchAccount: !a.active, reason: "forced by caller" };
-  }
-
-  if (pinned) {
-    const a = pinnedAccount;
-    if (!a) return { ok: false, reason: `project is pinned to unknown Gemini account "${pinned}"` };
-    if (!a.loggedIn) return { ok: false, reason: `pinned Gemini account "${a.id}" is not logged in` };
-    if (!allowsProject(a)) return { ok: false, reason: `pinned Gemini account "${a.id}" may not serve ${req.project}` };
-    const full = fullMark(a);
-    if (full) return { ok: false, reason: `pinned Gemini account "${a.id}" is marked full until local midnight (${full.reason})` };
-    return { ok: true, account: a, switchAccount: !a.active, reason: "pinned to this project" };
-  }
-
-  const allowed = accounts.filter((a) => a.loggedIn && allowsProject(a));
-  if (!allowed.length) return { ok: false, reason: `no logged-in Gemini account may serve ${req.project}` };
-  const skippedFull = allowed.filter((a) => !!fullMark(a));
-  const eligible = allowed.filter((a) => !fullMark(a));
-  if (!eligible.length) {
-    return {
-      ok: false,
-      reason: `every eligible Gemini account is full until local midnight (${skippedFull.map((a) => a.id).join(", ")})`,
-    };
-  }
-
-  const geminiSessions = sessions.filter((s) => s.provider === "gemini");
-  const stats = eligible.map((a) => {
-    const mine = geminiSessions.filter((s) => s.account === a.id);
-    const recent5h = mine.filter((s) => s.ts > now - 5 * 3600);
-    const recent24h = mine.filter((s) => s.ts > now - 24 * 3600);
-    const load5h = recent5h.reduce((sum, s) => sum + (COST_5H[s.size] ?? COST_5H.m), 0);
-    const lastUsed = mine.reduce((max, s) => Math.max(max, s.ts), 0);
-    return { a, load5h, count5h: recent5h.length, count24h: recent24h.length, lastUsed };
-  });
-
-  stats.sort(
-    (x, y) =>
-      x.load5h - y.load5h ||
-      x.count24h - y.count24h ||
-      x.lastUsed - y.lastUsed ||
-      Number(y.a.active) - Number(x.a.active) ||
-      x.a.id.localeCompare(y.a.id),
-  );
-
-  const best = stats[0];
-  const baseWhy =
-    best.count24h === 0
-      ? "least recent Gemini load (0 launches in 24h)"
-      : `least recent Gemini load (${best.count5h} in 5h, ${best.count24h} in 24h)`;
-  const why = skippedFull.length ? `${baseWhy}; skipped full until midnight: ${skippedFull.map((a) => a.id).join(", ")}` : baseWhy;
-  return { ok: true, account: best.a, switchAccount: !best.a.active, reason: why };
+  return freePick(shared);
 }
 
 /** Switch Orca's active Antigravity account before launching a Gemini worker. */
@@ -921,6 +940,99 @@ export function resolveGeminiNotifyOutcome(opts: {
   return { action: "notify", told: opts.state, turn: opts.turnEnd?.turn };
 }
 
+// --- own agy folder per account -------------------------------------------------------------
+
+/** Where each Gemini account's own agy folder lives (0700). */
+export const AGY_PROFILES = join(DATA, "agy");
+/** Written by `acr gemini-profiles` once `agy login --status` succeeds in that folder. */
+const PROFILE_MARK = ".acr-signed-in";
+/**
+ * Entries of the shared ~/.gemini/antigravity-cli NOT linked into an account folder: per-process
+ * state, logs and anything that could hold a login. The login agy writes in the folder itself is
+ * never replaced (existing entries are left alone).
+ */
+const PROFILE_PRIVATE = new Set([
+  "daemon",
+  "log",
+  "cli.log",
+  "crashes",
+  "persistent_terminals",
+  "presence",
+  "plugin_cli_shims",
+  "jetski_state.pbtxt",
+  "installation_id",
+]);
+
+export function geminiProfileDir(id: string, root = AGY_PROFILES): string {
+  if (!/^[a-z0-9-]+$/.test(id)) throw new Error(`invalid Gemini account id ${id}`);
+  return join(root, id);
+}
+
+/** Environment that makes agy use this account's own folder and its own login file, not the shared keychain login. */
+export function geminiProfileEnv(id: string, root = AGY_PROFILES): Record<string, string> {
+  return { ANTIGRAVITY_APP_DATA_DIR: geminiProfileDir(id, root), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" };
+}
+
+/** Same, as shell assignments to put before `agy`. */
+export function geminiProfilePrefix(id: string, root = AGY_PROFILES): string {
+  return Object.entries(geminiProfileEnv(id, root))
+    .map(([k, v]) => `${k}=${shq(v)}`)
+    .join(" ");
+}
+
+/** Marks accounts whose own folder is signed in (`profile: true`). */
+export function withGeminiProfiles(accounts: GeminiAccount[], root = AGY_PROFILES): GeminiAccount[] {
+  return accounts.map((a) => (existsSync(join(geminiProfileDir(a.id, root), PROFILE_MARK)) ? { ...a, profile: true } : a));
+}
+
+/**
+ * Link the shared agy data (conversations, brain, settings…) into an account folder, so a conversation
+ * can be resumed on any account and usage reading keeps one place. Returns the names linked.
+ */
+export function linkGeminiProfile(dir: string, shared = AGY_DIR): string[] {
+  const linked: string[] = [];
+  if (!existsSync(shared)) return linked;
+  for (const name of readdirSync(shared)) {
+    if (PROFILE_PRIVATE.has(name) || name.startsWith("settings.json.bak")) continue;
+    const target = join(dir, name);
+    let exists = true;
+    try {
+      lstatSync(target);
+    } catch {
+      exists = false;
+    }
+    if (exists) continue;
+    symlinkSync(join(shared, name), target);
+    linked.push(name);
+  }
+  return linked;
+}
+
+/**
+ * Check every account folder (`agy login --status` there), set or clear its mark and link shared data.
+ * Folders are created by `acr gemini-login` (sign-in); this never signs in by itself.
+ */
+export function refreshGeminiProfiles(accounts: GeminiAccount[], root = AGY_PROFILES): { id: string; signedIn: boolean }[] {
+  const out: { id: string; signedIn: boolean }[] = [];
+  for (const a of accounts) {
+    const dir = geminiProfileDir(a.id, root);
+    if (!existsSync(dir)) continue;
+    const r = spawnSync("agy", ["login", "--status"], {
+      env: { ...process.env, ...geminiProfileEnv(a.id, root) },
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    const signedIn = r.status === 0;
+    const mark = join(dir, PROFILE_MARK);
+    if (signedIn) {
+      linkGeminiProfile(dir);
+      writeFileSync(mark, `${new Date().toISOString()}\n`, { mode: 0o600 });
+    } else if (existsSync(mark)) unlinkSync(mark);
+    out.push({ id: a.id, signedIn });
+  }
+  return out;
+}
+
 // --- headless live-session tracking ----------------------------------------------------------
 
 function readRunningFile(file = RUNNING_FILE): RunningGemini[] {
@@ -955,11 +1067,11 @@ export function withGeminiLaunchLock<T>(fn: () => T, file = LAUNCH_LOCK, opts: {
   return wrapped.value;
 }
 
-export function registerRunningGemini(id: string, account: string, file = RUNNING_FILE): void {
+export function registerRunningGemini(id: string, account: string, file = RUNNING_FILE, profile = false): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   withLock(file, () => {
     const live = loadRunningGemini(file);
-    live.push({ id, account, pid: process.pid, ts: Math.floor(Date.now() / 1000) });
+    live.push({ id, account, pid: process.pid, ts: Math.floor(Date.now() / 1000), ...(profile ? { profile } : {}) });
     writeAtomic(file, JSON.stringify(live));
   });
 }
@@ -972,8 +1084,8 @@ export function unregisterRunningGemini(id: string, file = RUNNING_FILE): void {
   });
 }
 
-export function withRunningGemini<T>(id: string, account: string, fn: () => T, file = RUNNING_FILE): T {
-  registerRunningGemini(id, account, file);
+export function withRunningGemini<T>(id: string, account: string, fn: () => T, file = RUNNING_FILE, profile = false): T {
+  registerRunningGemini(id, account, file, profile);
   try {
     return fn();
   } finally {
@@ -1143,9 +1255,11 @@ export function geminiTerminalCommand(
   id: string,
   model: string = GEMINI_MODEL,
   addDirs: string[] = [],
+  profile?: string,
 ): string {
   const extras = addDirs.map((d) => ` --add-dir ${shq(d)}`).join("");
-  return `${CHILD_ENV} ACR_AGENT_ID=${shq(id)} agy --no-server --dangerously-skip-permissions --model ${shq(model)} --mode auto --settings ${shq(settingsFile)}${extras} -i="$(cat ${shq(promptFile)})"`;
+  const own = profile ? ` ${geminiProfilePrefix(profile)}` : "";
+  return `${CHILD_ENV}${own} ACR_AGENT_ID=${shq(id)} agy --no-server --dangerously-skip-permissions --model ${shq(model)} --mode auto --settings ${shq(settingsFile)}${extras} -i="$(cat ${shq(promptFile)})"`;
 }
 
 /**
@@ -1190,6 +1304,8 @@ export function launchGeminiTerminal(opts: {
   trusted: boolean;
   trustedRoots?: string[];
   model?: string;
+  /** Account id whose own agy folder to use (account signed in there); else the shared login. */
+  profile?: string;
 }): string {
   const model = opts.model ?? GEMINI_MODEL;
   const fullPrompt = buildGeminiPrompt(opts.prompt, { ...loadOwnerRules(), project: opts.project, agentId: opts.id });
@@ -1213,7 +1329,7 @@ export function launchGeminiTerminal(opts: {
       "--title",
       opts.title,
       "--command",
-      geminiTerminalCommand(promptFile, settingsFile, opts.id, model, addDirs),
+      geminiTerminalCommand(promptFile, settingsFile, opts.id, model, addDirs, opts.profile),
       "--keep-open",
     ],
     15_000,
@@ -1265,7 +1381,7 @@ export function runGeminiHeadless(opts: {
   const exec = () => {
     const r = spawnSync("agy", geminiHeadlessArgs(settingsFile, model, fullPrompt, addDirs), {
       cwd: opts.project,
-      env: geminiHeadlessEnv(process.env, opts.id),
+      env: { ...geminiHeadlessEnv(process.env, opts.id), ...(opts.account.profile ? geminiProfileEnv(opts.account.id) : {}) },
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
     });
@@ -1273,5 +1389,5 @@ export function runGeminiHeadless(opts: {
     const stderr = (r.stderr || "").trim();
     return { ok: r.status === 0, output: stdout || stderr, stderr };
   };
-  return opts.alreadyRegistered ? exec() : withRunningGemini(opts.id, opts.account.id, exec);
+  return opts.alreadyRegistered ? exec() : withRunningGemini(opts.id, opts.account.id, exec, undefined, !!opts.account.profile);
 }

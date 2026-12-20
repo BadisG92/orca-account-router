@@ -13,6 +13,8 @@ export interface GeminiAccount {
   active: boolean; // currently selected in Orca
   loggedIn: boolean;
   projects: string[]; // project path globs this account may serve, or ["*"]
+  /** Signed in its own agy folder (~/.acr/agy/<id>): runs beside any other session, no Orca switch. */
+  profile?: boolean;
 }
 
 export interface GeminiConfig {
@@ -61,6 +63,7 @@ export interface Session {
   ts: number; // launch time (epoch seconds)
   provider?: Provider; // absent in older logs = "claude"
   account: string;
+  geminiProfile?: boolean; // Gemini session started in its account's own agy folder (not the shared login)
   project: string;
   task: string;
   model: string;
