@@ -13,6 +13,7 @@
 // agy's private file there) runs beside any other session, like Claude's per-account config dirs.
 
 import { execFile, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -890,11 +891,38 @@ export function syncGeminiUsage(
   return { usage: updated, markedFull };
 }
 
+type SeenQuotaScreens = Record<string, { hash: string; day: string }>;
+
+/** Side file next to `limitsFile` remembering which terminal screen hash already triggered a full mark per session. */
+function geminiScreenStateFile(limitsFile: string): string {
+  return limitsFile.endsWith(".json") ? `${limitsFile.slice(0, -5)}-screens.json` : `${limitsFile}.screens.json`;
+}
+
+function loadSeenQuotaScreens(file: string): SeenQuotaScreens {
+  if (!existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as SeenQuotaScreens;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function screenHash(tail: string[]): string {
+  const normalized = tail
+    .map((line) => line.replace(ANSI_RE, "").trimEnd())
+    .join("\n")
+    .trimEnd();
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 32);
+}
+
 /**
  * Inspect live Gemini worker terminals started today for genuine quota / rate-limit error lines
  * and mark affected accounts full for `GEMINI_FULL_HOLD_SEC` (1 hour). Finding 2: skips terminals
  * from previous calendar days so `--keep-open` terminals never re-block a freshly reset account
- * on a later day, and skips accounts already marked full to prevent repeated hits.
+ * on a later day, and remembers per session the screen hash that triggered a mark so an idle
+ * terminal still showing an old quota dialog never re-marks the account after the 1-hour hold
+ * expires — only a new screen (different tail) with a quota error triggers a new mark.
  */
 export function checkGeminiTerminalQuotaErrors(
   sessions: Session[],
@@ -907,21 +935,44 @@ export function checkGeminiTerminalQuotaErrors(
   const hits: { sessionId: string; account: string; reason: string; until: number }[] = [];
   const today = localDateKey(nowSec);
   const alreadyFull = loadGeminiFull(nowSec, limitsFile);
+  const screensFile = geminiScreenStateFile(limitsFile);
+  const seenScreens = loadSeenQuotaScreens(screensFile);
+  const newSeen: SeenQuotaScreens = {};
   for (const s of sessions) {
     if (s.provider !== "gemini" || s.mode !== "terminal" || !s.terminal || !live.has(s.terminal)) continue;
     if (localDateKey(s.ts) !== today) continue;
-    if (alreadyFull[s.account]) continue;
+    const existingMark = alreadyFull[s.account];
+    if (existingMark && (existingMark.sessionId !== s.id || seenScreens[s.id])) continue;
     let tail: string[];
     try {
       tail = readScreen(s.terminal);
     } catch {
       continue;
     }
+    const hash = screenHash(tail);
+    if (seenScreens[s.id]?.hash === hash) continue;
     const reason = detectGeminiQuotaError(tail.join("\n"), { screen: true });
     if (!reason) continue;
+    seenScreens[s.id] = { hash, day: today };
+    newSeen[s.id] = { hash, day: today };
+    // Already marked full (e.g. via transcript sync) for this session: remember its screen hash
+    // so the same idle dialog will not re-mark once the 1-hour hold expires.
+    if (existingMark) continue;
     const mark = markGeminiAccountFull(s.account, nowSec, reason, s.id, limitsFile);
     alreadyFull[s.account] = mark;
     hits.push({ sessionId: s.id, account: s.account, reason: mark.reason, until: mark.until });
+  }
+  if (Object.keys(newSeen).length) {
+    mkdirSync(dirname(screensFile), { recursive: true, mode: 0o700 });
+    withLock(screensFile, () => {
+      const fresh = loadSeenQuotaScreens(screensFile);
+      const next: SeenQuotaScreens = {};
+      for (const [id, entry] of Object.entries(fresh)) {
+        if (entry && entry.day === today) next[id] = entry;
+      }
+      Object.assign(next, newSeen);
+      writeAtomic(screensFile, JSON.stringify(next));
+    });
   }
   return hits;
 }

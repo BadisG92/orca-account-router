@@ -1057,6 +1057,54 @@ test("Gemini full mark expires after 1 hour and transcript sync ignores quota er
   }
 });
 
+test("checkGeminiTerminalQuotaErrors does not re-mark from an unchanged screen after 1h, only on a new screen", () => {
+  const dir = mkdtempSync(join(tmpdir(), "acr-gem-screen-dedup-"));
+  try {
+    const limitsFile = join(dir, "gemini-limits.json");
+    // Pin T to local midday so T and T + 3601 are always on the same local calendar day.
+    const midday = new Date(NOW * 1000);
+    midday.setHours(12, 0, 0, 0);
+    const T = Math.floor(midday.getTime() / 1000);
+
+    const s = sess("gemini-a", { id: "20261220-idle1", terminal: "term_idle1", ts: T - 60 });
+    const live = new Set(["term_idle1"]);
+    const firstScreen = ["Working on task...", "Error: Quota limit reached (Gemini Teams Premium)"];
+
+    // 1. Mark at T.
+    const hitsT = checkGeminiTerminalQuotaErrors([s], live, T, () => firstScreen, limitsFile);
+    assert.equal(hitsT.length, 1);
+    assert.equal(hitsT[0].account, "gemini-a");
+    assert.equal(hitsT[0].until, T + GEMINI_FULL_HOLD_SEC);
+
+    // 2. At T + 3601 (hold expired), same unchanged screen must NOT re-mark the account.
+    const tAfter = T + GEMINI_FULL_HOLD_SEC + 1;
+    assert.deepEqual(loadGeminiFull(tAfter, limitsFile), {});
+    const hitsUnchanged = checkGeminiTerminalQuotaErrors([s], live, tAfter, () => firstScreen, limitsFile);
+    assert.equal(hitsUnchanged.length, 0);
+    assert.deepEqual(loadGeminiFull(tAfter, limitsFile), {});
+
+    // 3. Screen changes with a new quota error -> triggers a new 1-hour mark.
+    const secondScreen = ["Working on task...", "Resumed after cooldown...", "Error: 429 Too Many Requests: RESOURCE_EXHAUSTED"];
+    const hitsChanged = checkGeminiTerminalQuotaErrors([s], live, tAfter + 10, () => secondScreen, limitsFile);
+    assert.equal(hitsChanged.length, 1);
+    assert.equal(hitsChanged[0].account, "gemini-a");
+    assert.equal(hitsChanged[0].until, tAfter + 10 + GEMINI_FULL_HOLD_SEC);
+    assert.equal(loadGeminiFull(tAfter + 10, limitsFile)["gemini-a"]?.until, tAfter + 10 + GEMINI_FULL_HOLD_SEC);
+
+    // 4. Transcript-first mark on another session: recording screen while hold is active prevents re-mark at T + 3601.
+    const s2 = sess("gemini-b", { id: "20261220-idle2", terminal: "term_idle2", ts: T - 30 });
+    const live2 = new Set(["term_idle2"]);
+    markGeminiAccountFull("gemini-b", T, "Quota limit reached (Gemini Teams Premium)", s2.id, limitsFile);
+    const hitsDuringHold = checkGeminiTerminalQuotaErrors([s2], live2, T + 5, () => firstScreen, limitsFile);
+    assert.equal(hitsDuringHold.length, 0);
+    const hitsAfterTranscriptHold = checkGeminiTerminalQuotaErrors([s2], live2, tAfter, () => firstScreen, limitsFile);
+    assert.equal(hitsAfterTranscriptHold.length, 0);
+    assert.equal(loadGeminiFull(tAfter, limitsFile)["gemini-b"], undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("dashboard and snapshot show local daily Gemini token consumption without fake remaining quotas", () => {
   const claudeStates: AccountState[] = [
     {
