@@ -98,13 +98,13 @@ import {
   answerStartupScreens,
   changesCode,
   defaultEffort,
-  dialogWaiting,
   discoverAccounts,
   isIdle,
   isTrusted,
   launchTerminal,
   liveTerminals,
   newSessionId,
+  notWaiting,
   orca,
   parseEffort,
   readLiveTerminals,
@@ -1294,19 +1294,11 @@ function notifyAgentParent(): Record<string, unknown> {
   if (state !== "done" && state !== "waiting" && state !== "blocked") return event;
   if (!session?.terminal) return event;
   // Orca's "waiting" is a guess from the screen, wrong within seconds of a launch (2026-12-21, three
-  // times): told only when a dialog really waits on screen. Claude Code's own Notification hook
-  // (worker-hook) still tells a permission prompt Orca saw before it was drawn.
-  if (state === "waiting" && session.provider !== "gemini") {
-    let screen: string | undefined;
-    try {
-      screen = (orca(["terminal", "read", "--terminal", session.terminal, "--screen"]).terminal?.tail ?? []).join("\n");
-    } catch {
-      // screen unreadable: trust Orca rather than miss a real question
-    }
-    if (screen !== undefined && !dialogWaiting(screen)) {
-      writeAgentState(session.id, "working", now());
-      return { ...event, outcome: "skipped: no dialog on screen" };
-    }
+  // times): dropped only when the screen shows the agent busy or on a start screen (notWaiting),
+  // read twice 1 s apart so that a permission dialog Orca saw before it was drawn is not missed.
+  if (state === "waiting" && session.provider !== "gemini" && falseWaiting(session.terminal)) {
+    writeAgentState(session.id, "working", now());
+    return { ...event, outcome: "skipped: screen shows no question (busy or start screen)" };
   }
   // Orca reports "done" for a new agent as soon as Claude Code starts, before its first turn,
   // and can report it while a turn is still running: only a turn the transcript shows as closed
@@ -1376,6 +1368,21 @@ function notifyAgentParent(): Record<string, unknown> {
     }
   }
   return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told, session.provider)) };
+}
+
+/** notWaiting on two readings of the agent's screen 1 s apart; an unreadable or empty screen is not a false alarm. */
+function falseWaiting(terminal: string): boolean {
+  for (let i = 0; i < 2; i++) {
+    if (i) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+    let tail: string[] = [];
+    try {
+      tail = orca(["terminal", "read", "--terminal", terminal, "--screen"]).terminal?.tail ?? [];
+    } catch {
+      // unreadable: keep Orca's word
+    }
+    if (!tail.length || !notWaiting(tail.join("\n"))) return false;
+  }
+  return true;
 }
 
 /** What the orchestrator is told along with a turn end read from the transcript: last lines, background tasks. */

@@ -289,23 +289,30 @@ export function readStartupScreen(text: string): StartupScreen {
 }
 
 // A dialog that waits for an answer, as Claude Code draws it (same wordings as dialogKeys, hub.ts):
-// a tool permission (« Do you want to proceed? », MCP « Requesting permission for: »…) or an
-// AskUserQuestion (« Enter to select »). A start screen (trust, resume) is none of these: acr answers
-// it itself at launch and reports it when it cannot (answerStartupScreens).
-const WAITING_DIALOG = /Do you want to |Requesting permission for:|Run this command\?|Allow (?:this |once)?.*\?|Enter to select/i;
+// a tool permission (« Do you want to proceed? », MCP « Requesting permission for: »…), a plan
+// approval (« Would you like to proceed? »), an AskUserQuestion (« Enter to select »).
+const WAITING_DIALOG =
+  /Do you want to |Would you like to |Requesting permission for:|Run this command\?|^\s*Allow (?:this |once)?.*\?|Enter to select/i;
 
 /**
- * Does this Claude Code screen show a dialog waiting for an answer (pure)? Orca reports an agent
- * « waiting » from what it guesses of the screen, and on 2026-12-21 did so 3 times within seconds of a
- * launch while the agent was working (P3, trust-screen test, « Orchestrateurs inactifs »): the
- * orchestrator was told « attend une réponse » for nothing. A live dialog is the lowest thing on
- * screen: below Claude Code's footer (input box mode line, « esc to interrupt ») it would be
- * text of the conversation, not a question.
+ * Is Orca's « waiting » for this agent a false alarm (pure)? Orca guesses it from the screen, and on
+ * 2026-12-21 reported it 3 times within seconds of a launch while the agent worked (P3, trust-screen
+ * test, « Orchestrateurs inactifs »): the orchestrator was told « attend une réponse » for nothing.
+ * Only a screen that shows otherwise counts: a turn running (« esc to interrupt ») or a start screen
+ * (trust, resume: acr answers it at launch and reports it when it cannot, answerStartupScreens),
+ * with no waiting dialog drawn below it. Anything else (a dialog, a screen not understood, an empty
+ * one) leaves Orca's word standing: a missed question costs more than a needless alert.
  */
-export function dialogWaiting(text: string): boolean {
+export function notWaiting(text: string): boolean {
   const lines = text.split("\n");
-  const dialog = lines.reduce((at, l, i) => (WAITING_DIALOG.test(l) ? i : at), -1);
-  return dialog >= 0 && dialog > footerIndex(lines);
+  const last = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
+  const dialog = last(WAITING_DIALOG);
+  const busy = last(/esc to interrupt/);
+  const start = last(DIALOG_LINE);
+  if (dialog > busy && dialog > start) return false;
+  if (busy >= 0) return true;
+  const kind = readStartupScreen(text).kind;
+  return start >= 0 && (kind === "trust" || kind === "resume");
 }
 
 /**

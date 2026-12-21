@@ -2,7 +2,7 @@
 // which key (if any) to press. Screens below are copied from real terminals (see readStartupScreen).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dialogWaiting, readStartupScreen, type StartupState, startupStep, trustAllowed } from "../src/launch.ts";
+import { notWaiting, readStartupScreen, type StartupState, startupStep, trustAllowed } from "../src/launch.ts";
 
 // ink-slayer's orchestrator after its resume, 2026-12-21 01:05 UTC (captured by Friday; the screen's
 // tail was cut after option 1). Option 2's wording is from Claude Code 2.1.353.
@@ -286,16 +286,16 @@ test("after a trust answer, the real idle footer below the old dialog is ready",
 
 // Orca reported « waiting » seconds after these launches (2026-12-21) while the agents worked: the
 // orchestrator was told « attend une réponse » for nothing. What their screens can show then.
-test("dialogWaiting: no alert on a start or working screen", () => {
-  assert.equal(dialogWaiting(REPO_TRUST), false, "trust screen: acr answers it at launch");
-  assert.equal(dialogWaiting(FOLDER_TRUST), false);
-  assert.equal(dialogWaiting(RESUME), false);
-  assert.equal(dialogWaiting(FRESH_START), false);
-  assert.equal(dialogWaiting(BUSY), false);
-  assert.equal(dialogWaiting(READY), false);
-  assert.equal(dialogWaiting(`${REPO_TRUST_YES}\n${BUSY}`), false, "answered trust screen left above a running turn");
-  // The agent's own words quoting a dialog stay above the footer.
-  assert.equal(dialogWaiting(`⏺ Claude Code affiche « Do you want to proceed? » avant chaque commande.\n${BUSY}`), false);
+test("notWaiting: a start screen or a running turn is a false alarm", () => {
+  assert.equal(notWaiting(REPO_TRUST), true, "trust screen: acr answers it at launch");
+  assert.equal(notWaiting(FOLDER_TRUST), true);
+  assert.equal(notWaiting(RESUME), true);
+  assert.equal(notWaiting(BUSY), true);
+  assert.equal(notWaiting(`${REPO_TRUST_YES}\n${BUSY}`), true, "answered trust screen left above a running turn");
+  // The agent's own words quoting a dialog sit above the spinner.
+  assert.equal(notWaiting(`⏺ Do you want to keep the old API? I'll assume yes.\n${BUSY}`), true);
+  const defaultMode = "⏺ Allow writes there? Yes.\n✻ Thinking… (12s · esc to interrupt)\n╭────╮\n│ >  │\n╰────╯";
+  assert.equal(notWaiting(defaultMode), true, "default mode: spinner above the input box");
 });
 
 // 2026-12-21 10:40 UTC: a code-review sub-agent's Bash command waited for permission (true alert).
@@ -313,13 +313,19 @@ const BASH_PERMISSION = `⏺ Task(Review the diff)
    3. No, and tell Claude what to do differently (esc)
  Esc to cancel · Tab to amend`;
 
-test("dialogWaiting: a permission or a question really on screen is told", () => {
-  assert.equal(dialogWaiting(BASH_PERMISSION), true);
-  assert.equal(dialogWaiting(`${REPO_TRUST_YES}\n${BUSY}\n${BASH_PERMISSION}`), true, "below old start screens");
+test("notWaiting: a dialog on screen, or a screen not understood, keeps the alert", () => {
+  assert.equal(notWaiting(BASH_PERMISSION), false);
+  assert.equal(notWaiting(`${REPO_TRUST_YES}\n${BUSY}\n${BASH_PERMISSION}`), false, "below an old start screen and turn");
   const mcp =
     " Tool use\n Claude Artifacts — Delete this artifact Tool: (MCP)\n Do you want to proceed?\n ❯ No\n   Yes\n Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel";
-  assert.equal(dialogWaiting(mcp), true);
+  assert.equal(notWaiting(mcp), false);
+  const plan =
+    " Ready to code?\n Would you like to proceed?\n ❯ 1. Yes, and auto-accept edits\n   2. Yes, and manually approve edits\n   3. No, keep planning";
+  assert.equal(notWaiting(plan), false);
   const question =
     "  Ask · Couleur\n  Quelle couleur préfères-tu ?\n  ❯ 1. Rouge\n    2. Bleu\n  ↑/↓ to navigate · Enter to select · Esc to cancel";
-  assert.equal(dialogWaiting(question), true);
+  assert.equal(notWaiting(question), false);
+  assert.equal(notWaiting(READY), false, "idle, no dialog: not ours to judge");
+  assert.equal(notWaiting(""), false);
+  assert.equal(notWaiting(" Enter the code shown in your browser\n > "), false, "unknown dialog");
 });
