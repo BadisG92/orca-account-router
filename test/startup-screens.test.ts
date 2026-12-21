@@ -2,7 +2,7 @@
 // which key (if any) to press. Screens below are copied from real terminals (see readStartupScreen).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readStartupScreen, type StartupState, startupStep, trustAllowed } from "../src/launch.ts";
+import { notWaiting, readStartupScreen, type StartupState, startupStep, trustAllowed } from "../src/launch.ts";
 
 // ink-slayer's orchestrator after its resume, 2026-12-21 01:05 UTC (captured by Friday; the screen's
 // tail was cut after option 1). Option 2's wording is from Claude Code 2.1.353.
@@ -282,4 +282,60 @@ test("after a trust answer, the real idle footer below the old dialog is ready",
   const after = `${FOLDER_TRUST.replace(" ❯ No, exit\n   Yes", "   No, exit\n ❯ Yes")}\n${READY}`;
   const s = readStartupScreen(after);
   assert.ok(s.kind === "trust" && s.readyBelow);
+});
+
+// Orca reported « waiting » seconds after these launches (2026-12-21) while the agents worked: the
+// orchestrator was told « attend une réponse » for nothing. What their screens can show then.
+test("notWaiting: a start screen during the launch or a running turn is a false alarm", () => {
+  assert.equal(notWaiting(REPO_TRUST, true), true, "trust screen: acr answers it at launch");
+  assert.equal(notWaiting(FOLDER_TRUST, true), true);
+  assert.equal(notWaiting(RESUME, true), true);
+  assert.equal(notWaiting(BUSY, true), true);
+  assert.equal(notWaiting(BUSY, false), true);
+  assert.equal(notWaiting(`${REPO_TRUST_YES}\n${BUSY}`, true), true, "answered trust screen left above a running turn");
+  // The agent's own words quoting a dialog sit above the spinner.
+  assert.equal(notWaiting(`⏺ Do you want to keep the old API? I'll assume yes.\n${BUSY}`, false), true);
+  const defaultMode = "⏺ Allow writes there? Yes.\n✻ Thinking… (12s · esc to interrupt)\n╭────╮\n│ >  │\n╰────╯";
+  assert.equal(notWaiting(defaultMode, false), true, "default mode: spinner above the input box");
+});
+
+test("notWaiting: a start screen left for Badis after the launch, or already answered, keeps the alert", () => {
+  assert.equal(notWaiting(FOLDER_TRUST, false), false, "outside trustedRoots: still there after acr gave up");
+  assert.equal(notWaiting(RESUME, false), false);
+  assert.equal(notWaiting(`${REPO_TRUST_YES}\n${READY}`, true), false, "answered, the agent is up below it");
+});
+
+// 2026-12-21 10:40 UTC: a code-review sub-agent's Bash command waited for permission (true alert).
+const BASH_PERMISSION = `⏺ Task(Review the diff)
+  ⎿  Bash(git diff main...HEAD --stat)
+──────────────────────────────────────────
+ Bash command
+
+   git diff main...HEAD --stat
+   Show the branch's changes
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for git diff commands in /Users/badis/dotfiles
+   3. No, and tell Claude what to do differently (esc)
+ Esc to cancel · Tab to amend`;
+
+test("notWaiting: a dialog on screen, or a screen not understood, keeps the alert", () => {
+  const no = (screen: string) => assert.equal(notWaiting(screen, true), false, screen);
+  no(BASH_PERMISSION);
+  no(`${REPO_TRUST_YES}\n${BUSY}\n${BASH_PERMISSION}`);
+  const mcp =
+    " Tool use\n Claude Artifacts — Delete this artifact Tool: (MCP)\n Do you want to proceed?\n ❯ No\n   Yes\n Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel";
+  no(mcp);
+  const plan =
+    " Ready to code?\n Would you like to proceed?\n ❯ 1. Yes, and auto-accept edits\n   2. Yes, and manually approve edits\n   3. No, keep planning";
+  no(plan);
+  const question =
+    "  Ask · Couleur\n  Quelle couleur préfères-tu ?\n  ❯ 1. Rouge\n    2. Bleu\n  ↑/↓ to navigate · Enter to select · Esc to cancel";
+  no(question);
+  no(READY);
+  no("");
+  no(" Enter the code shown in your browser\n > ");
+  // An old spinner line far above a dialog acr does not know is not the live footer.
+  no(`✻ Working… (esc to interrupt)\n${"⏺ ligne\n".repeat(8)} Claude needs your permission to open a URL\n ❯ 1. Open\n   2. Cancel`);
 });

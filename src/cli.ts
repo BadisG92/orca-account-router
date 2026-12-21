@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -98,17 +99,22 @@ import {
   answerStartupScreens,
   changesCode,
   defaultEffort,
+  dialogShown,
+  dialogText,
   discoverAccounts,
   isIdle,
   isTrusted,
   launchTerminal,
   liveTerminals,
   newSessionId,
+  notWaiting,
   orca,
   parseEffort,
   readLiveTerminals,
   runHeadless,
   type StartupOutcome,
+  startScreenCovered,
+  startupAlert,
   type TrustRule,
   terminalPlace,
   trustAllowed,
@@ -137,7 +143,7 @@ import {
 } from "./orchestrator.ts";
 import { effectivePct, eligible, pick } from "./pick.ts";
 import { launchAllowed } from "./roles.ts";
-import { currentSnapshot, readAgentStates, recordSample, writeAgentState } from "./snapshot.ts";
+import { currentSnapshot, readAgentStates, recordSample, replaceAgentState, writeAgentState } from "./snapshot.ts";
 import {
   claudeStatus,
   fridayDue,
@@ -193,6 +199,8 @@ const { positionals, values: v } = parseArgs({
     image: { type: "string", multiple: true },
     video: { type: "string", multiple: true },
     agent: { type: "string" },
+    written: { type: "string" },
+    reset: { type: "string" },
     run: { type: "boolean" },
     mechanical: { type: "boolean" },
     fresh: { type: "boolean" },
@@ -495,9 +503,11 @@ function cmdLaunch(headless: boolean): void {
   if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
   logSession(session);
   refresh();
+  writeStartupRecord(session.id, `pending ${now()}`);
   const trust = session.terminal
     ? answerStartupScreens(session.terminal, rootsRule(loadConfig().trustedRoots, session.cwd ?? req.project))
     : "ready";
+  recordStartupOutcome(session, trust);
   if (trust === "needs-owner")
     console.error(`acr: ${req.project} (or its repository) is outside trustedRoots; answer Claude Code's trust question in Orca`);
   if (trust === "blocked") console.error(`acr: terminal ${session.terminal} shows a start screen acr does not answer; check it in Orca`);
@@ -1287,11 +1297,42 @@ function notifyAgentParent(): Record<string, unknown> {
     .reverse()
     .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
   const event = { matched: session?.id };
-  if (session)
-    writeAgentState(session.id, state, now()); // shown on the phone dashboard
-  else recordOrchestratorState(state);
+  const written = session ? writeAgentState(session.id, state, now()) : undefined; // shown on the phone dashboard
+  if (!session) recordOrchestratorState(state);
   if (state !== "done" && state !== "waiting" && state !== "blocked") return event;
   if (!session?.terminal) return event;
+  // Orca's "waiting" is a guess from the screen, wrong within seconds of a launch (2026-12-21, three
+  // times): dropped only when the screen shows the agent busy or on a start screen (notWaiting),
+  // read twice 1 s apart so that a permission dialog Orca saw before it was drawn is not missed.
+  // Whatever this check decides, the screen is checked once more 20 s later by a detached
+  // `acr recheck-waiting`, started first: Orca sends no new event while it still thinks the agent
+  // waits, and the plugin kills `acr notify` after 10 s. "working" is written back only over this
+  // event's own write (not the worker's Notification hook marking a real prompt meanwhile).
+  if (state === "waiting" && session.provider !== "gemini") {
+    const resetToken = randomUUID();
+    spawn(
+      process.execPath,
+      [
+        "--disable-warning=ExperimentalWarning",
+        CLI,
+        "recheck-waiting",
+        "--agent",
+        session.id,
+        "--written",
+        written ?? "",
+        "--reset",
+        resetToken,
+      ],
+      { detached: true, stdio: "ignore" },
+    ).unref();
+    if (falseWaiting(session.terminal, startScreenCovered(readStartupOutcome(session.id), session.ts, now()))) {
+      const reset = written !== undefined && replaceAgentState(session.id, written, "working", now(), resetToken);
+      return {
+        ...event,
+        outcome: `skipped: screen shows no question (busy or start screen)${reset ? "" : ", state left as recorded since"}`,
+      };
+    }
+  }
   // Orca reports "done" for a new agent as soon as Claude Code starts, before its first turn,
   // and can report it while a turn is still running: only a turn the transcript shows as closed
   // is reported as done (an API error such as a usage limit is reported as blocked).
@@ -1360,6 +1401,131 @@ function notifyAgentParent(): Record<string, unknown> {
     }
   }
   return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told, session.provider)) };
+}
+
+/** Where acr launch writes that it answers an agent's start screens, then how they ended (startScreenCovered). */
+const startupFile = (id: string) => join(DATA, "startup", `${id}.txt`);
+
+function readStartupOutcome(id: string): string | undefined {
+  try {
+    return readFileSync(startupFile(id), "utf8").trim() || undefined;
+  } catch {
+    return undefined; // not ended yet (or launched before this file existed)
+  }
+}
+
+/**
+ * Records how the agent's start screens ended and, when acr left one for Badis (needs-owner,
+ * blocked), tells the orchestrator at once: Orca's « waiting » on that screen may come before it,
+ * while the launch still answers, and is then dropped as a start screen.
+ */
+function writeStartupRecord(id: string, record: string): void {
+  try {
+    mkdirSync(join(DATA, "startup"), { recursive: true, mode: 0o700 });
+    writeFileSync(startupFile(id), record, { mode: 0o600 });
+  } catch {
+    // best effort: without it, a start screen counts as pending for the session's first 60 s
+  }
+}
+
+function recordStartupOutcome(session: Session, outcome: StartupOutcome): void {
+  writeStartupRecord(session.id, outcome);
+  const alert = startupAlert(outcome);
+  if (!alert) return;
+  writeAgentState(session.id, "waiting", now());
+  // Its own mark, not the « waiting » one (reportTurnEnd/markTold): the agent's first real prompt,
+  // once Badis answered the start screen, must still be told.
+  if (!session.parent) return;
+  const parent = parentTerminal(session.parent, session.project, liveTerminals());
+  if (!parent) {
+    logNotify({ source: "startup", matched: session.id, startup: outcome, outcome: "skipped: parent gone" });
+    return;
+  }
+  if (!markOnce(`${session.id}:startup`, outcome)) return;
+  logNotify({
+    source: "startup",
+    state: "waiting",
+    matched: session.id,
+    startup: outcome,
+    outcome: `${tellParent(parent, notificationText(session, "waiting", { report: alert }))} waiting`,
+  });
+}
+
+/**
+ * `acr recheck-waiting --agent ID --written W --reset R` (internal, detached by acr notify for each
+ * Claude « waiting »): 20 s later, reads the agent's screen once and tells the orchestrator if a
+ * dialog waits there (dialogShown), with its lines. Once: no loop. Acts only if no event recorded a
+ * state since: `R` (notify dropped the « waiting » and wrote "working") is told under its own mark,
+ * so an older « waiting » mark cannot hide it; `W` (notify told it, or died before deciding) goes
+ * through the usual « waiting » mark, so a dialog already told is not told twice.
+ */
+function cmdRecheckWaiting(): void {
+  const id = v.agent as string;
+  const session = readSessions().findLast((s) => s.id === id);
+  if (!session?.terminal) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.ACR_RECHECK_MS ?? 20_000));
+  const log = (outcome: string) => logNotify({ source: "recheck", matched: id, outcome });
+  if (!liveTerminals().has(session.terminal)) {
+    log("skipped: terminal gone");
+    return;
+  }
+  let tail: string[] = [];
+  try {
+    tail = orca(["terminal", "read", "--terminal", session.terminal, "--screen"], 3000).terminal?.tail ?? [];
+  } catch {
+    // unreadable: nothing proven
+  }
+  const screen = tail.join("\n");
+  if (!dialogShown(screen)) {
+    log("no dialog on screen");
+    return;
+  }
+  const w = readAgentStates()[id]?.w;
+  const dropped = !!v.reset && w === v.reset;
+  if (!dropped && (!v.written || w !== v.written)) {
+    log("skipped: state changed since");
+    return;
+  }
+  const report = dialogText(screen);
+  if (!dropped) {
+    writeAgentState(id, "waiting", now());
+    logNotify({ source: "recheck", state: "waiting", matched: id, ...reportTurnEnd(session, "waiting", undefined, undefined, { report }) });
+    return;
+  }
+  writeAgentState(id, "waiting", now());
+  const parent = session.parent ? parentTerminal(session.parent, session.project, liveTerminals()) : undefined;
+  if (!parent) {
+    log("skipped: no parent");
+    return;
+  }
+  if (!markOnce(`${id}:recheck`, v.reset as string)) {
+    log("skipped: already told");
+    return;
+  }
+  logNotify({
+    source: "recheck",
+    state: "waiting",
+    matched: id,
+    outcome: `${tellParent(parent, notificationText(session, "waiting", { report }))} waiting`,
+  });
+}
+
+/**
+ * notWaiting on two readings of the agent's screen 1 s apart; an unreadable or empty screen is not a
+ * false alarm. Each reading is capped at 2 s: the plugin kills `acr notify` after 10 s.
+ */
+function falseWaiting(terminal: string, launching: boolean): boolean {
+  for (let i = 0; i < 2; i++) {
+    if (i) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+    let tail: string[] = [];
+    try {
+      tail = orca(["terminal", "read", "--terminal", terminal, "--screen"], 2000).terminal?.tail ?? [];
+    } catch {
+      // unreadable or slow: keep Orca's word
+    }
+    if (!tail.length || !notWaiting(tail.join("\n"), launching)) return false;
+  }
+  return true;
 }
 
 /** What the orchestrator is told along with a turn end read from the transcript: last lines, background tasks. */
@@ -2089,6 +2255,7 @@ const commands: Record<string, () => void> = {
     }
   },
   "flush-outbox": cmdFlushOutbox,
+  "recheck-waiting": cmdRecheckWaiting,
   notify: () => {
     if (v.state === "working") cmdNotifyWorking();
     cmdNotify();

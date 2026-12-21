@@ -29,3 +29,4 @@ plugin/.orca
 
 # Dependencies (pnpm install; worktrees link to the main checkout's)
 node_modules
+plugin/worker.js

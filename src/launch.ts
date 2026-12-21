@@ -288,6 +288,91 @@ export function readStartupScreen(text: string): StartupScreen {
   return { kind: "unknown" };
 }
 
+// A dialog that waits for an answer, as Claude Code draws it (same wordings as dialogKeys, hub.ts):
+// a tool permission (« Do you want to proceed? », MCP « Requesting permission for: »…), a plan
+// approval (« Would you like to proceed? »), an AskUserQuestion (« Enter to select »).
+const WAITING_DIALOG =
+  /Do you want to |Would you like to |Requesting permission for:|Run this command\?|^\s*Allow (?:this |once)?.*\?|Enter to select/i;
+
+/**
+ * Is Orca's « waiting » for this agent a false alarm (pure)? Orca guesses it from the screen, and on
+ * 2026-12-21 reported it 3 times within seconds of a launch while the agent worked (P3, trust-screen
+ * test, « Orchestrateurs inactifs »): the orchestrator was told « attend une réponse » for nothing.
+ * Only a screen that shows otherwise counts: a turn running (« esc to interrupt » in the footer,
+ * the last lines) with no waiting dialog drawn below it, or, while acr's launch is still answering
+ * start screens or already told it (`launching`, see startScreenCovered), a live trust or resume screen. Anything else (a dialog, a screen not
+ * understood, an empty one) leaves Orca's word standing: a missed question costs more than a
+ * needless alert.
+ */
+export function notWaiting(text: string, launching: boolean): boolean {
+  const lines = text.split("\n");
+  const last = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
+  const dialog = last(WAITING_DIALOG);
+  // Claude Code's live footer: the spinner sits above the input box (3 lines) and the status line.
+  const bottom = lines
+    .map((l, i) => [l, i] as const)
+    .filter(([l]) => l.trim() !== "")
+    .slice(-6);
+  const busy = bottom.filter(([l]) => l.includes("esc to interrupt")).pop()?.[1] ?? -1;
+  if (busy >= 0) return dialog < busy;
+  if (!launching || dialog >= 0) return false;
+  const screen = readStartupScreen(text);
+  return (screen.kind === "trust" || screen.kind === "resume") && !screen.readyBelow;
+}
+
+/**
+ * Is a start screen on this agent's terminal already taken care of (pure)? `record` is what acr
+ * launch wrote in ~/.acr/startup/<id>.txt: « pending <epoch s> » when it began answering the start
+ * screens (answerStartupScreens gives up after 60 s), then how they ended. While pending, acr
+ * answers the screen; left for Badis (needs-owner, blocked), acr launch already told the orchestrator
+ * (startupAlert). Without a record (launched before this file existed), the first 60 s of the
+ * session count as pending. A screen still there after a successful start, or after the 60 s, is not
+ * covered: Orca's « waiting » on it stands.
+ */
+export function startScreenCovered(record: string | undefined, sessionTs: number, now: number): boolean {
+  if (record === undefined) return now - sessionTs < 60;
+  const pending = /^pending (\d+)$/.exec(record);
+  if (pending) return now - Number(pending[1]) < 60;
+  return record === "needs-owner" || record === "blocked";
+}
+
+/** The lines of the waiting dialog at the bottom of the screen, for the orchestrator's message (pure). */
+export function dialogText(text: string): string {
+  const lines = text.split("\n");
+  const dialog = lines.reduce((at, l, i) => (WAITING_DIALOG.test(l) ? i : at), -1);
+  return dialog < 0
+    ? ""
+    : lines
+        .slice(dialog, dialog + 8)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .join("\n");
+}
+
+/** What the orchestrator is told when acr left a start screen for Badis (pure), or undefined when nothing waits. */
+export function startupAlert(outcome: StartupOutcome): string | undefined {
+  if (outcome === "needs-owner")
+    return "Écran de confiance de Claude Code laissé sans réponse : le dossier (ou son dépôt) est hors trustedRoots. Réponds dans Orca ou relaie à Badis par acr ask --badis.";
+  if (outcome === "blocked")
+    return "Écran de démarrage de Claude Code qu'acr ne valide pas tout seul : lis son écran et réponds ou relaie à Badis.";
+  return undefined; // started, or not confirmed (timeout: only logged, the agent is usually up)
+}
+
+/**
+ * Does a dialog waiting for an answer show at the bottom of this screen (pure)? Used to check again,
+ * once, a « waiting » that notWaiting dropped: unlike notWaiting it needs positive proof, a known
+ * dialog wording with a choice line near it (« ❯ 1. Yes », « ❯ No »), below any running turn or
+ * start screen.
+ */
+export function dialogShown(text: string): boolean {
+  const lines = text.split("\n");
+  const last = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
+  const dialog = last(WAITING_DIALOG);
+  if (dialog < 0 || dialog < last(/esc to interrupt/) || dialog < last(DIALOG_LINE)) return false;
+  // A numbered choice (« ❯ 1. Yes ») or an MCP permission's « ❯ No » / « ❯ Yes »; not the input box (« ❯ Try … »).
+  return lines.slice(Math.max(0, dialog - 8), dialog + 9).some((l) => /^\s*❯\s*(\d+\.\s|(Yes|No)\b)/.test(l));
+}
+
 /**
  * May acr answer Yes to this trust question on its own (pure)? Only inside trustedRoots: the folder
  * asked about; for a repository, the repository shown on screen, and the folder it was opened from
