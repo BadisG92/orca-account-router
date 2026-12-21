@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { AGENT_SETTINGS, ASK_RULE, effortFlag, NO_ACCOUNT_DIALOG, orca, savePrompt, shq } from "./launch.ts";
+import { AGENT_SETTINGS, ASK_RULE, effortFlag, NO_ACCOUNT_DIALOG, orca, savePrompt, shq, TEST_RULE } from "./launch.ts";
 import { DATA, HOME, writeAtomic } from "./store.ts";
 import type { Account, Config, Orchestrator, Session } from "./types.ts";
 
@@ -59,6 +59,7 @@ export function economyRule(o: Orchestrator): string {
     "Save tokens by how you work, never by lowering the model.",
     "Fable only for design (acr gives it effort medium) or a task explicitly marked very hard; code in Opus at its default effort;",
     "builds, screenshots, TestFlight checks and other purely mechanical work with `acr launch|run --mechanical` (Sonnet); small searches in a Haiku subagent.",
+    TEST_RULE,
     `Keep your own session short: after each big step, write the state in ${brain} (État actuel), then run \`acr orchestrator restart ${o.project} --fresh\`: once your turn has ended, acr restarts you in a new session that starts by reading that state.`,
   ].join(" ");
 }

@@ -105,7 +105,11 @@ function saveWorkerSettings(id: string): string {
 export const ASK_RULE =
   'Anything that waits for a decision or an answer from Badis, including your answer to a question he asked you through acr, goes through `acr ask --badis "…"`: it is the only way he is notified. Information for him that waits for nothing (a status, a result, « pour info ») goes through `acr tell --badis "…"` instead: never an acr ask with a single option such as « Ok » or « Reçu ». Your terminal is for your report.';
 
-export const CHILD_LANGUAGE = `Badis reads your messages on his phone: write every message to him, including the short progress lines between tool calls, in plain French. Code, commits and files stay in English. ${ASK_RULE}`;
+// Opus 5.6 checks more than asked by default: quota, and a saturated Mac (Badis, q-5103e4, 2026-12-22).
+export const TEST_RULE =
+  "Test what you changed, once; run the full test suite once, at the end. Do not re-run tests that pass, nor benchmark or compare old and new, unless asked. Check as much as needed for a risky change (migration, payment, login, user data, security) or a bug that is hard to reproduce. The checks a project requires before a build, TestFlight or a release still all apply.";
+
+export const CHILD_LANGUAGE = `Badis reads your messages on his phone: write every message to him, including the short progress lines between tool calls, in plain French. Code, commits and files stay in English. ${ASK_RULE} ${TEST_RULE}`;
 
 // Agents that change code review their own diff before reporting, so the orchestrator gets checked work.
 export const REVIEW_RULE =
