@@ -142,6 +142,7 @@ import {
   unaskedQuestion,
 } from "./orchestrator.ts";
 import { effectivePct, eligible, pick } from "./pick.ts";
+import { brokenMedia, discardCopies, freezeMedia, sweepCopies } from "./question-media.ts";
 import { launchAllowed } from "./roles.ts";
 import { currentSnapshot, readAgentStates, recordSample, replaceAgentState, writeAgentState } from "./snapshot.ts";
 import {
@@ -158,7 +159,7 @@ import {
 import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
 import { backgroundRunning, findByPrompt, findBySessionId, lastApiError, lastMessages, lastTurnEnd, modelLimit } from "./transcript.ts";
 import type { AccountState, Effort, Orchestrator, PickRequest, Provider, Session, Size } from "./types.ts";
-import { MAX_VIDEOS, probeVideo } from "./video.ts";
+import { checkVideo, MAX_VIDEOS, probeVideo } from "./video.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
 // parseArgs: rewrite "--extra-args V" as "--extra-args=V".
@@ -1998,6 +1999,15 @@ function cmdTell(): void {
   askOrTell(true);
 }
 
+/** Pending questions Badis can no longer see in full (asked before copies existed, or not copied). */
+function warnBrokenMedia(): void {
+  for (const b of brokenMedia(loadApprovals()))
+    console.error(
+      `acr: warning: ${b.id} (${b.project}) is pending but its media no longer opens on the phone: ${b.path} (${b.why}). ` +
+        `If it is yours, ask it again with the file: acr ask --badis --replaces ${b.id} … --image|--video <file>`,
+    );
+}
+
 function askOrTell(info: boolean): void {
   const question = positionals.slice(1).join(" ");
   if (info && v.options) fail("acr tell takes no --options: a choice is a question (acr ask)");
@@ -2032,50 +2042,62 @@ function askOrTell(info: boolean): void {
   const detailFile = v["detail-file"] as string | undefined;
   if (detailFile && !existsSync(detailFile)) fail(`no such detail file: ${detailFile}`);
   const detail = detailFile ? readFileSync(detailFile, "utf8") : (v.detail as string | undefined);
-  // Videos are probed (duration, size, poster) before the lock: ffmpeg can take a second.
-  const videos = (v.video ?? []).map((p) => {
+  const images = (v.image ?? []).map((p) => {
+    const abs = resolve(p);
+    if (!existsSync(abs)) fail(`no such image: ${p}`);
+    return realpathSync(abs);
+  });
+  const videoPaths = (v.video ?? []).map((p) => {
     const abs = resolve(p);
     if (!existsSync(abs)) fail(`no such video: ${p}`);
-    try {
-      return probeVideo(realpathSync(abs));
-    } catch (e) {
-      return fail((e as Error).message);
-    }
+    const path = realpathSync(abs);
+    checkVideo(path);
+    return path;
   });
-  if (videos.length > MAX_VIDEOS) fail(`at most ${MAX_VIDEOS} videos`);
-  const a = updateApprovals((list) => {
-    // A corrected question replaces the old one: Badis never answers both.
-    if (replaces) {
-      try {
-        withdrawApproval(list, replaces, "remplacée par une nouvelle question", now());
-      } catch (e) {
-        console.error(`acr: --replaces: ${(e as Error).message}`);
+  if (videoPaths.length > MAX_VIDEOS) fail(`at most ${MAX_VIDEOS} videos`);
+  // The agent may delete or render its files again before Badis looks: the phone opens these copies.
+  const { copies, failed } = freezeMedia([...images, ...videoPaths]);
+  for (const f of failed) console.error(`acr: no copy of ${f.path} (${f.error}): keep that file until the question is closed`);
+  let a: Approval;
+  try {
+    // Videos are probed (duration, size, poster) before the lock: ffmpeg can take a second. The
+    // copy is what is probed: its size is the one the phone will get.
+    const videos = videoPaths.map((path) => ({ ...probeVideo(copies[path] ?? path), path }));
+    a = updateApprovals((list) => {
+      // A corrected question replaces the old one: Badis never answers both.
+      if (replaces) {
+        try {
+          withdrawApproval(list, replaces, "remplacée par une nouvelle question", now());
+        } catch (e) {
+          console.error(`acr: --replaces: ${(e as Error).message}`);
+        }
       }
-    }
-    const x = newApproval(
-      {
-        question,
-        options: parseOptions(v.options),
-        critical: v.critical as boolean,
-        forBadis: v.badis as boolean,
-        images: (v.image ?? []).map((p) => {
-          const abs = resolve(p);
-          if (!existsSync(abs)) fail(`no such image: ${p}`);
-          return realpathSync(abs);
-        }),
-        videos,
-        detail,
-        project: projectOf(cwd, loadOrchestrators()),
-        terminal,
-        parent: launch?.parent,
-        info,
-      },
-      list,
-      now(),
-    );
-    list.push(x);
-    return x;
-  });
+      const x = newApproval(
+        {
+          question,
+          options: parseOptions(v.options),
+          critical: v.critical as boolean,
+          forBadis: v.badis as boolean,
+          images,
+          videos,
+          copies,
+          detail,
+          project: projectOf(cwd, loadOrchestrators()),
+          terminal,
+          parent: launch?.parent,
+          info,
+        },
+        list,
+        now(),
+      );
+      list.push(x);
+      return x;
+    });
+  } catch (e) {
+    discardCopies(copies);
+    throw e;
+  }
+  if (!info) warnBrokenMedia();
   if (info) {
     if (!a.forBadis && !deliver(a))
       console.error(
@@ -2291,6 +2313,7 @@ const commands: Record<string, () => void> = {
         warnBurn, // accounts heading for their weekly wall before the reset: Friday tells Badis
         keepWarm, // token plan experiment: two orchestrators kept warm for 48 h
         refreshMediaBehind, // Le Hub « Media »: new pictures, videos, files and artifacts (detached)
+        () => void sweepCopies(now()), // frozen media of questions closed for 30 days
         remindStaleQuestions, // every morning: questions to Badis unanswered for 3 days, to their orchestrator
         () => {
           // orchestrators that left a question to Badis in their terminal, without acr ask

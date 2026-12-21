@@ -34,6 +34,7 @@ export interface Approval {
   forBadis?: boolean; // asked straight to Badis (on the phone), not delivered to Jarvis or Friday
   images?: string[]; // absolute paths of PNG/JPEG pictures the question is about (shown with it on the phone)
   videos?: VideoInfo[]; // short MP4/MOV videos the question is about (played on the phone)
+  copies?: Record<string, string>; // original path → frozen copy the phone opens (question-media.ts)
   detail?: string; // what the question is about, Markdown on several lines (read in full on the phone)
   // An information (`acr tell`): nothing to answer. Never "pending": its status is "unread" until
   // Badis opens it on the phone (or it is typed into Jarvis's or Friday's terminal), then "read".
@@ -120,6 +121,7 @@ export function newApproval(
     forBadis?: boolean;
     images?: string[];
     videos?: VideoInfo[];
+    copies?: Record<string, string>;
     detail?: string;
     project: string;
     terminal: string;
@@ -161,6 +163,7 @@ export function newApproval(
     ...(input.forBadis ? { forBadis: true } : {}),
     ...(images.length ? { images } : {}),
     ...(videos.length ? { videos } : {}),
+    ...(Object.keys(input.copies ?? {}).length ? { copies: input.copies } : {}),
     ...(detail ? { detail } : {}),
     ...(input.info ? { kind: "info" as const, status: "unread" as const } : { status: "pending" as const }),
     delivered: !!input.forBadis,

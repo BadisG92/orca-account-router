@@ -10,7 +10,7 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { liveItems, loadQueue, pidAlive } from "./admission.ts";
 import { agentTranscript, checkStates, orchTranscript } from "./agent-state.ts";
-import { loadApprovals, loadRoles, pendingApprovals, undeliveredAnswers, visibleInfos, withLock } from "./approvals.ts";
+import { type Approval, loadApprovals, loadRoles, pendingApprovals, undeliveredAnswers, visibleInfos, withLock } from "./approvals.ts";
 import { accountBurns, type Burn } from "./burn.ts";
 import type { FableWeek } from "./fable.ts";
 import { facts } from "./facts.ts";
@@ -19,6 +19,7 @@ import { readHudLog } from "./hud.ts";
 import type { ScopedLimit } from "./limits.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
 import { effectivePct } from "./pick.ts";
+import { openPath } from "./question-media.ts";
 import { accountStates, DATA, loadConfig, loggedInDirs, readJsonl, readSessions, writeAtomic } from "./store.ts";
 import { quickStats, type SystemStats, systemStats } from "./system.ts";
 import type { AccountState, GeminiAccount, Orchestrator, Provider, Session } from "./types.ts";
@@ -181,6 +182,14 @@ export interface Snapshot {
   system?: SystemStats;
 }
 
+/** A question's pictures and videos as Le Hub opens them: the frozen copies (same names), else the originals. */
+function openMedia(a: Approval): { images?: string[]; videos?: VideoInfo[] } {
+  return {
+    ...(a.images?.length ? { images: a.images.map((p) => openPath(a, p)) } : {}),
+    ...(a.videos?.length ? { videos: a.videos.map((x) => ({ ...x, path: openPath(a, x.path) })) } : {}),
+  };
+}
+
 export function buildSnapshot(
   states: AccountState[],
   sessions: Session[],
@@ -282,8 +291,7 @@ export function buildSnapshot(
       options: a.options,
       critical: a.critical,
       at: a.at,
-      ...(a.images?.length ? { images: a.images } : {}),
-      ...(a.videos?.length ? { videos: a.videos } : {}),
+      ...openMedia(a),
       ...(a.detail ? { detail: a.detail } : {}),
     })),
     infos: visibleInfos(loadApprovals(), now).map((a) => ({
@@ -294,8 +302,7 @@ export function buildSnapshot(
       read: a.status === "read",
       ...(a.readAt ? { readAt: a.readAt } : {}),
       forBadis: !!a.forBadis,
-      ...(a.images?.length ? { images: a.images } : {}),
-      ...(a.videos?.length ? { videos: a.videos } : {}),
+      ...openMedia(a),
       ...(a.detail ? { detail: a.detail } : {}),
     })),
     undeliveredAnswers: undeliveredAnswers(loadApprovals(), now).map((a) => ({
