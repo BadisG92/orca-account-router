@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { dialogShown, startScreensPending, startupAlert } from "../src/launch.ts";
+import { dialogShown, dialogText, startScreenCovered, startupAlert } from "../src/launch.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const CLI = join(ROOT, "src", "cli.ts");
@@ -154,15 +154,22 @@ test("a dropped « waiting » is checked once more: a dialog drawn meanwhile is 
   }
 });
 
-test("a trust screen is a false alarm only while acr launch answers it; refused by acr, it is told", () => {
-  const t = setup(5);
+test("a trust screen: dropped while acr launch answers it or after it told it; told once acr gave up silently", () => {
+  const t = setup(600); // started long ago: the launch window counts from the start-screen phase
   try {
-    t.screen(FOLDER_TRUST);
-    t.notify();
-    assert.match(t.log()[0].outcome, /^skipped/, "launch still answering");
-    // acr launch recorded that it left the screen for Badis (needs-owner): Orca's word is true.
     mkdirSync(join(t.data, "startup"));
-    writeFileSync(join(t.data, "startup", `${t.session.id}.txt`), "needs-owner");
+    const record = (r: string) => writeFileSync(join(t.data, "startup", `${t.session.id}.txt`), r);
+    t.screen(FOLDER_TRUST);
+    record(`pending ${Math.floor(Date.now() / 1000) - 10}`);
+    t.notify();
+    assert.match(t.log().at(-1).outcome, /^skipped/, "acr launch still answering");
+    // Left for Badis (needs-owner): acr launch told the orchestrator itself, not told twice.
+    record("needs-owner");
+    t.notify();
+    assert.match(t.log().at(-1).outcome, /^skipped/);
+    assert.equal(t.sent(), "");
+    // Still pending after 60 s: answerStartupScreens gave up, Orca's word stands.
+    record(`pending ${Math.floor(Date.now() / 1000) - 65}`);
     t.notify();
     assert.equal(t.log().at(-1).outcome, "told waiting");
     assert.match(t.sent(), /attend une réponse/);
@@ -171,16 +178,52 @@ test("a trust screen is a false alarm only while acr launch answers it; refused 
   }
 });
 
-test("start screens are pending only until acr launch records their outcome, 60 s at most", () => {
-  assert.equal(startScreensPending(undefined, 5), true);
-  assert.equal(startScreensPending(undefined, 61), false);
-  assert.equal(startScreensPending("trusted", 5), false);
-  assert.equal(startScreensPending("needs-owner", 5), false);
+test("a dialog proven by the recheck is told with its lines, even under an older « waiting » mark", async () => {
+  const t = setup(600);
+  try {
+    // An earlier wait was told and no « done » came since: the usual mark would hide the new one.
+    writeFileSync(join(t.data, "notified.json"), JSON.stringify({ [t.session.id]: "waiting" }));
+    t.screen(BUSY);
+    t.notify();
+    t.screen(BASH_PERMISSION);
+    await sleep(3500);
+    assert.equal(t.log().at(-1).outcome, "told waiting");
+    assert.match(t.sent(), /Ses dernières lignes : « Do you want to proceed\?/);
+  } finally {
+    t.done();
+  }
+});
+
+test("a « waiting » told at once is not told again by its recheck", async () => {
+  const t = setup(600);
+  try {
+    t.screen(BASH_PERMISSION);
+    t.notify();
+    await sleep(3500);
+    assert.equal(t.log().at(-1).source, "recheck");
+    assert.equal(t.log().at(-1).outcome, "skipped: already told");
+    assert.equal(t.sent().split("\n").filter(Boolean).length, 1);
+  } finally {
+    t.done();
+  }
+});
+
+test("start screens are covered while acr launch answers them (60 s from that phase) or after it told them", () => {
+  const now = 10_000;
+  assert.equal(startScreenCovered(undefined, now - 5, now), true, "no record: the session's first 60 s");
+  assert.equal(startScreenCovered(undefined, now - 61, now), false);
+  assert.equal(startScreenCovered(`pending ${now - 50}`, now - 600, now), true, "a slow terminal start does not count");
+  assert.equal(startScreenCovered(`pending ${now - 61}`, now - 600, now), false);
+  assert.equal(startScreenCovered("needs-owner", now - 5, now), true, "already told by acr launch");
+  assert.equal(startScreenCovered("blocked", now - 5, now), true);
+  assert.equal(startScreenCovered("trusted", now - 5, now), false);
+  assert.equal(startScreenCovered("ready", now - 5, now), false);
   assert.match(startupAlert("needs-owner") ?? "", /hors trustedRoots/);
   assert.match(startupAlert("blocked") ?? "", /ne valide pas tout seul/);
   assert.equal(startupAlert("trusted"), undefined);
   assert.equal(startupAlert("ready"), undefined);
   assert.equal(startupAlert("timeout"), undefined);
+  assert.match(dialogText(BASH_PERMISSION), /^Do you want to proceed\?\n❯ 1\. Yes/);
 });
 
 test("dialogShown needs a known dialog with its choices below any running turn or start screen", () => {

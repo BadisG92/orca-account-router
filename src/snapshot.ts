@@ -96,12 +96,12 @@ export function writeAgentState(sessionId: string, state: string, now: number): 
  * event recorded meanwhile, such as the worker's Notification hook marking a real permission
  * prompt, even in the same second. False when it changed.
  */
-export function replaceAgentState(sessionId: string, expected: string, state: string, now: number): boolean {
+export function replaceAgentState(sessionId: string, expected: string, state: string, now: number, w: string = randomUUID()): boolean {
   return (
     withLock(AGENT_STATES, () => {
       const all = readAgentStates();
       if (all[sessionId]?.w !== expected) return false;
-      all[sessionId] = { state, at: now, w: randomUUID() };
+      all[sessionId] = { state, at: now, w };
       writeAtomic(AGENT_STATES, JSON.stringify(all));
       return true;
     }) === true

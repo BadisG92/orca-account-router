@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -99,6 +100,7 @@ import {
   changesCode,
   defaultEffort,
   dialogShown,
+  dialogText,
   discoverAccounts,
   isIdle,
   isTrusted,
@@ -111,7 +113,7 @@ import {
   readLiveTerminals,
   runHeadless,
   type StartupOutcome,
-  startScreensPending,
+  startScreenCovered,
   startupAlert,
   type TrustRule,
   terminalPlace,
@@ -197,6 +199,8 @@ const { positionals, values: v } = parseArgs({
     image: { type: "string", multiple: true },
     video: { type: "string", multiple: true },
     agent: { type: "string" },
+    written: { type: "string" },
+    reset: { type: "string" },
     run: { type: "boolean" },
     mechanical: { type: "boolean" },
     fresh: { type: "boolean" },
@@ -499,6 +503,7 @@ function cmdLaunch(headless: boolean): void {
   if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
   logSession(session);
   refresh();
+  writeStartupRecord(session.id, `pending ${now()}`);
   const trust = session.terminal
     ? answerStartupScreens(session.terminal, rootsRule(loadConfig().trustedRoots, session.cwd ?? req.project))
     : "ready";
@@ -1304,12 +1309,24 @@ function notifyAgentParent(): Record<string, unknown> {
   // waits, and the plugin kills `acr notify` after 10 s. "working" is written back only over this
   // event's own write (not the worker's Notification hook marking a real prompt meanwhile).
   if (state === "waiting" && session.provider !== "gemini") {
-    spawn(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "recheck-waiting", "--agent", session.id], {
-      detached: true,
-      stdio: "ignore",
-    }).unref();
-    if (falseWaiting(session.terminal, startScreensPending(readStartupOutcome(session.id), now() - session.ts))) {
-      const reset = written !== undefined && replaceAgentState(session.id, written, "working", now());
+    const resetToken = randomUUID();
+    spawn(
+      process.execPath,
+      [
+        "--disable-warning=ExperimentalWarning",
+        CLI,
+        "recheck-waiting",
+        "--agent",
+        session.id,
+        "--written",
+        written ?? "",
+        "--reset",
+        resetToken,
+      ],
+      { detached: true, stdio: "ignore" },
+    ).unref();
+    if (falseWaiting(session.terminal, startScreenCovered(readStartupOutcome(session.id), session.ts, now()))) {
+      const reset = written !== undefined && replaceAgentState(session.id, written, "working", now(), resetToken);
       return {
         ...event,
         outcome: `skipped: screen shows no question (busy or start screen)${reset ? "" : ", state left as recorded since"}`,
@@ -1386,7 +1403,7 @@ function notifyAgentParent(): Record<string, unknown> {
   return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told, session.provider)) };
 }
 
-/** Where acr launch writes how an agent's start screens ended (startScreensPending). */
+/** Where acr launch writes that it answers an agent's start screens, then how they ended (startScreenCovered). */
 const startupFile = (id: string) => join(DATA, "startup", `${id}.txt`);
 
 function readStartupOutcome(id: string): string | undefined {
@@ -1402,13 +1419,17 @@ function readStartupOutcome(id: string): string | undefined {
  * blocked), tells the orchestrator at once: Orca's « waiting » on that screen may come before it,
  * while the launch still answers, and is then dropped as a start screen.
  */
-function recordStartupOutcome(session: Session, outcome: StartupOutcome): void {
+function writeStartupRecord(id: string, record: string): void {
   try {
     mkdirSync(join(DATA, "startup"), { recursive: true, mode: 0o700 });
-    writeFileSync(startupFile(session.id), outcome, { mode: 0o600 });
+    writeFileSync(startupFile(id), record, { mode: 0o600 });
   } catch {
-    // best effort: without it, a start screen counts as pending for 60 s
+    // best effort: without it, a start screen counts as pending for the session's first 60 s
   }
+}
+
+function recordStartupOutcome(session: Session, outcome: StartupOutcome): void {
+  writeStartupRecord(session.id, outcome);
   const alert = startupAlert(outcome);
   if (!alert) return;
   writeAgentState(session.id, "waiting", now());
@@ -1431,17 +1452,21 @@ function recordStartupOutcome(session: Session, outcome: StartupOutcome): void {
 }
 
 /**
- * `acr recheck-waiting --agent ID` (internal, detached by acr notify): 20 s after a « waiting » was
- * dropped, reads the agent's screen once more and tells the orchestrator if a dialog now waits there
- * (dialogShown). Once: no loop.
+ * `acr recheck-waiting --agent ID --written W --reset R` (internal, detached by acr notify for each
+ * Claude « waiting »): 20 s later, reads the agent's screen once and tells the orchestrator if a
+ * dialog waits there (dialogShown), with its lines. Once: no loop. Acts only if no event recorded a
+ * state since: `R` (notify dropped the « waiting » and wrote "working") is told under its own mark,
+ * so an older « waiting » mark cannot hide it; `W` (notify told it, or died before deciding) goes
+ * through the usual « waiting » mark, so a dialog already told is not told twice.
  */
 function cmdRecheckWaiting(): void {
   const id = v.agent as string;
   const session = readSessions().findLast((s) => s.id === id);
   if (!session?.terminal) return;
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.ACR_RECHECK_MS ?? 20_000));
+  const log = (outcome: string) => logNotify({ source: "recheck", matched: id, outcome });
   if (!liveTerminals().has(session.terminal)) {
-    logNotify({ source: "recheck", matched: id, outcome: "skipped: terminal gone" });
+    log("skipped: terminal gone");
     return;
   }
   let tail: string[] = [];
@@ -1450,12 +1475,39 @@ function cmdRecheckWaiting(): void {
   } catch {
     // unreadable: nothing proven
   }
-  if (!dialogShown(tail.join("\n"))) {
-    logNotify({ source: "recheck", matched: id, outcome: "no dialog on screen" });
+  const screen = tail.join("\n");
+  if (!dialogShown(screen)) {
+    log("no dialog on screen");
     return;
   }
-  writeAgentState(session.id, "waiting", now());
-  logNotify({ source: "recheck", state: "waiting", matched: id, ...reportTurnEnd(session, "waiting", undefined) });
+  const w = readAgentStates()[id]?.w;
+  const dropped = !!v.reset && w === v.reset;
+  if (!dropped && (!v.written || w !== v.written)) {
+    log("skipped: state changed since");
+    return;
+  }
+  const report = dialogText(screen);
+  if (!dropped) {
+    writeAgentState(id, "waiting", now());
+    logNotify({ source: "recheck", state: "waiting", matched: id, ...reportTurnEnd(session, "waiting", undefined, undefined, { report }) });
+    return;
+  }
+  writeAgentState(id, "waiting", now());
+  const parent = session.parent ? parentTerminal(session.parent, session.project, liveTerminals()) : undefined;
+  if (!parent) {
+    log("skipped: no parent");
+    return;
+  }
+  if (!markOnce(`${id}:recheck`, v.reset as string)) {
+    log("skipped: already told");
+    return;
+  }
+  logNotify({
+    source: "recheck",
+    state: "waiting",
+    matched: id,
+    outcome: `${tellParent(parent, notificationText(session, "waiting", { report }))} waiting`,
+  });
 }
 
 /**

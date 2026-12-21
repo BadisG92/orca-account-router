@@ -300,7 +300,7 @@ const WAITING_DIALOG =
  * test, « Orchestrateurs inactifs »): the orchestrator was told « attend une réponse » for nothing.
  * Only a screen that shows otherwise counts: a turn running (« esc to interrupt » in the footer,
  * the last lines) with no waiting dialog drawn below it, or, while acr's launch is still answering
- * start screens (`launching`, see startScreensPending), a live trust or resume screen. Anything else (a dialog, a screen not
+ * start screens or already told it (`launching`, see startScreenCovered), a live trust or resume screen. Anything else (a dialog, a screen not
  * understood, an empty one) leaves Orca's word standing: a missed question costs more than a
  * needless alert.
  */
@@ -321,13 +321,32 @@ export function notWaiting(text: string, launching: boolean): boolean {
 }
 
 /**
- * Is `acr launch` still answering this agent's start screens (pure)? Only until it records how they
- * ended (`outcome`, written by acr launch) and at most 60 s, answerStartupScreens' own limit. A
- * screen acr refused to answer (needs-owner, blocked) is no longer pending: Orca's « waiting » on it
- * is true, and acr launch tells the orchestrator itself (startupAlert).
+ * Is a start screen on this agent's terminal already taken care of (pure)? `record` is what acr
+ * launch wrote in ~/.acr/startup/<id>.txt: « pending <epoch s> » when it began answering the start
+ * screens (answerStartupScreens gives up after 60 s), then how they ended. While pending, acr
+ * answers the screen; left for Badis (needs-owner, blocked), acr launch already told the orchestrator
+ * (startupAlert). Without a record (launched before this file existed), the first 60 s of the
+ * session count as pending. A screen still there after a successful start, or after the 60 s, is not
+ * covered: Orca's « waiting » on it stands.
  */
-export function startScreensPending(outcome: string | undefined, ageSeconds: number): boolean {
-  return outcome === undefined && ageSeconds < 60;
+export function startScreenCovered(record: string | undefined, sessionTs: number, now: number): boolean {
+  if (record === undefined) return now - sessionTs < 60;
+  const pending = /^pending (\d+)$/.exec(record);
+  if (pending) return now - Number(pending[1]) < 60;
+  return record === "needs-owner" || record === "blocked";
+}
+
+/** The lines of the waiting dialog at the bottom of the screen, for the orchestrator's message (pure). */
+export function dialogText(text: string): string {
+  const lines = text.split("\n");
+  const dialog = lines.reduce((at, l, i) => (WAITING_DIALOG.test(l) ? i : at), -1);
+  return dialog < 0
+    ? ""
+    : lines
+        .slice(dialog, dialog + 8)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .join("\n");
 }
 
 /** What the orchestrator is told when acr left a start screen for Badis (pure), or undefined when nothing waits. */
