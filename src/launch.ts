@@ -191,46 +191,246 @@ function screenText(handle: string): string {
 }
 
 /**
+ * What a Claude Code start screen shows, read from the terminal's visible text (pure).
+ * Wordings come from real screens and from the installed Claude Code (2.1.353):
+ * - trust, in a folder: "Trust this folder?", the folder, "❯ No, exit" then "Yes, I trust this folder";
+ * - trust, in a git worktree (seen 2026-12-21 on this repo's worktree): "Trust this repository?",
+ *   the repository path, "Opened from <worktree>", "❯ No, exit" then "Yes, I trust this repository"
+ *   (and a "Trust this repository and your home folder?" variant from the binary);
+ * - resume of a large session (ink-slayer, 2026-12-21 01:01 UTC, Friday's capture of the screen):
+ *   "This session is 4h 50m old and 333.1k tokens." / "Resuming the full session uses a lot of your
+ *   usage limits. Resuming from a summary uses less." / "❯ 1. Resume from summary (instant,
+ *   recommended)", then "Resume full session as-is" (binary). Choice 1 compacts the session: the
+ *   transcript shows a /compact right after Badis pressed Enter. The screen offers no new session.
+ */
+export type StartupScreen =
+  | {
+      kind: "trust";
+      /** "folder": the folder asked about; "repository": the repository, opened from a worktree. */
+      scope: "folder" | "repository";
+      path?: string;
+      openedFrom?: string;
+      /** The question also covers the home folder. */
+      home: boolean;
+      yesSelected: boolean;
+      noSelected: boolean;
+      /** Claude Code's footer is drawn below the dialog: a dialog already answered, left on screen. */
+      readyBelow: boolean;
+    }
+  | { kind: "resume"; summarySelected: boolean; readyBelow: boolean }
+  | { kind: "auto-mode" }
+  | { kind: "onboarding" }
+  | { kind: "ready" }
+  | { kind: "unknown" };
+
+const TRUST_TITLE = /^\s*Trust this (folder|repository)( and your home folder)?\?\s*$/;
+const TRUST_YES = /Yes, I trust this (folder|repository)/;
+const RESUME_SCREEN = /Resuming the full session uses a lot of your usage limits|Resume from summary \(instant, recommended\)/;
+// The selection mark is "❯" at the start of the option's line; the shell prompt above a fresh
+// terminal also starts with "❯", so only a line naming the option counts.
+const selected = (lines: string[], option: RegExp) =>
+  lines.some((l) => /^\s*❯\s*(\d+\.\s*)?/.test(l) && option.test(l.replace(/^\s*❯\s*(\d+\.\s*)?/, "")));
+
+// Claude Code's footer, at the bottom of the screen once the agent is up. Real screens (2.1.339-353):
+// idle "⏵⏵ bypass permissions on (shift+tab to cycle)" under the status line "Opus 5.5 · <folder>
+// (<branch>) · ctx 28% · $1.36"; with a background task "⏵⏵ bypass permissions on · 1 shell · ↓ to
+// manage"; busy "… · esc to interrupt"; other modes "⏸ plan mode on (shift+tab to cycle)" or
+// "? for shortcuts"; a fresh start "◐ medium · /effort" at the end of the status line.
+const FOOTER = /shift\+tab to cycle|esc to interrupt|\? for shortcuts|↓ to manage|^\s*⏵⏵ |^\s*⏸ |·\s*\/effort\s*$/;
+/** Index of the footer line when it is one of the screen's last 3 non-empty lines (never transcript text above), else -1. */
+function footerIndex(lines: string[]): number {
+  const filled = lines.map((l, i) => [l, i] as const).filter(([l]) => l.trim() !== "");
+  const tail = filled.slice(-3);
+  const hit = tail.filter(([l]) => FOOTER.test(l)).pop();
+  return hit ? hit[1] : -1;
+}
+const DIALOG_LINE = /No, exit|Yes, I trust this|Trust this (folder|repository)|Resume from summary \(instant|Resume full session as-is/;
+
+export function readStartupScreen(text: string): StartupScreen {
+  const lines = text.split("\n");
+  const lastIndex = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
+  const footer = footerIndex(lines);
+  const readyBelow = footer >= 0 && footer > lastIndex(DIALOG_LINE);
+  // Two dialogs on screen (an answered trust question left above the resume choice): the lowest one is live.
+  const lastTrust = lastIndex(/No, exit|Yes, I trust this|Trust this (folder|repository)/);
+  const lastResume = lastIndex(RESUME_SCREEN);
+  const resumeBelow = lastResume > lastTrust;
+  const title = lines.findIndex((l) => TRUST_TITLE.test(l));
+  if ((title >= 0 || TRUST_YES.test(text)) && !resumeBelow) {
+    const m = title >= 0 ? (TRUST_TITLE.exec(lines[title]) as RegExpExecArray) : undefined;
+    const scope = (m?.[1] ?? TRUST_YES.exec(text)?.[1]) === "repository" ? "repository" : "folder";
+    let path: string | undefined;
+    let openedFrom: string | undefined;
+    // The paths sit between the title and the options.
+    for (const l of title >= 0 ? lines.slice(title + 1) : []) {
+      if (/^\s*❯|No, exit|Yes, I trust/.test(l)) break;
+      const opened = /^\s*Opened from\s+(\/.*?)\s*$/.exec(l);
+      if (opened) openedFrom ??= opened[1];
+      else if (/^\s*\/\S/.test(l)) path ??= l.trim();
+    }
+    return {
+      kind: "trust",
+      scope,
+      path,
+      openedFrom,
+      home: !!m?.[2],
+      yesSelected: selected(lines, /^Yes, I trust this (folder|repository)/),
+      noSelected: selected(lines, /^No, exit/),
+      readyBelow,
+    };
+  }
+  if (RESUME_SCREEN.test(text))
+    return { kind: "resume", summarySelected: selected(lines, /^Resume from summary \(instant, recommended\)/), readyBelow };
+  if (/Make auto mode your default/.test(text)) return { kind: "auto-mode" };
+  if (/Choose the text style|Syntax theme:|Press Enter to continue/.test(text)) return { kind: "onboarding" };
+  // Claude Code's footer (model · folder · /effort) or a running turn: the agent is up.
+  if (footer >= 0) return { kind: "ready" };
+  return { kind: "unknown" };
+}
+
+/**
+ * May acr answer Yes to this trust question on its own (pure)? Only inside trustedRoots: the folder
+ * asked about; for a repository, the repository shown on screen, and the folder it was opened from
+ * must be inside trustedRoots too or be a worktree of that same repository (`mainRepo`). When the
+ * folder acr opened is known (`opened`), the screen must be about it: that folder itself, or the
+ * repository it belongs to (a path wrapped on a narrow screen and cut short then never matches).
+ * A question that also covers the home folder, or that shows no path, is left to Badis.
+ */
+export function trustAllowed(
+  s: Extract<StartupScreen, { kind: "trust" }>,
+  roots: string[],
+  mainRepo: (dir: string) => string | undefined,
+  opened?: string,
+): boolean {
+  if (s.home) return false;
+  // A folder question whose path was not read (reworded) is about the folder acr opened.
+  const path = s.path ?? (s.scope === "folder" ? opened : undefined);
+  if (!path || !isTrusted(path, roots)) return false;
+  if (s.scope === "folder") return !opened || path === opened;
+  if (opened) return path === opened || mainRepo(opened) === path;
+  return !s.openedFrom || isTrusted(s.openedFrom, roots) || mainRepo(s.openedFrom) === path;
+}
+
+/** `true`: answer Yes whatever the folder (registered orchestrators); `false`: never; else ask the rule. */
+export type TrustRule = boolean | ((s: Extract<StartupScreen, { kind: "trust" }>) => boolean);
+/** What an orchestrator restart asked for: resume its session, or start a new one (--fresh). */
+export type ResumeWanted = "summary" | "fresh";
+export type StartupOutcome = "trusted" | "ready" | "needs-owner" | "timeout" | "blocked";
+export type StartupState = { downs: number; waits: number; trusted: boolean; resumed: boolean; readySince?: number };
+/** How long a resumed session's footer must stay up before acr stops looking for the resume screen. */
+export const RESUME_SETTLE_MS = 10_000;
+export type StartupStep =
+  | { key: "down" | "enter" | "escape"; done?: StartupOutcome }
+  | { wait: true }
+  | { done: StartupOutcome; report?: string };
+
+/**
+ * What to do on the screen just read (pure; updates `st`). A key is pressed only on a screen we
+ * recognise, and Enter only once the wanted option is shown selected; anything else presses nothing
+ * and ends with `blocked` and a reason to report.
+ */
+export function startupStep(
+  s: StartupScreen,
+  trust: TrustRule,
+  resume: ResumeWanted | undefined,
+  st: StartupState,
+  now = Date.now(),
+): StartupStep {
+  switch (s.kind) {
+    case "trust": {
+      if (st.trusted) return s.readyBelow ? { done: "trusted" } : { wait: true }; // our Enter is being handled
+      const allowed = typeof trust === "function" ? trust(s) : trust;
+      if (!allowed) return { done: "needs-owner" };
+      if (s.yesSelected) {
+        st.trusted = true;
+        return { key: "enter" };
+      }
+      if (s.noSelected && st.downs === 0) {
+        st.downs++;
+        return { key: "down" }; // from "No, exit" to "Yes, …"
+      }
+      // The options or the arrow may not be drawn yet: give it two more readings before giving up.
+      if (st.waits < 2) {
+        st.waits++;
+        return { wait: true };
+      }
+      return { done: "blocked", report: "trust screen: the Yes option is not shown selected; nothing pressed" };
+    }
+    case "resume": {
+      if (st.resumed) return s.readyBelow ? { done: st.trusted ? "trusted" : "ready" } : { wait: true };
+      if (resume === "fresh")
+        return { done: "blocked", report: "resume screen after a --fresh start (this screen has no new-session option); nothing pressed" };
+      if (resume !== "summary") return { done: "blocked", report: "resume screen not expected by this start; nothing pressed" };
+      if (!s.summarySelected)
+        return { done: "blocked", report: "resume screen: « Resume from summary » is not shown selected; nothing pressed" };
+      st.resumed = true;
+      return { key: "enter" };
+    }
+    case "auto-mode":
+      // Offer to switch the default permission mode: decline, keep the owner's settings.
+      return { key: "escape" };
+    case "onboarding":
+      // First use of an account: keep the default theme, acknowledge the security notes.
+      return { key: "enter" };
+    case "ready":
+      // A resumed session may draw its footer before the resume screen: read it twice first.
+      // A large session can take seconds to load after its footer is drawn.
+      if (resume === "summary" && !st.resumed) {
+        st.readySince ??= now;
+        if (now - st.readySince < RESUME_SETTLE_MS) return { wait: true };
+      }
+      return { done: st.trusted ? "trusted" : "ready" };
+    case "unknown":
+      return { wait: true };
+  }
+}
+
+/**
  * Claude Code can show screens before the agent starts, which would block an unattended launch:
- * - first use of an account: theme picker, then security notes ("Press Enter to continue");
- * - first launch of an account in a project: "do you trust this folder?" (default: "No, exit").
- * We answer them through the terminal, as a person would, and Claude Code records the answers
- * itself; we never edit its files. The folder question is answered "Yes" only for trusted roots.
- * Returns "trusted", "ready" (no folder question), "needs-owner" or "timeout" (screen not recognised).
+ * first use of an account (theme picker, security notes), the folder or repository trust question
+ * (default: "No, exit"), and on a resumed orchestrator the "Resume from summary" choice. We answer
+ * them through the terminal, as a person would, and Claude Code records the answers itself; we never
+ * edit its files. Only the caller that just created `handle` calls this. Returns "trusted" or "ready"
+ * once the agent is up, "needs-owner" (trust outside trustedRoots), "blocked" (a screen we must not
+ * answer) or "timeout" (screen not recognised); `report` gets the reason and the screen.
  */
 export function answerStartupScreens(
   handle: string,
-  trusted: boolean,
-  timeoutMs = 60_000,
-): "trusted" | "ready" | "needs-owner" | "timeout" {
-  const deadline = Date.now() + timeoutMs;
-  const enter = () => orca(["terminal", "send", "--terminal", handle, "--text", "", "--enter"]);
+  trust: TrustRule,
+  opts: { resume?: ResumeWanted; timeoutMs?: number; report?: (why: string, screen: string, outcome: StartupOutcome) => void } = {},
+): StartupOutcome {
+  const deadline = Date.now() + (opts.timeoutMs ?? 60_000);
+  const key = { down: "\u001b[B", enter: "", escape: "\u001b" } as const;
+  const st: StartupState = { downs: 0, waits: 0, trusted: false, resumed: false };
+  let text = "";
   while (Date.now() < deadline) {
     try {
       orca(["terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", "4000"]);
     } catch {
       // still busy: read anyway
     }
-    const text = screenText(handle);
-    if (/Yes, I trust this folder/.test(text)) {
-      if (!trusted) return "needs-owner";
-      orca(["terminal", "send", "--terminal", handle, "--text", "\u001b[B"]); // arrow down to "Yes"
-      enter();
-      return "trusted";
-    }
-    // Offer to switch the default permission mode: decline, keep the owner's settings.
-    if (/Make auto mode your default/.test(text)) {
-      orca(["terminal", "send", "--terminal", handle, "--text", "\u001b"]);
+    text = screenText(handle);
+    const step = startupStep(readStartupScreen(text), trust, opts.resume, st);
+    if ("key" in step) {
+      orca(["terminal", "send", "--terminal", handle, "--text", key[step.key], ...(step.key === "enter" ? ["--enter"] : [])]);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); // let the screen redraw
       continue;
     }
-    // First use of an account: keep the default theme, acknowledge the security notes.
-    if (/Choose the text style|Syntax theme:|Press Enter to continue/.test(text)) {
-      enter();
-      continue;
+    if ("done" in step) {
+      if (step.report) opts.report?.(step.report, text, step.done);
+      return step.done;
     }
-    // Claude Code's footer (model · folder · /effort) or a running turn: the agent is up.
-    if (/\/effort|esc to interrupt|for shortcuts/.test(text)) return "ready";
+    // Let the screen move on before the next reading: tui-idle answers at once on an idle TUI.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
   }
+  // Even after a trust Enter, an agent never seen up is not a success.
+  opts.report?.(
+    st.trusted
+      ? "trust answered but the agent never showed up ready"
+      : "start screen not recognised before the timeout; nothing pressed on it",
+    text,
+    "timeout",
+  );
   return "timeout";
 }
 
