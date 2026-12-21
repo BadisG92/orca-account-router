@@ -494,7 +494,7 @@ function cmdLaunch(headless: boolean): void {
   if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
   logSession(session);
   refresh();
-  const trust = session.terminal ? answerStartupScreens(session.terminal, rootsRule(loadConfig().trustedRoots)) : "ready";
+  const trust = session.terminal ? answerStartupScreens(session.terminal, rootsRule(loadConfig().trustedRoots, req.project)) : "ready";
   if (trust === "needs-owner")
     console.error(`acr: ${req.project} (or its repository) is outside trustedRoots; answer Claude Code's trust question in Orca`);
   if (trust === "blocked") console.error(`acr: terminal ${session.terminal} shows a start screen acr does not answer; check it in Orca`);
@@ -1028,7 +1028,12 @@ function cmdOrchestrator(): void {
   updateRoles(previous, o.terminal);
   o.account = account.id;
   // Restarting a registered orchestrator: its folder was accepted when it was registered.
-  if (o.terminal) answerStartupScreens(o.terminal, existing ? true : rootsRule(loadConfig().trustedRoots));
+  // A registered orchestrator resumes its session: it may stop on « Resume from summary ».
+  if (o.terminal)
+    answerStartupScreens(o.terminal, existing ? true : rootsRule(loadConfig().trustedRoots, project), {
+      resume: "summary",
+      report: (why, screen) => reportBlockedStart(o.name, o.project, o.terminal ?? "", why, screen),
+    });
   saveOrchestrators([...list.filter((x) => x !== existing), o]);
   console.log(
     `${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}${o.effort ? `, effort: ${o.effort}` : ""}${o.extraArgs ? `, extra args: ${o.extraArgs}` : ""}`,
@@ -1146,8 +1151,8 @@ function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean,
 }
 
 /** Trust rule of a launch: answer Yes only inside trustedRoots (`trustAllowed`, launch.ts). */
-function rootsRule(roots: string[]): TrustRule {
-  return (s) => trustAllowed(s, roots, mainRepoOf);
+function rootsRule(roots: string[], project: string): TrustRule {
+  return (s) => trustAllowed(s, roots, mainRepoOf, project);
 }
 
 /**
@@ -1232,7 +1237,11 @@ function ensureOrchestrators(): void {
     // A registered orchestrator's folder was accepted when it was registered. Claude Code asks again
     // at every start in the home folder (« Yes lasts for this session only »): Jarvis's restart on
     // another account waited on that screen, unanswered, on 2026-12-13.
-    if (o.terminal) answerStartupScreens(o.terminal, true);
+    if (o.terminal)
+      answerStartupScreens(o.terminal, true, {
+        resume: "summary",
+        report: (why, screen) => reportBlockedStart(o.name, o.project, o.terminal ?? "", why, screen),
+      });
     changed = true;
   }
   if (changed) saveOrchestrators(list);

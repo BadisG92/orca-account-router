@@ -42,7 +42,7 @@ const READY = `❯
   ⏵⏵ bypass permissions on (shift+tab to cycle)`;
 
 const ROOTS = ["/Users/badis/Projects", "/Users/badis/Brain"];
-const fresh = (): StartupState => ({ downs: 0, waitedAfterDown: 0, trusted: false, resumed: false, readySeen: 0 });
+const fresh = (): StartupState => ({ downs: 0, waits: 0, trusted: false, resumed: false, readySeen: 0 });
 
 test("resume screen: a resume confirms « Resume from summary » when it is selected", () => {
   const s = readStartupScreen(RESUME);
@@ -156,4 +156,25 @@ test("folder trust: both wordings, inside or outside trustedRoots", () => {
     },
   );
   assert.deepEqual(startupStep(s, false, undefined, fresh()), { done: "needs-owner" });
+});
+
+test("trust: a half-drawn screen (no option yet) waits before anything", () => {
+  const half = readStartupScreen(" Trust this repository?\n /Users/badis/Projects/orca-account-router");
+  const st = fresh();
+  assert.deepEqual(startupStep(half, true, undefined, st), { wait: true });
+  assert.deepEqual(startupStep(readStartupScreen(REPO_TRUST), true, undefined, st), { key: "down" });
+});
+
+test("trust: a path not read on screen falls back to the folder acr opened", () => {
+  const s = readStartupScreen(REPO_TRUST);
+  if (s.kind !== "trust") return assert.fail();
+  const repoOf = (d: string) =>
+    d.startsWith("/Users/badis/orca/workspaces/orca-account-router/") ? "/Users/badis/Projects/orca-account-router" : undefined;
+  // "Opened from" wrapped and cut short: the launch's own folder proves the worktree.
+  const cut = { ...s, openedFrom: "/Users/badis/orca/workspaces/orca-acc" };
+  assert.equal(trustAllowed(cut, ROOTS, repoOf), false);
+  assert.equal(trustAllowed(cut, ROOTS, repoOf, "/Users/badis/orca/workspaces/orca-account-router/p2-night-restart"), true);
+  const folder = { ...s, scope: "folder" as const, path: undefined, openedFrom: undefined };
+  assert.equal(trustAllowed(folder, ROOTS, repoOf, "/Users/badis/Projects/x"), true);
+  assert.equal(trustAllowed(folder, ROOTS, repoOf, "/tmp/x"), false);
 });

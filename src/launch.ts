@@ -273,10 +273,15 @@ export function trustAllowed(
   s: Extract<StartupScreen, { kind: "trust" }>,
   roots: string[],
   mainRepo: (dir: string) => string | undefined,
+  project?: string,
 ): boolean {
-  if (s.home || !s.path || !isTrusted(s.path, roots)) return false;
+  if (s.home) return false;
+  // A folder question whose path was not read (wrapped, reworded) is about the folder acr opened.
+  const path = s.path ?? (s.scope === "folder" ? project : undefined);
+  if (!path || !isTrusted(path, roots)) return false;
   if (s.scope === "folder" || !s.openedFrom) return true;
-  return isTrusted(s.openedFrom, roots) || mainRepo(s.openedFrom) === s.path;
+  // The folder opened is the one acr launched in (a wrapped "Opened from" line can be cut short).
+  return isTrusted(s.openedFrom, roots) || mainRepo(s.openedFrom) === path || (!!project && mainRepo(project) === path);
 }
 
 /** `true`: answer Yes whatever the folder (registered orchestrators); `false`: never; else ask the rule. */
@@ -284,7 +289,7 @@ export type TrustRule = boolean | ((s: Extract<StartupScreen, { kind: "trust" }>
 /** What an orchestrator restart asked for: resume its session, or start a new one (--fresh). */
 export type ResumeWanted = "summary" | "fresh";
 export type StartupOutcome = "trusted" | "ready" | "needs-owner" | "timeout" | "blocked";
-export type StartupState = { downs: number; waitedAfterDown: number; trusted: boolean; resumed: boolean; readySeen: number };
+export type StartupState = { downs: number; waits: number; trusted: boolean; resumed: boolean; readySeen: number };
 export type StartupStep =
   | { key: "down" | "enter" | "escape"; done?: StartupOutcome }
   | { wait: true }
@@ -309,9 +314,9 @@ export function startupStep(s: StartupScreen, trust: TrustRule, resume: ResumeWa
         st.downs++;
         return { key: "down" }; // from "No, exit" to "Yes, …"
       }
-      // The arrow may not be drawn yet: give it two more readings before giving up.
-      if (st.downs > 0 && st.waitedAfterDown < 2) {
-        st.waitedAfterDown++;
+      // The options or the arrow may not be drawn yet: give it two more readings before giving up.
+      if (st.waits < 2) {
+        st.waits++;
         return { wait: true };
       }
       return { done: "blocked", report: "trust screen: the Yes option is not shown selected; nothing pressed" };
@@ -357,7 +362,7 @@ export function answerStartupScreens(
 ): StartupOutcome {
   const deadline = Date.now() + (opts.timeoutMs ?? 60_000);
   const key = { down: "\u001b[B", enter: "", escape: "\u001b" } as const;
-  const st: StartupState = { downs: 0, waitedAfterDown: 0, trusted: false, resumed: false, readySeen: 0 };
+  const st: StartupState = { downs: 0, waits: 0, trusted: false, resumed: false, readySeen: 0 };
   let text = "";
   while (Date.now() < deadline) {
     try {
@@ -377,8 +382,13 @@ export function answerStartupScreens(
       return step.done;
     }
   }
-  if (st.trusted) return "trusted";
-  opts.report?.("start screen not recognised before the timeout; nothing pressed on it", text);
+  // Even after a trust Enter, an agent never seen up is not a success.
+  opts.report?.(
+    st.trusted
+      ? "trust answered but the agent never showed up ready"
+      : "start screen not recognised before the timeout; nothing pressed on it",
+    text,
+  );
   return "timeout";
 }
 
