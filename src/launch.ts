@@ -300,8 +300,7 @@ const WAITING_DIALOG =
  * test, « Orchestrateurs inactifs »): the orchestrator was told « attend une réponse » for nothing.
  * Only a screen that shows otherwise counts: a turn running (« esc to interrupt » in the footer,
  * the last lines) with no waiting dialog drawn below it, or, while acr's launch is still answering
- * start screens (`launching`: answerStartupScreens gives up after 60 s and `acr launch` prints what
- * it left to Badis), a live trust or resume screen. Anything else (a dialog, a screen not
+ * start screens (`launching`, see startScreensPending), a live trust or resume screen. Anything else (a dialog, a screen not
  * understood, an empty one) leaves Orca's word standing: a missed question costs more than a
  * needless alert.
  */
@@ -319,6 +318,39 @@ export function notWaiting(text: string, launching: boolean): boolean {
   if (!launching || dialog >= 0) return false;
   const screen = readStartupScreen(text);
   return (screen.kind === "trust" || screen.kind === "resume") && !screen.readyBelow;
+}
+
+/**
+ * Is `acr launch` still answering this agent's start screens (pure)? Only until it records how they
+ * ended (`outcome`, written by acr launch) and at most 60 s, answerStartupScreens' own limit. A
+ * screen acr refused to answer (needs-owner, blocked) is no longer pending: Orca's « waiting » on it
+ * is true, and acr launch tells the orchestrator itself (startupAlert).
+ */
+export function startScreensPending(outcome: string | undefined, ageSeconds: number): boolean {
+  return outcome === undefined && ageSeconds < 60;
+}
+
+/** What the orchestrator is told when acr left a start screen for Badis (pure), or undefined when nothing waits. */
+export function startupAlert(outcome: StartupOutcome): string | undefined {
+  if (outcome === "needs-owner")
+    return "Écran de confiance de Claude Code laissé sans réponse : le dossier (ou son dépôt) est hors trustedRoots. Réponds dans Orca ou relaie à Badis par acr ask --badis.";
+  if (outcome === "blocked")
+    return "Écran de démarrage de Claude Code qu'acr ne valide pas tout seul : lis son écran et réponds ou relaie à Badis.";
+  return undefined; // started, or not confirmed (timeout: only logged, the agent is usually up)
+}
+
+/**
+ * Does a dialog waiting for an answer show at the bottom of this screen (pure)? Used to check again,
+ * once, a « waiting » that notWaiting dropped: unlike notWaiting it needs positive proof, a known
+ * dialog wording with a choice line near it (« ❯ 1. Yes », « ❯ No »), below any running turn or
+ * start screen.
+ */
+export function dialogShown(text: string): boolean {
+  const lines = text.split("\n");
+  const last = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
+  const dialog = last(WAITING_DIALOG);
+  if (dialog < 0 || dialog < last(/esc to interrupt/) || dialog < last(DIALOG_LINE)) return false;
+  return lines.slice(Math.max(0, dialog - 8), dialog + 9).some((l) => /^\s*❯\s*\S/.test(l));
 }
 
 /**

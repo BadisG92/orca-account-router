@@ -98,6 +98,7 @@ import {
   answerStartupScreens,
   changesCode,
   defaultEffort,
+  dialogShown,
   discoverAccounts,
   isIdle,
   isTrusted,
@@ -110,6 +111,8 @@ import {
   readLiveTerminals,
   runHeadless,
   type StartupOutcome,
+  startScreensPending,
+  startupAlert,
   type TrustRule,
   terminalPlace,
   trustAllowed,
@@ -138,7 +141,7 @@ import {
 } from "./orchestrator.ts";
 import { effectivePct, eligible, pick } from "./pick.ts";
 import { launchAllowed } from "./roles.ts";
-import { currentSnapshot, readAgentStates, recordSample, writeAgentState } from "./snapshot.ts";
+import { currentSnapshot, readAgentStates, recordSample, replaceAgentState, writeAgentState } from "./snapshot.ts";
 import {
   claudeStatus,
   fridayDue,
@@ -499,6 +502,7 @@ function cmdLaunch(headless: boolean): void {
   const trust = session.terminal
     ? answerStartupScreens(session.terminal, rootsRule(loadConfig().trustedRoots, session.cwd ?? req.project))
     : "ready";
+  recordStartupOutcome(session, trust);
   if (trust === "needs-owner")
     console.error(`acr: ${req.project} (or its repository) is outside trustedRoots; answer Claude Code's trust question in Orca`);
   if (trust === "blocked") console.error(`acr: terminal ${session.terminal} shows a start screen acr does not answer; check it in Orca`);
@@ -1288,17 +1292,32 @@ function notifyAgentParent(): Record<string, unknown> {
     .reverse()
     .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
   const event = { matched: session?.id };
+  const at = now();
   if (session)
-    writeAgentState(session.id, state, now()); // shown on the phone dashboard
+    writeAgentState(session.id, state, at); // shown on the phone dashboard
   else recordOrchestratorState(state);
   if (state !== "done" && state !== "waiting" && state !== "blocked") return event;
   if (!session?.terminal) return event;
   // Orca's "waiting" is a guess from the screen, wrong within seconds of a launch (2026-12-21, three
   // times): dropped only when the screen shows the agent busy or on a start screen (notWaiting),
-  // read twice 1 s apart so that a permission dialog Orca saw before it was drawn is not missed.
-  if (state === "waiting" && session.provider !== "gemini" && falseWaiting(session.terminal, now() - session.ts < 60)) {
-    writeAgentState(session.id, "working", now());
-    return { ...event, outcome: "skipped: screen shows no question (busy or start screen)" };
+  // read twice 1 s apart so that a permission dialog Orca saw before it was drawn is not missed, and
+  // checked once more 20 s later (acr recheck-waiting): Orca sends no new event while it still
+  // thinks the agent waits. "working" is written back only if no other event (the worker's
+  // Notification hook on a real prompt) recorded a state during the check.
+  if (
+    state === "waiting" &&
+    session.provider !== "gemini" &&
+    falseWaiting(session.terminal, startScreensPending(readStartupOutcome(session.id), now() - session.ts))
+  ) {
+    const reset = replaceAgentState(session.id, { state, at }, "working", now());
+    spawn(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "recheck-waiting", "--agent", session.id], {
+      detached: true,
+      stdio: "ignore",
+    }).unref();
+    return {
+      ...event,
+      outcome: `skipped: screen shows no question (busy or start screen)${reset ? "" : ", state left as recorded since"}`,
+    };
   }
   // Orca reports "done" for a new agent as soon as Claude Code starts, before its first turn,
   // and can report it while a turn is still running: only a turn the transcript shows as closed
@@ -1368,6 +1387,69 @@ function notifyAgentParent(): Record<string, unknown> {
     }
   }
   return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told, session.provider)) };
+}
+
+/** Where acr launch writes how an agent's start screens ended (startScreensPending). */
+const startupFile = (id: string) => join(DATA, "startup", `${id}.txt`);
+
+function readStartupOutcome(id: string): string | undefined {
+  try {
+    return readFileSync(startupFile(id), "utf8").trim() || undefined;
+  } catch {
+    return undefined; // not ended yet (or launched before this file existed)
+  }
+}
+
+/**
+ * Records how the agent's start screens ended and, when acr left one for Badis (needs-owner,
+ * blocked), tells the orchestrator at once: Orca's « waiting » on that screen may come before it,
+ * while the launch still answers, and is then dropped as a start screen.
+ */
+function recordStartupOutcome(session: Session, outcome: StartupOutcome): void {
+  try {
+    mkdirSync(join(DATA, "startup"), { recursive: true, mode: 0o700 });
+    writeFileSync(startupFile(session.id), outcome, { mode: 0o600 });
+  } catch {
+    // best effort: without it, a start screen counts as pending for 60 s
+  }
+  const alert = startupAlert(outcome);
+  if (!alert) return;
+  writeAgentState(session.id, "waiting", now());
+  logNotify({
+    source: "startup",
+    state: "waiting",
+    matched: session.id,
+    startup: outcome,
+    ...reportTurnEnd(session, "waiting", undefined, undefined, { report: alert }),
+  });
+}
+
+/**
+ * `acr recheck-waiting --agent ID` (internal, detached by acr notify): 20 s after a « waiting » was
+ * dropped, reads the agent's screen once more and tells the orchestrator if a dialog now waits there
+ * (dialogShown). Once: no loop.
+ */
+function cmdRecheckWaiting(): void {
+  const id = v.agent as string;
+  const session = readSessions().findLast((s) => s.id === id);
+  if (!session?.terminal) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.ACR_RECHECK_MS ?? 20_000));
+  if (!liveTerminals().has(session.terminal)) {
+    logNotify({ source: "recheck", matched: id, outcome: "skipped: terminal gone" });
+    return;
+  }
+  let tail: string[] = [];
+  try {
+    tail = orca(["terminal", "read", "--terminal", session.terminal, "--screen"], 3000).terminal?.tail ?? [];
+  } catch {
+    // unreadable: nothing proven
+  }
+  if (!dialogShown(tail.join("\n"))) {
+    logNotify({ source: "recheck", matched: id, outcome: "no dialog on screen" });
+    return;
+  }
+  writeAgentState(session.id, "waiting", now());
+  logNotify({ source: "recheck", state: "waiting", matched: id, ...reportTurnEnd(session, "waiting", undefined) });
 }
 
 /**
@@ -2115,6 +2197,7 @@ const commands: Record<string, () => void> = {
     }
   },
   "flush-outbox": cmdFlushOutbox,
+  "recheck-waiting": cmdRecheckWaiting,
   notify: () => {
     if (v.state === "working") cmdNotifyWorking();
     cmdNotify();

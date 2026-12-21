@@ -86,6 +86,25 @@ export function writeAgentState(sessionId: string, state: string, now: number): 
   });
 }
 
+/**
+ * Writes `state` only if the agent's recorded state is still `expected` (same state, same time):
+ * a slow check (acr notify reading the screen) must not overwrite what another event recorded
+ * meanwhile, such as the worker's Notification hook marking a real permission prompt. False when it
+ * changed.
+ */
+export function replaceAgentState(sessionId: string, expected: { state: string; at: number }, state: string, now: number): boolean {
+  return (
+    withLock(AGENT_STATES, () => {
+      const all = readAgentStates();
+      const cur = all[sessionId];
+      if (!cur || cur.state !== expected.state || cur.at !== expected.at) return false;
+      all[sessionId] = { state, at: now };
+      writeAtomic(AGENT_STATES, JSON.stringify(all));
+      return true;
+    }) === true
+  );
+}
+
 export interface Snapshot {
   ts: number;
   accounts: {
