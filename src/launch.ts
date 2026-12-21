@@ -238,8 +238,12 @@ export function readStartupScreen(text: string): StartupScreen {
   const lines = text.split("\n");
   const lastIndex = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
   const readyBelow = lastIndex(READY) > lastIndex(DIALOG_LINE);
+  // Two dialogs on screen (an answered trust question left above the resume choice): the lowest one is live.
+  const lastTrust = lastIndex(/No, exit|Yes, I trust this|Trust this (folder|repository)/);
+  const lastResume = lastIndex(RESUME_SCREEN);
+  const resumeBelow = lastResume > lastTrust;
   const title = lines.findIndex((l) => TRUST_TITLE.test(l));
-  if (title >= 0 || TRUST_YES.test(text)) {
+  if ((title >= 0 || TRUST_YES.test(text)) && !resumeBelow) {
     const m = title >= 0 ? (TRUST_TITLE.exec(lines[title]) as RegExpExecArray) : undefined;
     const scope = (m?.[1] ?? TRUST_YES.exec(text)?.[1]) === "repository" ? "repository" : "folder";
     let path: string | undefined;
@@ -299,7 +303,9 @@ export type TrustRule = boolean | ((s: Extract<StartupScreen, { kind: "trust" }>
 /** What an orchestrator restart asked for: resume its session, or start a new one (--fresh). */
 export type ResumeWanted = "summary" | "fresh";
 export type StartupOutcome = "trusted" | "ready" | "needs-owner" | "timeout" | "blocked";
-export type StartupState = { downs: number; waits: number; trusted: boolean; resumed: boolean; readySeen: number };
+export type StartupState = { downs: number; waits: number; trusted: boolean; resumed: boolean; readySince?: number };
+/** How long a resumed session's footer must stay up before acr stops looking for the resume screen. */
+export const RESUME_SETTLE_MS = 10_000;
 export type StartupStep =
   | { key: "down" | "enter" | "escape"; done?: StartupOutcome }
   | { wait: true }
@@ -310,7 +316,13 @@ export type StartupStep =
  * recognise, and Enter only once the wanted option is shown selected; anything else presses nothing
  * and ends with `blocked` and a reason to report.
  */
-export function startupStep(s: StartupScreen, trust: TrustRule, resume: ResumeWanted | undefined, st: StartupState): StartupStep {
+export function startupStep(
+  s: StartupScreen,
+  trust: TrustRule,
+  resume: ResumeWanted | undefined,
+  st: StartupState,
+  now = Date.now(),
+): StartupStep {
   switch (s.kind) {
     case "trust": {
       if (st.trusted) return s.readyBelow ? { done: "trusted" } : { wait: true }; // our Enter is being handled
@@ -349,7 +361,11 @@ export function startupStep(s: StartupScreen, trust: TrustRule, resume: ResumeWa
       return { key: "enter" };
     case "ready":
       // A resumed session may draw its footer before the resume screen: read it twice first.
-      if (resume === "summary" && !st.resumed && ++st.readySeen < 2) return { wait: true };
+      // A large session can take seconds to load after its footer is drawn.
+      if (resume === "summary" && !st.resumed) {
+        st.readySince ??= now;
+        if (now - st.readySince < RESUME_SETTLE_MS) return { wait: true };
+      }
       return { done: st.trusted ? "trusted" : "ready" };
     case "unknown":
       return { wait: true };
@@ -372,7 +388,7 @@ export function answerStartupScreens(
 ): StartupOutcome {
   const deadline = Date.now() + (opts.timeoutMs ?? 60_000);
   const key = { down: "\u001b[B", enter: "", escape: "\u001b" } as const;
-  const st: StartupState = { downs: 0, waits: 0, trusted: false, resumed: false, readySeen: 0 };
+  const st: StartupState = { downs: 0, waits: 0, trusted: false, resumed: false };
   let text = "";
   while (Date.now() < deadline) {
     try {

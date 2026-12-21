@@ -1154,7 +1154,9 @@ function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean,
 
 /** Trust rule of a launch in `opened`: Yes only inside trustedRoots (`trustAllowed`, launch.ts). */
 function rootsRule(roots: string[], opened: string): TrustRule {
-  return (s) => trustAllowed(s, roots, mainRepoOf, opened);
+  // Paths compared as the file system sees them (symlinks, trailing slash), like Claude Code shows them.
+  const real = (p: string | undefined) => (p ? realpathOr(p).replace(/(.)\/+$/, "$1") : p);
+  return (s) => trustAllowed({ ...s, path: real(s.path), openedFrom: real(s.openedFrom) }, roots, mainRepoOf, real(opened));
 }
 
 /**

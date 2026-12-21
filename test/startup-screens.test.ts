@@ -42,7 +42,7 @@ const READY = `❯
   ⏵⏵ bypass permissions on (shift+tab to cycle)`;
 
 const ROOTS = ["/Users/badis/Projects", "/Users/badis/Brain"];
-const fresh = (): StartupState => ({ downs: 0, waits: 0, trusted: false, resumed: false, readySeen: 0 });
+const fresh = (): StartupState => ({ downs: 0, waits: 0, trusted: false, resumed: false });
 
 test("resume screen: a resume confirms « Resume from summary » when it is selected", () => {
   const s = readStartupScreen(RESUME);
@@ -52,6 +52,15 @@ test("resume screen: a resume confirms « Resume from summary » when it is sele
   // The same screen read again while our Enter is handled: never a second Enter.
   assert.deepEqual(startupStep(s, true, "summary", st), { wait: true });
   assert.deepEqual(startupStep(readStartupScreen(READY), true, "summary", st), { done: "ready" });
+});
+
+test("an answered trust question left above the resume choice: the resume choice is the live one", () => {
+  const trustAnswered = REPO_TRUST.replace(" ❯ No, exit\n   Yes", "   No, exit\n ❯ Yes");
+  const s = readStartupScreen(`${trustAnswered}\n${RESUME}`);
+  assert.equal(s.kind, "resume");
+  const st = fresh();
+  st.trusted = true;
+  assert.deepEqual(startupStep(s, true, "summary", st), { key: "enter" });
 });
 
 test("resume screen: --fresh presses nothing (no new-session option on it)", () => {
@@ -78,11 +87,16 @@ test("unknown screen: wait, never a key", () => {
   assert.deepEqual(startupStep(s, true, "summary", fresh()), { wait: true });
 });
 
-test("ready: a resumed start reads the footer twice before trusting it", () => {
+test("ready: a resumed start keeps looking for the resume screen 10 s after the footer", () => {
   const st = fresh();
   const s = readStartupScreen(READY);
-  assert.deepEqual(startupStep(s, true, "summary", st), { wait: true });
-  assert.deepEqual(startupStep(s, true, "summary", st), { done: "ready" });
+  assert.deepEqual(startupStep(s, true, "summary", st, 1_000), { wait: true });
+  assert.deepEqual(startupStep(s, true, "summary", st, 9_000), { wait: true });
+  // The resume screen shows up late: answered.
+  assert.deepEqual(startupStep(readStartupScreen(RESUME), true, "summary", st, 9_500), { key: "enter" });
+  const st2 = fresh();
+  assert.deepEqual(startupStep(s, true, "summary", st2, 1_000), { wait: true });
+  assert.deepEqual(startupStep(s, true, "summary", st2, 11_000), { done: "ready" });
   assert.deepEqual(startupStep(s, true, undefined, fresh()), { done: "ready" });
 });
 
@@ -211,4 +225,5 @@ test("after our answer, a dialog left on screen above the started agent counts a
   const rs = fresh();
   assert.deepEqual(startupStep(r, true, "summary", rs), { key: "enter" });
   assert.deepEqual(startupStep(r, true, "summary", rs), { done: "ready" });
+  assert.equal(r.kind === "resume" && r.readyBelow, true);
 });
