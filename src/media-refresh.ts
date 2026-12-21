@@ -49,6 +49,7 @@ import {
   workspaceRepo,
 } from "./media.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
+import { openPath } from "./question-media.ts";
 import { DATA, HOME, readSessions, writeAtomic } from "./store.ts";
 import { firstUserText } from "./transcript.ts";
 import { probeVideo, type VideoInfo } from "./video.ts";
@@ -268,7 +269,8 @@ async function factsOf(path: string, id: string, kind: "image" | "video" | "file
 
 /** One medium seen somewhere, before its file is looked at. */
 interface Seen {
-  path: string;
+  path: string; // as sent: names the item
+  file?: string; // where its bytes are when not at `path` (a question's frozen copy)
   at: number;
   project: string;
   source: MediaSource;
@@ -323,8 +325,8 @@ export async function refreshMedia(): Promise<{ ms: number; read: number; items:
   const links: IndexedItem[] = [];
   for (const a of loadApprovals()) {
     const source: MediaSource = { type: "question", id: a.id, title: shortTitle(a.question) };
-    for (const p of a.images ?? []) seen.push({ path: p, at: a.at, project: a.project, source });
-    for (const v of a.videos ?? []) seen.push({ path: v.path, at: a.at, project: a.project, source, video: v });
+    for (const p of a.images ?? []) seen.push({ path: p, file: openPath(a, p), at: a.at, project: a.project, source });
+    for (const v of a.videos ?? []) seen.push({ path: v.path, file: openPath(a, v.path), at: a.at, project: a.project, source, video: v });
   }
   for (const st of Object.values(index.transcripts)) {
     if (!st.owner) continue;
@@ -360,7 +362,7 @@ export async function refreshMedia(): Promise<{ ms: number; read: number; items:
     let real: string;
     let size: number;
     try {
-      real = realpathSync(s.path);
+      real = realpathSync(s.file ?? s.path);
       const st = statSync(real);
       if (!st.isFile()) continue;
       size = st.size;
