@@ -1,0 +1,159 @@
+// Start screens of Claude Code answered by acr (answerStartupScreens): which screen it is, and
+// which key (if any) to press. Screens below are copied from real terminals (see readStartupScreen).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readStartupScreen, type StartupState, startupStep, trustAllowed } from "../src/launch.ts";
+
+// ink-slayer's orchestrator after its resume, 2026-12-21 01:05 UTC (captured by Friday; the screen's
+// tail was cut after option 1). Option 2's wording is from Claude Code 2.1.353.
+const RESUME = `  /remote-control is active · Continue here, on your phone, or at https://claude.ai/code/session_x
+──
+  This session is 4h 50m old and 333.1k tokens.
+
+  Resuming the full session uses a lot of your usage limits. Resuming from a summary uses less.
+
+  ❯ 1. Resume from summary (instant, recommended)
+    2. Resume full session as-is`;
+const RESUME_ON_2 = RESUME.replace("❯ 1.", "  1.").replace("    2. Resume full", "  ❯ 2. Resume full");
+
+// This worktree's own launch, 2026-12-21 08:40 UTC.
+const REPO_TRUST = `p2-night-restart on  feat/p2-night-restart [$] via  v26.14.0
+❯ . '/var/folders/6m/x/T/orca-launch-2d536224c525ec45.sh'
+─────────────────────────────────────────
+ Trust this repository?
+ /Users/badis/Projects/orca-account-router
+ Opened from /Users/badis/orca/workspaces/orca-account-router/p2-night-restart
+ Files here can run code without asking. Learn more
+ ❯ No, exit
+   Yes, I trust this repository
+ enter to confirm · esc to cancel`;
+const REPO_TRUST_YES = REPO_TRUST.replace(" ❯ No, exit\n   Yes", "   No, exit\n ❯ Yes");
+
+const FOLDER_TRUST = ` Trust this folder?
+ /Users/badis/Brain
+ Files here can run code without asking.
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel`;
+
+const READY = `❯ 
+──────────
+  Opus 5.5 · ink-slayer (main) · ctx 3% · /effort
+  ⏵⏵ bypass permissions on (shift+tab to cycle)`;
+
+const ROOTS = ["/Users/badis/Projects", "/Users/badis/Brain"];
+const fresh = (): StartupState => ({ downs: 0, waitedAfterDown: 0, trusted: false, resumed: false, readySeen: 0 });
+
+test("resume screen: a resume confirms « Resume from summary » when it is selected", () => {
+  const s = readStartupScreen(RESUME);
+  assert.deepEqual(s, { kind: "resume", summarySelected: true });
+  const st = fresh();
+  assert.deepEqual(startupStep(s, true, "summary", st), { key: "enter" });
+  // The same screen read again while our Enter is handled: never a second Enter.
+  assert.deepEqual(startupStep(s, true, "summary", st), { wait: true });
+  assert.deepEqual(startupStep(readStartupScreen(READY), true, "summary", st), { done: "ready" });
+});
+
+test("resume screen: --fresh presses nothing (no new-session option on it)", () => {
+  const step = startupStep(readStartupScreen(RESUME), true, "fresh", fresh());
+  assert.equal("done" in step && step.done, "blocked");
+  assert.ok("report" in step && /--fresh/.test(step.report ?? ""));
+});
+
+test("resume screen: wanted option not selected presses nothing", () => {
+  const s = readStartupScreen(RESUME_ON_2);
+  assert.deepEqual(s, { kind: "resume", summarySelected: false });
+  const step = startupStep(s, true, "summary", fresh());
+  assert.equal("done" in step && step.done, "blocked");
+});
+
+test("resume screen: a start that asked for no resume presses nothing", () => {
+  const step = startupStep(readStartupScreen(RESUME), true, undefined, fresh());
+  assert.equal("done" in step && step.done, "blocked");
+});
+
+test("unknown screen: wait, never a key", () => {
+  const s = readStartupScreen("Something new\n ❯ 1. Do it\n   2. Don't");
+  assert.deepEqual(s, { kind: "unknown" });
+  assert.deepEqual(startupStep(s, true, "summary", fresh()), { wait: true });
+});
+
+test("ready: a resumed start reads the footer twice before trusting it", () => {
+  const st = fresh();
+  const s = readStartupScreen(READY);
+  assert.deepEqual(startupStep(s, true, "summary", st), { wait: true });
+  assert.deepEqual(startupStep(s, true, "summary", st), { done: "ready" });
+  assert.deepEqual(startupStep(s, true, undefined, fresh()), { done: "ready" });
+});
+
+test("repository trust screen: paths and selection are read from the screen", () => {
+  assert.deepEqual(readStartupScreen(REPO_TRUST), {
+    kind: "trust",
+    scope: "repository",
+    path: "/Users/badis/Projects/orca-account-router",
+    openedFrom: "/Users/badis/orca/workspaces/orca-account-router/p2-night-restart",
+    home: false,
+    yesSelected: false,
+    noSelected: true,
+  });
+  const yes = readStartupScreen(REPO_TRUST_YES);
+  assert.ok(yes.kind === "trust" && yes.yesSelected && !yes.noSelected);
+});
+
+test("repository trust: allowed only for a repository inside trustedRoots, opened from one of its worktrees", () => {
+  const s = readStartupScreen(REPO_TRUST);
+  assert.equal(s.kind, "trust");
+  if (s.kind !== "trust") return;
+  const repoOf = (d: string) => (d.includes("orca-account-router") ? "/Users/badis/Projects/orca-account-router" : undefined);
+  assert.equal(trustAllowed(s, ROOTS, repoOf), true);
+  // Opened from a folder that is not a worktree of that repository, outside trustedRoots.
+  assert.equal(
+    trustAllowed(s, ROOTS, () => "/elsewhere"),
+    false,
+  );
+  // Repository outside trustedRoots, even when opened from a trusted folder.
+  assert.equal(trustAllowed({ ...s, path: "/tmp/repo", openedFrom: "/Users/badis/Projects/x" }, ROOTS, repoOf), false);
+  assert.equal(trustAllowed({ ...s, home: true }, ROOTS, repoOf), false);
+  assert.equal(trustAllowed({ ...s, path: undefined }, ROOTS, repoOf), false);
+});
+
+test("trust: arrow down from « No, exit », then Enter only once Yes is shown selected", () => {
+  const rule = (x: Parameters<typeof trustAllowed>[0]) => trustAllowed(x, ROOTS, () => "/Users/badis/Projects/orca-account-router");
+  const st = fresh();
+  assert.deepEqual(startupStep(readStartupScreen(REPO_TRUST), rule, undefined, st), { key: "down" });
+  // Not redrawn yet: wait, no second arrow and no Enter.
+  assert.deepEqual(startupStep(readStartupScreen(REPO_TRUST), rule, undefined, st), { wait: true });
+  assert.deepEqual(startupStep(readStartupScreen(REPO_TRUST_YES), rule, undefined, st), { key: "enter" });
+  assert.deepEqual(startupStep(readStartupScreen(READY), rule, undefined, st), { done: "trusted" });
+});
+
+test("trust: Yes never shown selected after the arrow ends blocked", () => {
+  const st = fresh();
+  const s = readStartupScreen(FOLDER_TRUST);
+  assert.deepEqual(startupStep(s, true, undefined, st), { key: "down" });
+  assert.deepEqual(startupStep(s, true, undefined, st), { wait: true });
+  assert.deepEqual(startupStep(s, true, undefined, st), { wait: true });
+  const last = startupStep(s, true, undefined, st);
+  assert.equal("done" in last && last.done, "blocked");
+});
+
+test("folder trust: both wordings, inside or outside trustedRoots", () => {
+  const s = readStartupScreen(FOLDER_TRUST);
+  assert.ok(s.kind === "trust" && s.scope === "folder" && s.path === "/Users/badis/Brain" && s.noSelected);
+  if (s.kind !== "trust") return;
+  assert.equal(
+    trustAllowed(s, ROOTS, () => undefined),
+    true,
+  );
+  assert.equal(
+    trustAllowed({ ...s, path: "/tmp/x" }, ROOTS, () => undefined),
+    false,
+  );
+  assert.deepEqual(
+    startupStep({ ...s, path: "/tmp/x" }, (x) => trustAllowed(x, ROOTS, () => undefined), undefined, fresh()),
+    {
+      done: "needs-owner",
+    },
+  );
+  assert.deepEqual(startupStep(s, false, undefined, fresh()), { done: "needs-owner" });
+});

@@ -108,7 +108,9 @@ import {
   parseEffort,
   readLiveTerminals,
   runHeadless,
+  type TrustRule,
   terminalPlace,
+  trustAllowed,
 } from "./launch.ts";
 import { hasModelLimit, limitsFor, modelLimitFull } from "./limits.ts";
 import { refreshMediaBehind, refreshMediaOnce } from "./media-refresh.ts";
@@ -492,8 +494,10 @@ function cmdLaunch(headless: boolean): void {
   if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
   logSession(session);
   refresh();
-  const trust = session.terminal ? answerStartupScreens(session.terminal, isTrusted(req.project, loadConfig().trustedRoots)) : "ready";
-  if (trust === "needs-owner") console.error(`acr: ${req.project} is outside trustedRoots; answer Claude Code's trust question in Orca`);
+  const trust = session.terminal ? answerStartupScreens(session.terminal, rootsRule(loadConfig().trustedRoots)) : "ready";
+  if (trust === "needs-owner")
+    console.error(`acr: ${req.project} (or its repository) is outside trustedRoots; answer Claude Code's trust question in Orca`);
+  if (trust === "blocked") console.error(`acr: terminal ${session.terminal} shows a start screen acr does not answer; check it in Orca`);
   if (trust === "timeout") console.error(`acr: could not confirm the agent started; check terminal ${session.terminal}`);
   if (v.json) console.log(JSON.stringify({ ...session, trust }));
   else console.log(`${id} on ${r.account.id} (${r.reason}); terminal ${session.terminal || "?"}`);
@@ -1024,7 +1028,7 @@ function cmdOrchestrator(): void {
   updateRoles(previous, o.terminal);
   o.account = account.id;
   // Restarting a registered orchestrator: its folder was accepted when it was registered.
-  if (o.terminal) answerStartupScreens(o.terminal, !!existing || isTrusted(project, loadConfig().trustedRoots));
+  if (o.terminal) answerStartupScreens(o.terminal, existing ? true : rootsRule(loadConfig().trustedRoots));
   saveOrchestrators([...list.filter((x) => x !== existing), o]);
   console.log(
     `${o.name} started: Remote Control session "Jarvis · ${o.name}", terminal ${o.terminal}${o.effort ? `, effort: ${o.effort}` : ""}${o.extraArgs ? `, extra args: ${o.extraArgs}` : ""}`,
@@ -1119,15 +1123,56 @@ function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean,
   cur.fresh = undefined; // later restarts resume this new session
   // Saved before answering the start screens: a failure there must not leave the new terminal unregistered.
   saveOrchestrators(list.includes(cur) ? list : [...list, cur]);
-  if (cur.terminal) answerStartupScreens(cur.terminal, true);
+  // Only this process, which just created cur.terminal, answers its start screens: a resume may stop
+  // on « Resume from summary » (ink-slayer, 2026-12-21), answered only when a resume was asked.
+  const blocked: string[] = [];
+  if (cur.terminal)
+    answerStartupScreens(cur.terminal, true, {
+      resume: fresh ? "fresh" : "summary",
+      report: (why, screen) => {
+        blocked.push(why);
+        reportBlockedStart(cur.name, cur.project, cur.terminal ?? "", why, screen);
+      },
+    });
   logNotify({
     source: "restart",
     orchestrator: cur.name,
     fresh,
     closed,
     outcome: `started on ${account.id}, terminal ${cur.terminal}`,
+    ...(blocked.length ? { startScreen: blocked } : {}),
   });
   console.log(`${cur.name} restarted${fresh ? " in a new session" : ""} on ${account.id}, terminal ${cur.terminal}`);
+}
+
+/** Trust rule of a launch: answer Yes only inside trustedRoots (`trustAllowed`, launch.ts). */
+function rootsRule(roots: string[]): TrustRule {
+  return (s) => trustAllowed(s, roots, mainRepoOf);
+}
+
+/**
+ * A restarted orchestrator stopped on a start screen acr must not answer: nothing was pressed.
+ * Logged, and Badis is told (acr tell) since the orchestrator cannot receive messages meanwhile.
+ */
+function reportBlockedStart(name: string, project: string, terminal: string, why: string, screen: string): void {
+  const tail = screen.split("\n").slice(-14).join("\n");
+  logNotify({ source: "restart", orchestrator: name, terminal, blocked: why, screen: tail });
+  console.error(`acr: ${name}: ${why} (terminal ${terminal})`);
+  spawnSync(
+    process.execPath,
+    [
+      "--disable-warning=ExperimentalWarning",
+      CLI,
+      "tell",
+      "--badis",
+      "--project",
+      project,
+      "--detail",
+      `Raison : ${why}\n\nÉcran :\n\n\`\`\`\n${tail}\n\`\`\``,
+      `Orchestrateur ${name} relancé mais arrêté sur un écran de démarrage : acr n'a rien pressé. Il ne reçoit pas de messages tant que l'écran reste affiché (Orca, terminal « ${name} »).`,
+    ],
+    { stdio: "ignore", timeout: 15_000, env: { ...process.env, ORCA_TERMINAL_HANDLE: "" } },
+  );
 }
 
 /** realpath, or the path as given when it does not exist. */
