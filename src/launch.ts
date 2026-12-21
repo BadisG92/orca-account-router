@@ -350,7 +350,8 @@ export function dialogShown(text: string): boolean {
   const last = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
   const dialog = last(WAITING_DIALOG);
   if (dialog < 0 || dialog < last(/esc to interrupt/) || dialog < last(DIALOG_LINE)) return false;
-  return lines.slice(Math.max(0, dialog - 8), dialog + 9).some((l) => /^\s*❯\s*\S/.test(l));
+  // A numbered choice (« ❯ 1. Yes ») or an MCP permission's « ❯ No » / « ❯ Yes »; not the input box (« ❯ Try … »).
+  return lines.slice(Math.max(0, dialog - 8), dialog + 9).some((l) => /^\s*❯\s*(\d+\.\s|(Yes|No)\b)/.test(l));
 }
 
 /**

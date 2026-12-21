@@ -191,6 +191,10 @@ test("dialogShown needs a known dialog with its choices below any running turn o
   assert.equal(dialogShown(`⏺ Do you want to keep the old API? I'll assume yes.\n${BUSY}`), false);
   assert.equal(dialogShown("⏺ Do you want to keep the old API?\n> "), false, "prose without choices");
   assert.equal(dialogShown(""), false);
+  const idlePrompt = '⏺ Would you like to proceed with option B?\n──────────\n❯ Try "refactor the parser"\n──────────';
+  assert.equal(dialogShown(idlePrompt), false, "a question in the reply above the input box");
+  const mcp = " Tool use\n Do you want to proceed?\n ❯ No\n   Yes\n Esc to cancel";
+  assert.equal(dialogShown(mcp), true);
 });
 
 test("replaceAgentState writes only over the state it expects", async () => {
@@ -203,11 +207,11 @@ test("replaceAgentState writes only over the state it expects", async () => {
         "--input-type=module",
         "-e",
         `import { replaceAgentState, writeAgentState, readAgentStates } from ${JSON.stringify(join(ROOT, "src", "snapshot.ts"))};
-writeAgentState("a", "waiting", 100);
-const first = replaceAgentState("a", { state: "waiting", at: 100 }, "working", 101);
-writeAgentState("b", "waiting", 100);
-writeAgentState("b", "waiting", 103); // the worker's hook, during the screen check
-const second = replaceAgentState("b", { state: "waiting", at: 100 }, "working", 104);
+const wa = writeAgentState("a", "waiting", 100);
+const first = replaceAgentState("a", wa, "working", 101);
+const wb = writeAgentState("b", "waiting", 100);
+writeAgentState("b", "waiting", 100); // the worker's hook, during the screen check, in the same second
+const second = replaceAgentState("b", wb, "working", 100);
 console.log(JSON.stringify({ first, second, states: readAgentStates() }));`,
       ],
       { env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ACR_HOME: dir }, encoding: "utf8" },
@@ -216,7 +220,7 @@ console.log(JSON.stringify({ first, second, states: readAgentStates() }));`,
     assert.equal(out.first, true);
     assert.equal(out.states.a.state, "working");
     assert.equal(out.second, false);
-    assert.deepEqual(out.states.b, { state: "waiting", at: 103 });
+    assert.equal(out.states.b.state, "waiting");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

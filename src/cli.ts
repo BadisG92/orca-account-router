@@ -1292,32 +1292,29 @@ function notifyAgentParent(): Record<string, unknown> {
     .reverse()
     .find((s) => (v.terminal && s.terminal === v.terminal) || (v.pane && s.paneKey === v.pane));
   const event = { matched: session?.id };
-  const at = now();
-  if (session)
-    writeAgentState(session.id, state, at); // shown on the phone dashboard
-  else recordOrchestratorState(state);
+  const written = session ? writeAgentState(session.id, state, now()) : undefined; // shown on the phone dashboard
+  if (!session) recordOrchestratorState(state);
   if (state !== "done" && state !== "waiting" && state !== "blocked") return event;
   if (!session?.terminal) return event;
   // Orca's "waiting" is a guess from the screen, wrong within seconds of a launch (2026-12-21, three
   // times): dropped only when the screen shows the agent busy or on a start screen (notWaiting),
-  // read twice 1 s apart so that a permission dialog Orca saw before it was drawn is not missed, and
-  // checked once more 20 s later (acr recheck-waiting): Orca sends no new event while it still
-  // thinks the agent waits. "working" is written back only if no other event (the worker's
-  // Notification hook on a real prompt) recorded a state during the check.
-  if (
-    state === "waiting" &&
-    session.provider !== "gemini" &&
-    falseWaiting(session.terminal, startScreensPending(readStartupOutcome(session.id), now() - session.ts))
-  ) {
-    const reset = replaceAgentState(session.id, { state, at }, "working", now());
+  // read twice 1 s apart so that a permission dialog Orca saw before it was drawn is not missed.
+  // Whatever this check decides, the screen is checked once more 20 s later by a detached
+  // `acr recheck-waiting`, started first: Orca sends no new event while it still thinks the agent
+  // waits, and the plugin kills `acr notify` after 10 s. "working" is written back only over this
+  // event's own write (not the worker's Notification hook marking a real prompt meanwhile).
+  if (state === "waiting" && session.provider !== "gemini") {
     spawn(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "recheck-waiting", "--agent", session.id], {
       detached: true,
       stdio: "ignore",
     }).unref();
-    return {
-      ...event,
-      outcome: `skipped: screen shows no question (busy or start screen)${reset ? "" : ", state left as recorded since"}`,
-    };
+    if (falseWaiting(session.terminal, startScreensPending(readStartupOutcome(session.id), now() - session.ts))) {
+      const reset = written !== undefined && replaceAgentState(session.id, written, "working", now());
+      return {
+        ...event,
+        outcome: `skipped: screen shows no question (busy or start screen)${reset ? "" : ", state left as recorded since"}`,
+      };
+    }
   }
   // Orca reports "done" for a new agent as soon as Claude Code starts, before its first turn,
   // and can report it while a turn is still running: only a turn the transcript shows as closed
@@ -1415,12 +1412,21 @@ function recordStartupOutcome(session: Session, outcome: StartupOutcome): void {
   const alert = startupAlert(outcome);
   if (!alert) return;
   writeAgentState(session.id, "waiting", now());
+  // Its own mark, not the « waiting » one (reportTurnEnd/markTold): the agent's first real prompt,
+  // once Badis answered the start screen, must still be told.
+  if (!session.parent) return;
+  const parent = parentTerminal(session.parent, session.project, liveTerminals());
+  if (!parent) {
+    logNotify({ source: "startup", matched: session.id, startup: outcome, outcome: "skipped: parent gone" });
+    return;
+  }
+  if (!markOnce(`${session.id}:startup`, outcome)) return;
   logNotify({
     source: "startup",
     state: "waiting",
     matched: session.id,
     startup: outcome,
-    ...reportTurnEnd(session, "waiting", undefined, undefined, { report: alert }),
+    outcome: `${tellParent(parent, notificationText(session, "waiting", { report: alert }))} waiting`,
   });
 }
 
@@ -1454,14 +1460,14 @@ function cmdRecheckWaiting(): void {
 
 /**
  * notWaiting on two readings of the agent's screen 1 s apart; an unreadable or empty screen is not a
- * false alarm. Each reading is capped at 3 s: the plugin kills `acr notify` after 10 s.
+ * false alarm. Each reading is capped at 2 s: the plugin kills `acr notify` after 10 s.
  */
 function falseWaiting(terminal: string, launching: boolean): boolean {
   for (let i = 0; i < 2; i++) {
     if (i) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
     let tail: string[] = [];
     try {
-      tail = orca(["terminal", "read", "--terminal", terminal, "--screen"], 3000).terminal?.tail ?? [];
+      tail = orca(["terminal", "read", "--terminal", terminal, "--screen"], 2000).terminal?.tail ?? [];
     } catch {
       // unreadable or slow: keep Orca's word
     }

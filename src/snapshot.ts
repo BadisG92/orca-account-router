@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 // What the phone dashboard (a Claude artifact on the orchestrator account) shows, built from
 // local state only. It names accounts by their short id, never by email, and holds no secret:
 // accounts, usage, orchestrators, agents and their tasks.
@@ -67,7 +68,7 @@ function history(now: number): Sample[] {
   return out;
 }
 
-export function readAgentStates(): Record<string, { state: string; at: number }> {
+export function readAgentStates(): Record<string, { state: string; at: number; w?: string }> {
   if (!existsSync(AGENT_STATES)) return {};
   try {
     return JSON.parse(readFileSync(AGENT_STATES, "utf8"));
@@ -77,28 +78,30 @@ export function readAgentStates(): Record<string, { state: string; at: number }>
 }
 
 // Under a lock: two `acr notify` at the same moment would each read, change and write the file,
-// and the second write would drop the first one's state.
-export function writeAgentState(sessionId: string, state: string, now: number): void {
+// and the second write would drop the first one's state. Each write gets its own token (`w`), so
+// that replaceAgentState can tell it from another write of the same state in the same second.
+export function writeAgentState(sessionId: string, state: string, now: number): string {
+  const w = randomUUID();
   withLock(AGENT_STATES, () => {
     const all = readAgentStates();
-    all[sessionId] = { state, at: now };
+    all[sessionId] = { state, at: now, w };
     writeAtomic(AGENT_STATES, JSON.stringify(all));
   });
+  return w;
 }
 
 /**
- * Writes `state` only if the agent's recorded state is still `expected` (same state, same time):
- * a slow check (acr notify reading the screen) must not overwrite what another event recorded
- * meanwhile, such as the worker's Notification hook marking a real permission prompt. False when it
- * changed.
+ * Writes `state` only if the agent's recorded state is still the write `expected` (its token from
+ * writeAgentState): a slow check (acr notify reading the screen) must not overwrite what another
+ * event recorded meanwhile, such as the worker's Notification hook marking a real permission
+ * prompt, even in the same second. False when it changed.
  */
-export function replaceAgentState(sessionId: string, expected: { state: string; at: number }, state: string, now: number): boolean {
+export function replaceAgentState(sessionId: string, expected: string, state: string, now: number): boolean {
   return (
     withLock(AGENT_STATES, () => {
       const all = readAgentStates();
-      const cur = all[sessionId];
-      if (!cur || cur.state !== expected.state || cur.at !== expected.at) return false;
-      all[sessionId] = { state, at: now };
+      if (all[sessionId]?.w !== expected) return false;
+      all[sessionId] = { state, at: now, w: randomUUID() };
       writeAtomic(AGENT_STATES, JSON.stringify(all));
       return true;
     }) === true
