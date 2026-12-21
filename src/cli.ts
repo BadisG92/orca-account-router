@@ -108,6 +108,7 @@ import {
   parseEffort,
   readLiveTerminals,
   runHeadless,
+  type StartupOutcome,
   type TrustRule,
   terminalPlace,
   trustAllowed,
@@ -1034,7 +1035,7 @@ function cmdOrchestrator(): void {
   if (o.terminal)
     answerStartupScreens(o.terminal, existing ? true : rootsRule(loadConfig().trustedRoots, project), {
       resume: "summary",
-      report: (why, screen) => reportBlockedStart(o.name, o.project, o.terminal ?? "", why, screen),
+      report: (why, screen, outcome) => reportBlockedStart(o.name, o.project, o.terminal ?? "", why, screen, outcome),
     });
   saveOrchestrators([...list.filter((x) => x !== existing), o]);
   console.log(
@@ -1136,9 +1137,9 @@ function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean,
   if (cur.terminal)
     answerStartupScreens(cur.terminal, true, {
       resume: fresh ? "fresh" : "summary",
-      report: (why, screen) => {
+      report: (why, screen, outcome) => {
         blocked.push(why);
-        reportBlockedStart(cur.name, cur.project, cur.terminal ?? "", why, screen);
+        reportBlockedStart(cur.name, cur.project, cur.terminal ?? "", why, screen, outcome);
       },
     });
   logNotify({
@@ -1160,13 +1161,15 @@ function rootsRule(roots: string[], opened: string): TrustRule {
 }
 
 /**
- * A restarted orchestrator stopped on a start screen acr must not answer: nothing was pressed.
- * Logged, and Badis is told (acr tell) since the orchestrator cannot receive messages meanwhile.
+ * A restarted orchestrator's start screens did not end ready: nothing was pressed on what acr did
+ * not recognise. Always logged; Badis is told (acr tell) only when a known screen blocks it
+ * (`blocked`), since it then receives no messages. A mere timeout is only logged.
  */
-function reportBlockedStart(name: string, project: string, terminal: string, why: string, screen: string): void {
+function reportBlockedStart(name: string, project: string, terminal: string, why: string, screen: string, outcome: StartupOutcome): void {
   const tail = screen.split("\n").slice(-14).join("\n");
-  logNotify({ source: "restart", orchestrator: name, terminal, blocked: why, screen: tail });
+  logNotify({ source: "restart", orchestrator: name, terminal, startOutcome: outcome, blocked: why, screen: tail });
   console.error(`acr: ${name}: ${why} (terminal ${terminal})`);
+  if (outcome !== "blocked") return;
   spawnSync(
     process.execPath,
     [
@@ -1244,7 +1247,7 @@ function ensureOrchestrators(): void {
     if (o.terminal)
       answerStartupScreens(o.terminal, true, {
         resume: "summary",
-        report: (why, screen) => reportBlockedStart(o.name, o.project, o.terminal ?? "", why, screen),
+        report: (why, screen, outcome) => reportBlockedStart(o.name, o.project, o.terminal ?? "", why, screen, outcome),
       });
     changed = true;
   }

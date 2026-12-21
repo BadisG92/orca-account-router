@@ -36,10 +36,46 @@ const FOLDER_TRUST = ` Trust this folder?
    Yes, I trust this folder
  enter to confirm · esc to cancel`;
 
-const READY = `❯ 
-──────────
-  Opus 5.5 · ink-slayer (main) · ctx 3% · /effort
+// Real idle orchestrator (le-hub, 2026-12-21 10:05, read-only capture): no /effort, no "esc to interrupt".
+const READY = `⏺ Fait : le build 37 est envoyé.
+──────────────────────────────────────────
+❯
+──────────────────────────────────────────
+  Opus 5.5 · le-hub (pass-37-return-hangs) · ctx 28% · $1.36
   ⏵⏵ bypass permissions on (shift+tab to cycle)`;
+// Real: idle with a background shell (media-forge support agent).
+const IDLE_BACKGROUND = `──────────────────────────────────────────
+❯
+──────────────────────────────────────────
+Opus 5.5 · cast-v5 (bench/phase0) · ctx 37% · $18.89
+⏵⏵ bypass permissions on · 1 shell · ↓ to manage
+`;
+// Real: busy (jarvis, 2026-12-21 10:05).
+const BUSY = `──────────────────────────────────────────
+❯
+──────────────────────────────────────────
+  Opus 5.5 · ink-slayer (claude/lol-ai-coach-app-hErE0) · ctx 48% · $18.11
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt`;
+// Real: fresh start with the welcome box (orca-account-router, Claude Code 2.1.339), turn starting.
+const FRESH_START = ` ▐▛███▛█   Claude Code v2.1.339
+▝▜██████▀  Haiku 5.5 · Claude Max
+ ▝▝   ▝▝   ~/Projects/orca-account-router
+❯ Use ToolSearch with query "artifact db" and list the matching tool names, one per line. Nothing else.
+✢ Tomfoolering… (running SessionStart hook · 0s)
+──────────────────────────────────────────
+❯
+──────────────────────────────────────────
+  Haiku 5.5 · orca-account-router (main) · $0.00                                    ◐ medium · /effort
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← for agents`;
+// The same welcome box, idle (status line and footer of the real idle screens above).
+const FRESH_IDLE = `${FRESH_START.split("\n").slice(0, 3).join("\n")}
+──────────────────────────────────────────
+❯
+──────────────────────────────────────────
+  Opus 5.5 · orca-account-router (main) · ctx 24% · $12.77
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+
+`;
 
 const ROOTS = ["/Users/badis/Projects", "/Users/badis/Brain"];
 const fresh = (): StartupState => ({ downs: 0, waits: 0, trusted: false, resumed: false });
@@ -226,4 +262,24 @@ test("after our answer, a dialog left on screen above the started agent counts a
   assert.deepEqual(startupStep(r, true, "summary", rs), { key: "enter" });
   assert.deepEqual(startupStep(r, true, "summary", rs), { done: "ready" });
   assert.equal(r.kind === "resume" && r.readyBelow, true);
+});
+
+test("ready: real footers at the bottom of the screen (idle, background task, busy, fresh start)", () => {
+  for (const screen of [READY, IDLE_BACKGROUND, BUSY, FRESH_START, FRESH_IDLE])
+    assert.deepEqual(readStartupScreen(screen), { kind: "ready" });
+});
+
+test("ready: footer words in the transcript above the bottom lines do not count", () => {
+  const quoted = `⏺ The footer said "esc to interrupt" and "(shift+tab to cycle)" earlier.
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+Something else is drawn now
+ ❯ 1. Do it
+   2. Don't`;
+  assert.deepEqual(readStartupScreen(quoted), { kind: "unknown" });
+});
+
+test("after a trust answer, the real idle footer below the old dialog is ready", () => {
+  const after = `${FOLDER_TRUST.replace(" ❯ No, exit\n   Yes", "   No, exit\n ❯ Yes")}\n${READY}`;
+  const s = readStartupScreen(after);
+  assert.ok(s.kind === "trust" && s.readyBelow);
 });

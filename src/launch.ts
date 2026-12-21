@@ -231,13 +231,26 @@ const RESUME_SCREEN = /Resuming the full session uses a lot of your usage limits
 const selected = (lines: string[], option: RegExp) =>
   lines.some((l) => /^\s*❯\s*(\d+\.\s*)?/.test(l) && option.test(l.replace(/^\s*❯\s*(\d+\.\s*)?/, "")));
 
-const READY = /\/effort|esc to interrupt|for shortcuts/;
+// Claude Code's footer, at the bottom of the screen once the agent is up. Real screens (2.1.339-353):
+// idle "⏵⏵ bypass permissions on (shift+tab to cycle)" under the status line "Opus 5.5 · <folder>
+// (<branch>) · ctx 28% · $1.36"; with a background task "⏵⏵ bypass permissions on · 1 shell · ↓ to
+// manage"; busy "… · esc to interrupt"; other modes "⏸ plan mode on (shift+tab to cycle)" or
+// "? for shortcuts"; a fresh start "◐ medium · /effort" at the end of the status line.
+const FOOTER = /shift\+tab to cycle|esc to interrupt|\? for shortcuts|↓ to manage|^\s*⏵⏵ |^\s*⏸ |·\s*\/effort\s*$/;
+/** Index of the footer line when it is one of the screen's last 3 non-empty lines (never transcript text above), else -1. */
+function footerIndex(lines: string[]): number {
+  const filled = lines.map((l, i) => [l, i] as const).filter(([l]) => l.trim() !== "");
+  const tail = filled.slice(-3);
+  const hit = tail.filter(([l]) => FOOTER.test(l)).pop();
+  return hit ? hit[1] : -1;
+}
 const DIALOG_LINE = /No, exit|Yes, I trust this|Trust this (folder|repository)|Resume from summary \(instant|Resume full session as-is/;
 
 export function readStartupScreen(text: string): StartupScreen {
   const lines = text.split("\n");
   const lastIndex = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
-  const readyBelow = lastIndex(READY) > lastIndex(DIALOG_LINE);
+  const footer = footerIndex(lines);
+  const readyBelow = footer >= 0 && footer > lastIndex(DIALOG_LINE);
   // Two dialogs on screen (an answered trust question left above the resume choice): the lowest one is live.
   const lastTrust = lastIndex(/No, exit|Yes, I trust this|Trust this (folder|repository)/);
   const lastResume = lastIndex(RESUME_SCREEN);
@@ -271,7 +284,7 @@ export function readStartupScreen(text: string): StartupScreen {
   if (/Make auto mode your default/.test(text)) return { kind: "auto-mode" };
   if (/Choose the text style|Syntax theme:|Press Enter to continue/.test(text)) return { kind: "onboarding" };
   // Claude Code's footer (model · folder · /effort) or a running turn: the agent is up.
-  if (READY.test(text)) return { kind: "ready" };
+  if (footer >= 0) return { kind: "ready" };
   return { kind: "unknown" };
 }
 
@@ -384,7 +397,7 @@ export function startupStep(
 export function answerStartupScreens(
   handle: string,
   trust: TrustRule,
-  opts: { resume?: ResumeWanted; timeoutMs?: number; report?: (why: string, screen: string) => void } = {},
+  opts: { resume?: ResumeWanted; timeoutMs?: number; report?: (why: string, screen: string, outcome: StartupOutcome) => void } = {},
 ): StartupOutcome {
   const deadline = Date.now() + (opts.timeoutMs ?? 60_000);
   const key = { down: "\u001b[B", enter: "", escape: "\u001b" } as const;
@@ -404,7 +417,7 @@ export function answerStartupScreens(
       continue;
     }
     if ("done" in step) {
-      if (step.report) opts.report?.(step.report, text);
+      if (step.report) opts.report?.(step.report, text, step.done);
       return step.done;
     }
     // Let the screen move on before the next reading: tui-idle answers at once on an idle TUI.
@@ -416,6 +429,7 @@ export function answerStartupScreens(
       ? "trust answered but the agent never showed up ready"
       : "start screen not recognised before the timeout; nothing pressed on it",
     text,
+    "timeout",
   );
   return "timeout";
 }
