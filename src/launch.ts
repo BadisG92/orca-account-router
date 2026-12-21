@@ -214,8 +214,10 @@ export type StartupScreen =
       home: boolean;
       yesSelected: boolean;
       noSelected: boolean;
+      /** Claude Code's footer is drawn below the dialog: a dialog already answered, left on screen. */
+      readyBelow: boolean;
     }
-  | { kind: "resume"; summarySelected: boolean }
+  | { kind: "resume"; summarySelected: boolean; readyBelow: boolean }
   | { kind: "auto-mode" }
   | { kind: "onboarding" }
   | { kind: "ready" }
@@ -229,8 +231,13 @@ const RESUME_SCREEN = /Resuming the full session uses a lot of your usage limits
 const selected = (lines: string[], option: RegExp) =>
   lines.some((l) => /^\s*❯\s*(\d+\.\s*)?/.test(l) && option.test(l.replace(/^\s*❯\s*(\d+\.\s*)?/, "")));
 
+const READY = /\/effort|esc to interrupt|for shortcuts/;
+const DIALOG_LINE = /No, exit|Yes, I trust this|Trust this (folder|repository)|Resume from summary \(instant|Resume full session as-is/;
+
 export function readStartupScreen(text: string): StartupScreen {
   const lines = text.split("\n");
+  const lastIndex = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
+  const readyBelow = lastIndex(READY) > lastIndex(DIALOG_LINE);
   const title = lines.findIndex((l) => TRUST_TITLE.test(l));
   if (title >= 0 || TRUST_YES.test(text)) {
     const m = title >= 0 ? (TRUST_TITLE.exec(lines[title]) as RegExpExecArray) : undefined;
@@ -252,36 +259,39 @@ export function readStartupScreen(text: string): StartupScreen {
       home: !!m?.[2],
       yesSelected: selected(lines, /^Yes, I trust this (folder|repository)/),
       noSelected: selected(lines, /^No, exit/),
+      readyBelow,
     };
   }
   if (RESUME_SCREEN.test(text))
-    return { kind: "resume", summarySelected: selected(lines, /^Resume from summary \(instant, recommended\)/) };
+    return { kind: "resume", summarySelected: selected(lines, /^Resume from summary \(instant, recommended\)/), readyBelow };
   if (/Make auto mode your default/.test(text)) return { kind: "auto-mode" };
   if (/Choose the text style|Syntax theme:|Press Enter to continue/.test(text)) return { kind: "onboarding" };
   // Claude Code's footer (model · folder · /effort) or a running turn: the agent is up.
-  if (/\/effort|esc to interrupt|for shortcuts/.test(text)) return { kind: "ready" };
+  if (READY.test(text)) return { kind: "ready" };
   return { kind: "unknown" };
 }
 
 /**
  * May acr answer Yes to this trust question on its own (pure)? Only inside trustedRoots: the folder
  * asked about; for a repository, the repository shown on screen, and the folder it was opened from
- * must be inside trustedRoots too or be a worktree of that same repository (`mainRepo`). A question
- * that also covers the home folder, or that shows no path, is left to Badis.
+ * must be inside trustedRoots too or be a worktree of that same repository (`mainRepo`). When the
+ * folder acr opened is known (`opened`), the screen must be about it: that folder itself, or the
+ * repository it belongs to (a path wrapped on a narrow screen and cut short then never matches).
+ * A question that also covers the home folder, or that shows no path, is left to Badis.
  */
 export function trustAllowed(
   s: Extract<StartupScreen, { kind: "trust" }>,
   roots: string[],
   mainRepo: (dir: string) => string | undefined,
-  project?: string,
+  opened?: string,
 ): boolean {
   if (s.home) return false;
-  // A folder question whose path was not read (wrapped, reworded) is about the folder acr opened.
-  const path = s.path ?? (s.scope === "folder" ? project : undefined);
+  // A folder question whose path was not read (reworded) is about the folder acr opened.
+  const path = s.path ?? (s.scope === "folder" ? opened : undefined);
   if (!path || !isTrusted(path, roots)) return false;
-  if (s.scope === "folder" || !s.openedFrom) return true;
-  // The folder opened is the one acr launched in (a wrapped "Opened from" line can be cut short).
-  return isTrusted(s.openedFrom, roots) || mainRepo(s.openedFrom) === path || (!!project && mainRepo(project) === path);
+  if (s.scope === "folder") return !opened || path === opened;
+  if (opened) return path === opened || mainRepo(opened) === path;
+  return !s.openedFrom || isTrusted(s.openedFrom, roots) || mainRepo(s.openedFrom) === path;
 }
 
 /** `true`: answer Yes whatever the folder (registered orchestrators); `false`: never; else ask the rule. */
@@ -303,7 +313,7 @@ export type StartupStep =
 export function startupStep(s: StartupScreen, trust: TrustRule, resume: ResumeWanted | undefined, st: StartupState): StartupStep {
   switch (s.kind) {
     case "trust": {
-      if (st.trusted) return { wait: true }; // our Enter is being handled
+      if (st.trusted) return s.readyBelow ? { done: "trusted" } : { wait: true }; // our Enter is being handled
       const allowed = typeof trust === "function" ? trust(s) : trust;
       if (!allowed) return { done: "needs-owner" };
       if (s.yesSelected) {
@@ -322,7 +332,7 @@ export function startupStep(s: StartupScreen, trust: TrustRule, resume: ResumeWa
       return { done: "blocked", report: "trust screen: the Yes option is not shown selected; nothing pressed" };
     }
     case "resume": {
-      if (st.resumed) return { wait: true };
+      if (st.resumed) return s.readyBelow ? { done: st.trusted ? "trusted" : "ready" } : { wait: true };
       if (resume === "fresh")
         return { done: "blocked", report: "resume screen after a --fresh start (this screen has no new-session option); nothing pressed" };
       if (resume !== "summary") return { done: "blocked", report: "resume screen not expected by this start; nothing pressed" };
@@ -381,6 +391,8 @@ export function answerStartupScreens(
       if (step.report) opts.report?.(step.report, text);
       return step.done;
     }
+    // Let the screen move on before the next reading: tui-idle answers at once on an idle TUI.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
   }
   // Even after a trust Enter, an agent never seen up is not a success.
   opts.report?.(

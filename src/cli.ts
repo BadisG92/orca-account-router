@@ -494,7 +494,9 @@ function cmdLaunch(headless: boolean): void {
   if (session.terminal) Object.assign(session, terminalPlace(session.terminal));
   logSession(session);
   refresh();
-  const trust = session.terminal ? answerStartupScreens(session.terminal, rootsRule(loadConfig().trustedRoots, req.project)) : "ready";
+  const trust = session.terminal
+    ? answerStartupScreens(session.terminal, rootsRule(loadConfig().trustedRoots, session.cwd ?? req.project))
+    : "ready";
   if (trust === "needs-owner")
     console.error(`acr: ${req.project} (or its repository) is outside trustedRoots; answer Claude Code's trust question in Orca`);
   if (trust === "blocked") console.error(`acr: terminal ${session.terminal} shows a start screen acr does not answer; check it in Orca`);
@@ -1150,9 +1152,9 @@ function restartOrchestrator(project: string, fresh: boolean, whenIdle: boolean,
   console.log(`${cur.name} restarted${fresh ? " in a new session" : ""} on ${account.id}, terminal ${cur.terminal}`);
 }
 
-/** Trust rule of a launch: answer Yes only inside trustedRoots (`trustAllowed`, launch.ts). */
-function rootsRule(roots: string[], project: string): TrustRule {
-  return (s) => trustAllowed(s, roots, mainRepoOf, project);
+/** Trust rule of a launch in `opened`: Yes only inside trustedRoots (`trustAllowed`, launch.ts). */
+function rootsRule(roots: string[], opened: string): TrustRule {
+  return (s) => trustAllowed(s, roots, mainRepoOf, opened);
 }
 
 /**

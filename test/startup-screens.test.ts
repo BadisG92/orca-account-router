@@ -46,7 +46,7 @@ const fresh = (): StartupState => ({ downs: 0, waits: 0, trusted: false, resumed
 
 test("resume screen: a resume confirms « Resume from summary » when it is selected", () => {
   const s = readStartupScreen(RESUME);
-  assert.deepEqual(s, { kind: "resume", summarySelected: true });
+  assert.deepEqual(s, { kind: "resume", summarySelected: true, readyBelow: false });
   const st = fresh();
   assert.deepEqual(startupStep(s, true, "summary", st), { key: "enter" });
   // The same screen read again while our Enter is handled: never a second Enter.
@@ -62,7 +62,7 @@ test("resume screen: --fresh presses nothing (no new-session option on it)", () 
 
 test("resume screen: wanted option not selected presses nothing", () => {
   const s = readStartupScreen(RESUME_ON_2);
-  assert.deepEqual(s, { kind: "resume", summarySelected: false });
+  assert.deepEqual(s, { kind: "resume", summarySelected: false, readyBelow: false });
   const step = startupStep(s, true, "summary", fresh());
   assert.equal("done" in step && step.done, "blocked");
 });
@@ -95,6 +95,7 @@ test("repository trust screen: paths and selection are read from the screen", ()
     home: false,
     yesSelected: false,
     noSelected: true,
+    readyBelow: false,
   });
   const yes = readStartupScreen(REPO_TRUST_YES);
   assert.ok(yes.kind === "trust" && yes.yesSelected && !yes.noSelected);
@@ -177,4 +178,37 @@ test("trust: a path not read on screen falls back to the folder acr opened", () 
   const folder = { ...s, scope: "folder" as const, path: undefined, openedFrom: undefined };
   assert.equal(trustAllowed(folder, ROOTS, repoOf, "/Users/badis/Projects/x"), true);
   assert.equal(trustAllowed(folder, ROOTS, repoOf, "/tmp/x"), false);
+});
+
+test("trust: the screen must be about the folder acr opened (a wrapped path cut short never matches)", () => {
+  const s = readStartupScreen(FOLDER_TRUST);
+  if (s.kind !== "trust") return assert.fail();
+  const none = () => undefined;
+  assert.equal(trustAllowed(s, ROOTS, none, "/Users/badis/Brain"), true);
+  assert.equal(trustAllowed(s, ROOTS, none, "/Users/badis/Projects/other"), false);
+  // "/Users/badis/Projects" + "-evil/x" wrapped on the next line.
+  const cut = { ...s, path: "/Users/badis/Projects" };
+  assert.equal(trustAllowed(cut, ROOTS, none, "/Users/badis/Projects-evil/x"), false);
+  const repo = readStartupScreen(REPO_TRUST);
+  if (repo.kind !== "trust") return assert.fail();
+  const wt = "/Users/badis/orca/workspaces/orca-account-router/p2-night-restart";
+  const repoOf = (d: string) => (d === wt ? "/Users/badis/Projects/orca-account-router" : undefined);
+  assert.equal(trustAllowed(repo, ROOTS, repoOf, wt), true);
+  assert.equal(trustAllowed({ ...repo, path: "/Users/badis/Projects" }, ROOTS, repoOf, wt), false);
+});
+
+test("after our answer, a dialog left on screen above the started agent counts as ready", () => {
+  const st = fresh();
+  st.trusted = true;
+  const after = `${FOLDER_TRUST.replace(" ❯ No, exit\n   Yes", "   No, exit\n ❯ Yes")}\n${READY}`;
+  const s = readStartupScreen(after);
+  assert.ok(s.kind === "trust" && s.readyBelow);
+  assert.deepEqual(startupStep(s, true, undefined, st), { done: "trusted" });
+  // Not answered by us: the dialog is not ready, whatever is drawn below it.
+  assert.equal(Object.hasOwn(startupStep(s, false, undefined, fresh()), "done"), true);
+  const r = readStartupScreen(`${RESUME}\n${READY}`);
+  assert.ok(r.kind === "resume" && r.readyBelow);
+  const rs = fresh();
+  assert.deepEqual(startupStep(r, true, "summary", rs), { key: "enter" });
+  assert.deepEqual(startupStep(r, true, "summary", rs), { done: "ready" });
 });
