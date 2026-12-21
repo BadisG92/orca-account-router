@@ -298,21 +298,27 @@ const WAITING_DIALOG =
  * Is Orca's « waiting » for this agent a false alarm (pure)? Orca guesses it from the screen, and on
  * 2026-12-21 reported it 3 times within seconds of a launch while the agent worked (P3, trust-screen
  * test, « Orchestrateurs inactifs »): the orchestrator was told « attend une réponse » for nothing.
- * Only a screen that shows otherwise counts: a turn running (« esc to interrupt ») or a start screen
- * (trust, resume: acr answers it at launch and reports it when it cannot, answerStartupScreens),
- * with no waiting dialog drawn below it. Anything else (a dialog, a screen not understood, an empty
- * one) leaves Orca's word standing: a missed question costs more than a needless alert.
+ * Only a screen that shows otherwise counts: a turn running (« esc to interrupt » in the footer,
+ * the last lines) with no waiting dialog drawn below it, or, while acr's launch is still answering
+ * start screens (`launching`: answerStartupScreens gives up after 60 s and `acr launch` prints what
+ * it left to Badis), a live trust or resume screen. Anything else (a dialog, a screen not
+ * understood, an empty one) leaves Orca's word standing: a missed question costs more than a
+ * needless alert.
  */
-export function notWaiting(text: string): boolean {
+export function notWaiting(text: string, launching: boolean): boolean {
   const lines = text.split("\n");
   const last = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
   const dialog = last(WAITING_DIALOG);
-  const busy = last(/esc to interrupt/);
-  const start = last(DIALOG_LINE);
-  if (dialog > busy && dialog > start) return false;
-  if (busy >= 0) return true;
-  const kind = readStartupScreen(text).kind;
-  return start >= 0 && (kind === "trust" || kind === "resume");
+  // Claude Code's live footer: the spinner sits above the input box (3 lines) and the status line.
+  const bottom = lines
+    .map((l, i) => [l, i] as const)
+    .filter(([l]) => l.trim() !== "")
+    .slice(-6);
+  const busy = bottom.filter(([l]) => l.includes("esc to interrupt")).pop()?.[1] ?? -1;
+  if (busy >= 0) return dialog < busy;
+  if (!launching || dialog >= 0) return false;
+  const screen = readStartupScreen(text);
+  return (screen.kind === "trust" || screen.kind === "resume") && !screen.readyBelow;
 }
 
 /**

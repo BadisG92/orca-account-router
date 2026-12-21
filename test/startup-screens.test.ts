@@ -286,16 +286,23 @@ test("after a trust answer, the real idle footer below the old dialog is ready",
 
 // Orca reported « waiting » seconds after these launches (2026-12-21) while the agents worked: the
 // orchestrator was told « attend une réponse » for nothing. What their screens can show then.
-test("notWaiting: a start screen or a running turn is a false alarm", () => {
-  assert.equal(notWaiting(REPO_TRUST), true, "trust screen: acr answers it at launch");
-  assert.equal(notWaiting(FOLDER_TRUST), true);
-  assert.equal(notWaiting(RESUME), true);
-  assert.equal(notWaiting(BUSY), true);
-  assert.equal(notWaiting(`${REPO_TRUST_YES}\n${BUSY}`), true, "answered trust screen left above a running turn");
+test("notWaiting: a start screen during the launch or a running turn is a false alarm", () => {
+  assert.equal(notWaiting(REPO_TRUST, true), true, "trust screen: acr answers it at launch");
+  assert.equal(notWaiting(FOLDER_TRUST, true), true);
+  assert.equal(notWaiting(RESUME, true), true);
+  assert.equal(notWaiting(BUSY, true), true);
+  assert.equal(notWaiting(BUSY, false), true);
+  assert.equal(notWaiting(`${REPO_TRUST_YES}\n${BUSY}`, true), true, "answered trust screen left above a running turn");
   // The agent's own words quoting a dialog sit above the spinner.
-  assert.equal(notWaiting(`⏺ Do you want to keep the old API? I'll assume yes.\n${BUSY}`), true);
+  assert.equal(notWaiting(`⏺ Do you want to keep the old API? I'll assume yes.\n${BUSY}`, false), true);
   const defaultMode = "⏺ Allow writes there? Yes.\n✻ Thinking… (12s · esc to interrupt)\n╭────╮\n│ >  │\n╰────╯";
-  assert.equal(notWaiting(defaultMode), true, "default mode: spinner above the input box");
+  assert.equal(notWaiting(defaultMode, false), true, "default mode: spinner above the input box");
+});
+
+test("notWaiting: a start screen left for Badis after the launch, or already answered, keeps the alert", () => {
+  assert.equal(notWaiting(FOLDER_TRUST, false), false, "outside trustedRoots: still there after acr gave up");
+  assert.equal(notWaiting(RESUME, false), false);
+  assert.equal(notWaiting(`${REPO_TRUST_YES}\n${READY}`, true), false, "answered, the agent is up below it");
 });
 
 // 2026-12-21 10:40 UTC: a code-review sub-agent's Bash command waited for permission (true alert).
@@ -314,18 +321,21 @@ const BASH_PERMISSION = `⏺ Task(Review the diff)
  Esc to cancel · Tab to amend`;
 
 test("notWaiting: a dialog on screen, or a screen not understood, keeps the alert", () => {
-  assert.equal(notWaiting(BASH_PERMISSION), false);
-  assert.equal(notWaiting(`${REPO_TRUST_YES}\n${BUSY}\n${BASH_PERMISSION}`), false, "below an old start screen and turn");
+  const no = (screen: string) => assert.equal(notWaiting(screen, true), false, screen);
+  no(BASH_PERMISSION);
+  no(`${REPO_TRUST_YES}\n${BUSY}\n${BASH_PERMISSION}`);
   const mcp =
     " Tool use\n Claude Artifacts — Delete this artifact Tool: (MCP)\n Do you want to proceed?\n ❯ No\n   Yes\n Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel";
-  assert.equal(notWaiting(mcp), false);
+  no(mcp);
   const plan =
     " Ready to code?\n Would you like to proceed?\n ❯ 1. Yes, and auto-accept edits\n   2. Yes, and manually approve edits\n   3. No, keep planning";
-  assert.equal(notWaiting(plan), false);
+  no(plan);
   const question =
     "  Ask · Couleur\n  Quelle couleur préfères-tu ?\n  ❯ 1. Rouge\n    2. Bleu\n  ↑/↓ to navigate · Enter to select · Esc to cancel";
-  assert.equal(notWaiting(question), false);
-  assert.equal(notWaiting(READY), false, "idle, no dialog: not ours to judge");
-  assert.equal(notWaiting(""), false);
-  assert.equal(notWaiting(" Enter the code shown in your browser\n > "), false, "unknown dialog");
+  no(question);
+  no(READY);
+  no("");
+  no(" Enter the code shown in your browser\n > ");
+  // An old spinner line far above a dialog acr does not know is not the live footer.
+  no(`✻ Working… (esc to interrupt)\n${"⏺ ligne\n".repeat(8)} Claude needs your permission to open a URL\n ❯ 1. Open\n   2. Cancel`);
 });

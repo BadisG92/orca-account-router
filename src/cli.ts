@@ -1296,7 +1296,7 @@ function notifyAgentParent(): Record<string, unknown> {
   // Orca's "waiting" is a guess from the screen, wrong within seconds of a launch (2026-12-21, three
   // times): dropped only when the screen shows the agent busy or on a start screen (notWaiting),
   // read twice 1 s apart so that a permission dialog Orca saw before it was drawn is not missed.
-  if (state === "waiting" && session.provider !== "gemini" && falseWaiting(session.terminal)) {
+  if (state === "waiting" && session.provider !== "gemini" && falseWaiting(session.terminal, now() - session.ts < 60)) {
     writeAgentState(session.id, "working", now());
     return { ...event, outcome: "skipped: screen shows no question (busy or start screen)" };
   }
@@ -1370,17 +1370,20 @@ function notifyAgentParent(): Record<string, unknown> {
   return { ...event, ...reportTurnEnd(session, told, transcript, turn, transcriptReport(transcript, told, session.provider)) };
 }
 
-/** notWaiting on two readings of the agent's screen 1 s apart; an unreadable or empty screen is not a false alarm. */
-function falseWaiting(terminal: string): boolean {
+/**
+ * notWaiting on two readings of the agent's screen 1 s apart; an unreadable or empty screen is not a
+ * false alarm. Each reading is capped at 3 s: the plugin kills `acr notify` after 10 s.
+ */
+function falseWaiting(terminal: string, launching: boolean): boolean {
   for (let i = 0; i < 2; i++) {
     if (i) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
     let tail: string[] = [];
     try {
-      tail = orca(["terminal", "read", "--terminal", terminal, "--screen"]).terminal?.tail ?? [];
+      tail = orca(["terminal", "read", "--terminal", terminal, "--screen"], 3000).terminal?.tail ?? [];
     } catch {
-      // unreadable: keep Orca's word
+      // unreadable or slow: keep Orca's word
     }
-    if (!tail.length || !notWaiting(tail.join("\n"))) return false;
+    if (!tail.length || !notWaiting(tail.join("\n"), launching)) return false;
   }
   return true;
 }
