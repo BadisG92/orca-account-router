@@ -2,7 +2,7 @@
 // which key (if any) to press. Screens below are copied from real terminals (see readStartupScreen).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readStartupScreen, type StartupState, startupStep, trustAllowed } from "../src/launch.ts";
+import { dialogWaiting, readStartupScreen, type StartupState, startupStep, trustAllowed } from "../src/launch.ts";
 
 // ink-slayer's orchestrator after its resume, 2026-12-21 01:05 UTC (captured by Friday; the screen's
 // tail was cut after option 1). Option 2's wording is from Claude Code 2.1.353.
@@ -282,4 +282,44 @@ test("after a trust answer, the real idle footer below the old dialog is ready",
   const after = `${FOLDER_TRUST.replace(" ❯ No, exit\n   Yes", "   No, exit\n ❯ Yes")}\n${READY}`;
   const s = readStartupScreen(after);
   assert.ok(s.kind === "trust" && s.readyBelow);
+});
+
+// Orca reported « waiting » seconds after these launches (2026-12-21) while the agents worked: the
+// orchestrator was told « attend une réponse » for nothing. What their screens can show then.
+test("dialogWaiting: no alert on a start or working screen", () => {
+  assert.equal(dialogWaiting(REPO_TRUST), false, "trust screen: acr answers it at launch");
+  assert.equal(dialogWaiting(FOLDER_TRUST), false);
+  assert.equal(dialogWaiting(RESUME), false);
+  assert.equal(dialogWaiting(FRESH_START), false);
+  assert.equal(dialogWaiting(BUSY), false);
+  assert.equal(dialogWaiting(READY), false);
+  assert.equal(dialogWaiting(`${REPO_TRUST_YES}\n${BUSY}`), false, "answered trust screen left above a running turn");
+  // The agent's own words quoting a dialog stay above the footer.
+  assert.equal(dialogWaiting(`⏺ Claude Code affiche « Do you want to proceed? » avant chaque commande.\n${BUSY}`), false);
+});
+
+// 2026-12-21 10:40 UTC: a code-review sub-agent's Bash command waited for permission (true alert).
+const BASH_PERMISSION = `⏺ Task(Review the diff)
+  ⎿  Bash(git diff main...HEAD --stat)
+──────────────────────────────────────────
+ Bash command
+
+   git diff main...HEAD --stat
+   Show the branch's changes
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for git diff commands in /Users/badis/dotfiles
+   3. No, and tell Claude what to do differently (esc)
+ Esc to cancel · Tab to amend`;
+
+test("dialogWaiting: a permission or a question really on screen is told", () => {
+  assert.equal(dialogWaiting(BASH_PERMISSION), true);
+  assert.equal(dialogWaiting(`${REPO_TRUST_YES}\n${BUSY}\n${BASH_PERMISSION}`), true, "below old start screens");
+  const mcp =
+    " Tool use\n Claude Artifacts — Delete this artifact Tool: (MCP)\n Do you want to proceed?\n ❯ No\n   Yes\n Tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel";
+  assert.equal(dialogWaiting(mcp), true);
+  const question =
+    "  Ask · Couleur\n  Quelle couleur préfères-tu ?\n  ❯ 1. Rouge\n    2. Bleu\n  ↑/↓ to navigate · Enter to select · Esc to cancel";
+  assert.equal(dialogWaiting(question), true);
 });

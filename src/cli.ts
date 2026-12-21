@@ -98,6 +98,7 @@ import {
   answerStartupScreens,
   changesCode,
   defaultEffort,
+  dialogWaiting,
   discoverAccounts,
   isIdle,
   isTrusted,
@@ -1292,6 +1293,21 @@ function notifyAgentParent(): Record<string, unknown> {
   else recordOrchestratorState(state);
   if (state !== "done" && state !== "waiting" && state !== "blocked") return event;
   if (!session?.terminal) return event;
+  // Orca's "waiting" is a guess from the screen, wrong within seconds of a launch (2026-12-21, three
+  // times): told only when a dialog really waits on screen. Claude Code's own Notification hook
+  // (worker-hook) still tells a permission prompt Orca saw before it was drawn.
+  if (state === "waiting" && session.provider !== "gemini") {
+    let screen: string | undefined;
+    try {
+      screen = (orca(["terminal", "read", "--terminal", session.terminal, "--screen"]).terminal?.tail ?? []).join("\n");
+    } catch {
+      // screen unreadable: trust Orca rather than miss a real question
+    }
+    if (screen !== undefined && !dialogWaiting(screen)) {
+      writeAgentState(session.id, "working", now());
+      return { ...event, outcome: "skipped: no dialog on screen" };
+    }
+  }
   // Orca reports "done" for a new agent as soon as Claude Code starts, before its first turn,
   // and can report it while a turn is still running: only a turn the transcript shows as closed
   // is reported as done (an API error such as a usage limit is reported as blocked).

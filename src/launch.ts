@@ -288,6 +288,26 @@ export function readStartupScreen(text: string): StartupScreen {
   return { kind: "unknown" };
 }
 
+// A dialog that waits for an answer, as Claude Code draws it (same wordings as dialogKeys, hub.ts):
+// a tool permission (« Do you want to proceed? », MCP « Requesting permission for: »…) or an
+// AskUserQuestion (« Enter to select »). A start screen (trust, resume) is none of these: acr answers
+// it itself at launch and reports it when it cannot (answerStartupScreens).
+const WAITING_DIALOG = /Do you want to |Requesting permission for:|Run this command\?|Allow (?:this |once)?.*\?|Enter to select/i;
+
+/**
+ * Does this Claude Code screen show a dialog waiting for an answer (pure)? Orca reports an agent
+ * « waiting » from what it guesses of the screen, and on 2026-12-21 did so 3 times within seconds of a
+ * launch while the agent was working (P3, trust-screen test, « Orchestrateurs inactifs »): the
+ * orchestrator was told « attend une réponse » for nothing. A live dialog is the lowest thing on
+ * screen: below Claude Code's footer (input box mode line, « esc to interrupt ») it would be
+ * text of the conversation, not a question.
+ */
+export function dialogWaiting(text: string): boolean {
+  const lines = text.split("\n");
+  const dialog = lines.reduce((at, l, i) => (WAITING_DIALOG.test(l) ? i : at), -1);
+  return dialog >= 0 && dialog > footerIndex(lines);
+}
+
 /**
  * May acr answer Yes to this trust question on its own (pure)? Only inside trustedRoots: the folder
  * asked about; for a repository, the repository shown on screen, and the folder it was opened from
