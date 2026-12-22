@@ -6,6 +6,7 @@ import {
   economyRule,
   endsOnQuestion,
   notificationText,
+  notificationWaits,
   notifyTarget,
   orchestratorCommand,
   questionLine,
@@ -44,6 +45,17 @@ test("the orchestrator gets the end of turn with the last lines of the report", 
   // A question to Badis written in the terminal instead of acr ask.
   const asked = notificationText(session, "done", { report: "Deux variantes prêtes.\nBadis, tu préfères la A ou la B ?" });
   assert.match(asked, /Il pose une question dans son terminal \(pas par acr ask\)/);
+});
+
+test("a quota notice is not a question; a permission or an unknown notification is", () => {
+  assert.equal(notificationWaits("idle_prompt", "Claude is waiting for your input"), false);
+  assert.equal(notificationWaits("auth_success", undefined), false);
+  assert.equal(notificationWaits("other", "Your usage limit has reset"), false);
+  assert.equal(notificationWaits("other", "Usage limit reset — Claude is continuing your task"), false); // as received on 2026-12-22
+  assert.equal(notificationWaits(undefined, "Usage limit reached · set to continue automatically at 3:40am"), false);
+  assert.equal(notificationWaits("permission_prompt", "Claude needs your permission to run: echo usage limit reached"), true);
+  assert.equal(notificationWaits("elicitation_dialog", "Input needed"), true);
+  assert.equal(notificationWaits(undefined, undefined), true);
 });
 
 test("reportTail keeps the end of a long report; endsOnQuestion reads its last lines", () => {

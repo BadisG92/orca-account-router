@@ -132,6 +132,7 @@ import {
   modelSwitchText,
   newOrchestrator,
   notificationText,
+  notificationWaits,
   notifyTarget,
   orchestratorAccount,
   parseEnv,
@@ -1687,13 +1688,14 @@ function cmdWorkerHook(): void {
           ? findGeminiTranscript(session)
           : findTranscript(session, undefined);
   if (event === "notification") {
-    // A permission or a question dialog waits in its terminal (an idle reminder is not news).
-    if (h.notification_type === "idle_prompt" || h.notification_type === "auth_success") return;
+    // A permission or a question dialog waits in its terminal (an idle reminder or a quota reset is not news).
+    if (!notificationWaits(h.notification_type, h.message)) return;
     writeAgentState(session.id, "waiting", now());
     logNotify({
       source: "hook",
       state: "waiting",
       matched: id,
+      type: h.notification_type,
       ...reportTurnEnd(session, "waiting", file, undefined, { report: h.message }),
     });
     return;

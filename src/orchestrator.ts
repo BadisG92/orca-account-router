@@ -230,6 +230,18 @@ export function modelSwitchNote(s: Session, limited: string, to: string): string
   );
 }
 
+/**
+ * Does this Claude Code notification mean the agent waits for an answer (pure)? Not an idle reminder
+ * or a login, nor the notice that a usage limit was reached or has reset: Claude Code resumes the task
+ * by itself (2026-12-22 03:41, two orchestrator alerts for nothing). A permission prompt always
+ * counts, whatever its text, and so does an unknown type: a missed question costs more.
+ */
+export function notificationWaits(type: string | undefined, message: string | undefined): boolean {
+  if (type === "idle_prompt" || type === "auth_success") return false;
+  if (type === "permission_prompt") return true;
+  return !/\busage limit (has )?(reset|reached)\b|\busage is available again\b/i.test(message ?? "");
+}
+
 /** Several notifications for an idle orchestrator, typed as one message (one turn instead of several). */
 export function groupedText(messages: string[]): string {
   if (messages.length === 1) return messages[0];
