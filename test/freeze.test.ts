@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Approval } from "../src/approvals.ts";
-import { freezeBlocks } from "../src/freeze.ts";
+import { forceAllowed, freezeBlocks } from "../src/freeze.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const CLI = join(ROOT, "src", "cli.ts");
@@ -69,6 +69,34 @@ test("CLI launch/run under active freeze: Claude is refused, Gemini passes the f
       assert.equal(geminiAccount.status, 1);
       assert.doesNotMatch(geminiAccount.stderr, /frozen|--account is not allowed/);
       assert.match(geminiAccount.stderr, /--task is required/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--force: a plain shell passes, agents and Claude sessions need Badis's oui", () => {
+  assert.equal(forceAllowed({}, undefined, []).ok, true);
+  for (const env of [{ ACR_ROLE: "orchestrator" }, { ACR_ROLE: "worker" }, { CLAUDECODE: "1" }]) {
+    assert.equal(forceAllowed(env, undefined, []).ok, false);
+    assert.equal(forceAllowed(env, "q-1", [q("pending")]).ok, false);
+    assert.equal(forceAllowed(env, "q-1", [q("answered", "oui", "jarvis")]).ok, false);
+    assert.equal(forceAllowed(env, "q-1", [q("answered", "oui")]).ok, true);
+  }
+});
+
+test("CLI: launch and run refuse --force inside a Claude session, before starting anything", () => {
+  const dir = mkdtempSync(join(tmpdir(), "acr-force-cli-"));
+  try {
+    const runCli = (sub: string, env: Record<string, string>) =>
+      spawnSync(process.execPath, [CLI, sub, "--force", "--project", dir], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", ACR_HOME: dir, ...env },
+      });
+    for (const sub of ["launch", "run"]) {
+      assert.match(runCli(sub, { CLAUDECODE: "1" }).stderr, /--force is reserved to Badis/);
+      // Omitting --task stops a plain shell right after the check.
+      assert.match(runCli(sub, {}).stderr, /--task is required/);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
