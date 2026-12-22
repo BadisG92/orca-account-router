@@ -102,8 +102,37 @@ export function readUsage(configDir: string, now = Math.floor(Date.now() / 1000)
   } catch {
     // a half-written or foreign file is treated as "no data"
   }
-  raw.push(...readJsonl<RawReading>(join(configDir, ".acr-usage.jsonl")));
-  return mergeReadings(raw, now);
+  const log = readJsonl<RawReading>(join(configDir, ".acr-usage.jsonl"));
+  raw.push(...log);
+  const reset = manualResetAt(log);
+  return mergeReadings(reset === undefined ? raw : raw.filter((r) => (r.ts ?? 0) >= reset), now);
+}
+
+/** Smaller drops are sessions answering out of order, not a reset. */
+const RESET_DROP = 10;
+
+/**
+ * When the owner last used a limit reset (clau.de/reset), or undefined (pure): the weekly figure
+ * falls by 10 points or more while its reset date stays the same (support, 2026-12-22: 100 % to 0 %,
+ * still « resets Dec 24 »). Only the log counts: a line is written when a session's figures change,
+ * unlike .acr-usage.json. An idle session also writes one, with its old weekly figure, when its
+ * 5-hour window ends and disappears (contact 30 to 14 %, ink 27 to 14 %): a drop counts only with a
+ * 5-hour window still open. Both windows restart at a reset, so older readings no longer say anything.
+ */
+export function manualResetAt(log: RawReading[]): number | undefined {
+  let at: number | undefined;
+  let high: { pct: number; resetsAt: number } | undefined;
+  for (const r of log.toSorted((a, b) => (a.ts ?? 0) - (b.ts ?? 0))) {
+    const w = r.rate_limits?.seven_day;
+    if (typeof w?.used_percentage !== "number" || typeof w.resets_at !== "number" || typeof r.ts !== "number") continue;
+    const live = (r.rate_limits?.five_hour?.resets_at ?? 0) > r.ts;
+    if (live && high && high.resetsAt === w.resets_at && high.pct - w.used_percentage >= RESET_DROP) {
+      at = r.ts;
+      high = undefined;
+    }
+    if (!high || high.resetsAt !== w.resets_at || w.used_percentage > high.pct) high = { pct: w.used_percentage, resetsAt: w.resets_at };
+  }
+  return at;
 }
 
 type RawWindow = { used_percentage?: number; resets_at?: number };
