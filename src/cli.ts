@@ -120,6 +120,7 @@ import {
   trustAllowed,
 } from "./launch.ts";
 import { hasModelLimit, limitsFor, modelLimitFull } from "./limits.ts";
+import { type Look, lookNote, makeLook, refusal, sha256, signedLook, signLook } from "./look.ts";
 import { refreshMediaBehind, refreshMediaOnce } from "./media-refresh.ts";
 import {
   askReminderText,
@@ -200,6 +201,11 @@ const { positionals, values: v } = parseArgs({
     env: { type: "string", multiple: true },
     image: { type: "string", multiple: true },
     video: { type: "string", multiple: true },
+    ref: { type: "string", multiple: true },
+    "no-ref": { type: "string" },
+    codes: { type: "string" },
+    compared: { type: "string" },
+    defects: { type: "string" },
     agent: { type: "string" },
     written: { type: "string" },
     reset: { type: "string" },
@@ -1995,6 +2001,43 @@ function deliver(a: Approval, live = liveTerminals()): boolean {
   return true;
 }
 
+/** `acr look`: the control sheets of a picture or video, then their signature (look.ts). */
+function cmdLook(): void {
+  const args = positionals.slice(1);
+  if (args[0] === "sign") {
+    const by = process.env.ORCA_TERMINAL_HANDLE ?? "terminal";
+    const { codes = "", compared = "", defects = "" } = v;
+    try {
+      const look = signLook(args[1] ?? "", { codes, compared, defects, reason: v.reason, by }, now());
+      console.log(`${look.id} signé : ${look.files.map((f) => basename(f.path)).join(", ")} peut partir (acr ask|tell --badis).`);
+    } catch (e) {
+      fail((e as Error).message);
+    }
+    return;
+  }
+  const real = (p: string) => (existsSync(p) ? realpathSync(p) : fail(`no such file: ${p}`));
+  const refs = (v.ref ?? []).map(real);
+  const noRef = v["no-ref"]?.trim();
+  if (!args.length)
+    fail('usage: acr look <file>… --ref <image>… | --no-ref "<why>" ; acr look sign <id> --codes … --compared … --defects …');
+  if (!refs.length && !noRef) fail('--ref <image de référence validée>, ou --no-ref "<pourquoi il n\'y en a pas>"');
+  const files = args.map(real);
+  if (refs.some((r) => files.some((f) => sha256(f) === sha256(r)))) fail("la référence est le fichier lui-même");
+  try {
+    const look = makeLook(files, refs, noRef, now());
+    console.log(`${look.id} : ouvre chaque planche avec Read et note le code écrit en haut à gauche.`);
+    for (const s of look.sheets) console.log(`  ${s.path}  (${s.shows})`);
+    console.log(
+      "Cherche : visage, yeux, mains, nombre de membres, arme et accessoires, proportions, éléments coupés ou disparus, texte, mouvement.",
+    );
+    console.log(
+      `Puis : acr look sign ${look.id} --codes "<dans l'ordre>" --compared "<ce que tu as vérifié>" --defects "aucun" (s'il en reste : corrige, puis recommence)`,
+    );
+  } catch (e) {
+    fail((e as Error).message);
+  }
+}
+
 /** `acr ask`: a question that waits for a decision or an answer. */
 function cmdAsk(): void {
   askOrTell(false);
@@ -2064,6 +2107,19 @@ function askOrTell(info: boolean): void {
   // The agent may delete or render its files again before Badis looks: the phone opens these copies.
   const { copies, failed } = freezeMedia([...images, ...videoPaths]);
   for (const f of failed) console.error(`acr: no copy of ${f.path} (${f.error}): keep that file until the question is closed`);
+  // Badis only gets a picture or video that was looked at: the copy is what is checked, it is what he opens.
+  // Every question shows on his phone with its media, also one asked to Jarvis or Friday.
+  const looks: Look[] = [];
+  const unseen: string[] = [];
+  for (const p of new Set([...images, ...videoPaths])) {
+    const look = signedLook(sha256(copies[p] ?? p), now());
+    if (look) looks.push(look);
+    else unseen.push(p);
+  }
+  if (unseen.length) {
+    discardCopies(copies);
+    fail(refusal(unseen));
+  }
   let a: Approval;
   try {
     // Videos are probed (duration, size, poster) before the lock: ffmpeg can take a second. The
@@ -2088,6 +2144,7 @@ function askOrTell(info: boolean): void {
           videos,
           copies,
           detail,
+          note: lookNote(looks),
           project: projectOf(cwd, loadOrchestrators()),
           terminal,
           parent: launch?.parent,
@@ -2264,6 +2321,7 @@ function cmdFreeze(): void {
 const commands: Record<string, () => void> = {
   freeze: cmdFreeze,
   ask: cmdAsk,
+  look: cmdLook,
   tell: cmdTell,
   answer: cmdAnswer,
   approvals: cmdApprovals,
