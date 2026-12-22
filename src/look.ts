@@ -7,16 +7,17 @@
 //
 // A sheet shows the reference beside the picture, the picture's zones at real size, or a video frame
 // by frame. Each sheet carries a random code that is only drawn in its pixels: signing takes every
-// code, so every sheet was opened. `acr ask|tell --badis` refuses a file whose exact content (sha256)
+// code, so every sheet was opened. `acr ask|tell` refuses a file whose exact content (sha256)
 // has no signed look, and shows Badis what was compared and which defects are left.
-// Not guaranteed: that whoever opened the sheets looked carefully, or told the truth about them.
+// Not guaranteed: that whoever opened the sheets looked carefully, or told the truth about them. Nor
+// does it stop an agent that forges look.json: it guards against haste, not against fraud.
 
-import { execFileSync } from "node:child_process";
-import { createHash, randomBytes, randomInt } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash, randomBytes, randomInt, scryptSync } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { DATA, writeAtomic } from "./store.ts";
-import { parseProbe, VIDEO_RE } from "./video.ts";
+import { VIDEO_RE } from "./video.ts";
 
 export const LOOKS = join(DATA, "looks");
 /** A look goes this long after it was made; its file must then be looked at again. */
@@ -33,13 +34,14 @@ export interface Look {
   files: { path: string; sha256: string }[];
   refs: string[];
   noRef?: string; // why there is nothing to compare with
-  sheets: { path: string; shows: string; code: string }[]; // code: sha256 of the look id and the code
+  sheets: { path: string; shows: string; code: string }[]; // code: its slow hash
   tries: number;
   signed?: { at: number; by: string; compared: string; defects: string; reason?: string };
 }
 
 export const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
-const codeHash = (id: string, code: string) => createHash("sha256").update(`${id}:${code}`).digest("hex");
+/** Slow on purpose (~50 ms): trying every code against look.json takes hours, opening the sheets takes seconds. */
+const codeHash = (id: string, code: string) => scryptSync(code, id, 32, { N: 32768, maxmem: 64 * 1024 * 1024 }).toString("hex");
 const lookFile = (id: string) => join(LOOKS, id, "look.json");
 
 // 5 × 7 letters without look-alikes (no B/8, O/0, I/1, S/5, Z/2, G/6): this ffmpeg has no drawtext.
@@ -60,7 +62,7 @@ const GLYPHS: Record<string, string> = {
   "4": "00010001100101010010111110001000010",
   "7": "11111000010001000100010000100001000",
 };
-export const newCode = () => Array.from({ length: 4 }, () => Object.keys(GLYPHS)[randomInt(Object.keys(GLYPHS).length)]).join("");
+export const newCode = () => Array.from({ length: 5 }, () => Object.keys(GLYPHS)[randomInt(Object.keys(GLYPHS).length)]).join("");
 
 /** The code drawn in black on white, as a PGM picture. */
 export function drawCode(code: string, scale = 6): Buffer {
@@ -110,12 +112,26 @@ export function framePlan(duration: number, portrait: boolean): { step: number; 
   return { step, cols, rows, sheets: Math.max(1, Math.ceil(duration / step / (cols * rows) - 1e-6)) };
 }
 
-function size(path: string): { w: number; h: number; duration: number } {
-  const p = parseProbe(
-    execFileSync("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", path], { encoding: "utf8", timeout: 20_000 }),
-  );
-  if (!p.width || !p.height) throw new Error(`not a picture or a video: ${path}`);
-  return { w: p.width, h: p.height, duration: p.duration ?? 0 };
+/** Size as decoded (a phone photo is turned by its EXIF) and, for a video, the time of its last picture (the sound may last longer). */
+function measure(path: string): { w: number; h: number; last: number } {
+  const info = spawnSync("ffmpeg", ["-hide_banner", "-i", path, "-frames:v", "1", "-vf", "showinfo", "-f", "null", "-"], {
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  const m = info.stderr?.match(/ s:(\d+)x(\d+) /);
+  if (!m) throw new Error(`not a picture or a video: ${path}`);
+  let last = 0;
+  if (VIDEO_RE.test(path)) {
+    const args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path];
+    const times = execFileSync("ffprobe", args, { encoding: "utf8", timeout: 20_000, maxBuffer: 64 * 1024 * 1024 })
+      .split(/[\s,]+/)
+      .filter(Boolean)
+      .map(Number)
+      .filter(Number.isFinite);
+    const [first, end] = times.reduce(([a, b], t) => [Math.min(a, t), Math.max(b, t)], [Number.POSITIVE_INFINITY, 0]);
+    last = Math.max(0, end - first);
+  }
+  return { w: Number(m[1]), h: Number(m[2]), last };
 }
 
 /** Start of the `span` seconds where the picture changes most: a blow, a fall, a cut. */
@@ -140,14 +156,14 @@ function changesOf(path: string): { t: number; score: number }[] {
 
 const fit = (w: number, h: number) => `scale='min(${w},iw)':'min(${h},ih)':force_original_aspect_ratio=decrease,setsar=1,format=rgb24`;
 /** An input on a white ground (a cut-out character is transparent), then fitted. */
-const flat = (n: number, s: { w: number; h: number }, w: number, h: number, out: string) =>
-  `color=white:s=${s.w}x${s.h}:d=1[g${n}];[g${n}][${n}:v]overlay=format=auto:shortest=1,${fit(w, h)}[${out}]`;
+const flat = (n: number, w: number, h: number, out: string) =>
+  `[${n}:v]format=rgba,split[x${n}][y${n}];[x${n}]drawbox=color=white:t=fill:replace=1[g${n}];[g${n}][y${n}]overlay=format=auto,${fit(w, h)}[${out}]`;
 
 function sheetsOf(path: string, refs: string[]): Sheet[] {
-  const { w, h, duration } = size(path);
+  const { w, h, last: duration } = measure(path);
   const name = basename(path);
   const video = VIDEO_RE.test(path);
-  const last = Math.max(0, duration - 0.1); // the end is where poses break
+  const last = Math.max(0, duration - 0.02); // the last picture: the end is where poses break
   const at = (t: number) => ["-ss", t.toFixed(2), "-i", path];
   // Two pictures in one sheet: side by side when they are tall, one above the other when wide.
   const [stack, cw, ch] = w > h ? ["vstack", SHEET, 720] : ["hstack", 745, SHEET];
@@ -157,7 +173,7 @@ function sheetsOf(path: string, refs: string[]): Sheet[] {
   for (const ref of refs)
     out.push({
       inputs: [["-i", ref], video ? at(last) : ["-i", path]],
-      filter: `${flat(0, size(ref), cw, ch, "a")};${flat(1, { w, h }, cw, ch, "b")};[a]${pad}[c];[b]${pad}[d];[c][d]${stack}[body]`,
+      filter: `${flat(0, cw, ch, "a")};${flat(1, cw, ch, "b")};[a]${pad}[c];[b]${pad}[d];[c][d]${stack}[body]`,
       shows: `référence ${basename(ref)} ${w > h ? "en haut" : "à gauche"}, ${name} ${w > h ? "en bas" : "à droite"}`,
     });
   if (video) {
@@ -192,11 +208,11 @@ function sheetsOf(path: string, refs: string[]): Sheet[] {
   }
   const parts = zones(w, h);
   if (!refs.length || !parts.length)
-    out.push({ inputs: [["-i", path]], filter: flat(0, { w, h }, SHEET, SHEET, "body"), shows: `${name} en entier` });
+    out.push({ inputs: [["-i", path]], filter: flat(0, SHEET, SHEET, "body"), shows: `${name} en entier` });
   parts.forEach((z, i) => {
     out.push({
       inputs: [["-i", path]],
-      filter: `${flat(0, { w, h }, w, h, "all")};[all]crop=${z.w}:${z.h}:${z.x}:${z.y},scale=${SHEET}:${SHEET}:force_original_aspect_ratio=decrease,setsar=1[body]`,
+      filter: `${flat(0, w, h, "all")};[all]crop=${z.w}:${z.h}:${z.x}:${z.y},scale=${SHEET}:${SHEET}:force_original_aspect_ratio=decrease,setsar=1[body]`,
       shows: `${name}, zone ${i + 1} sur ${parts.length}${z.w > SHEET || z.h > SHEET ? " (réduite)" : ""}`,
     });
   });
@@ -218,7 +234,7 @@ export function makeLook(files: string[], refs: string[], noRef: string | undefi
       const strip = join(dir, "code.pgm");
       const path = join(dir, `${String(n).padStart(2, "0")}.jpg`);
       writeFileSync(strip, drawCode(c));
-      const filter = `${s.filter};[body]format=rgb24,pad='max(iw,170)':ih+60:0:60:white[p];[p][${s.inputs.length}:v]overlay=4:3`;
+      const filter = `${s.filter};[body]format=rgb24,pad='max(iw,200)':ih+60:0:60:white[p];[p][${s.inputs.length}:v]overlay=4:3`;
       const args = ["-v", "error", "-y", ...s.inputs.flat(), "-i", strip, "-filter_complex", filter, "-frames:v", "1", "-q:v", "3", path];
       execFileSync("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"], timeout: 60_000 });
       rmSync(strip);

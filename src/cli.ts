@@ -2108,18 +2108,17 @@ function askOrTell(info: boolean): void {
   const { copies, failed } = freezeMedia([...images, ...videoPaths]);
   for (const f of failed) console.error(`acr: no copy of ${f.path} (${f.error}): keep that file until the question is closed`);
   // Badis only gets a picture or video that was looked at: the copy is what is checked, it is what he opens.
+  // Every question shows on his phone with its media, also one asked to Jarvis or Friday.
   const looks: Look[] = [];
-  if (v.badis) {
-    const unseen: string[] = [];
-    for (const p of new Set([...images, ...videoPaths])) {
-      const look = signedLook(sha256(copies[p] ?? p), now());
-      if (look) looks.push(look);
-      else unseen.push(p);
-    }
-    if (unseen.length) {
-      discardCopies(copies);
-      fail(refusal(unseen));
-    }
+  const unseen: string[] = [];
+  for (const p of new Set([...images, ...videoPaths])) {
+    const look = signedLook(sha256(copies[p] ?? p), now());
+    if (look) looks.push(look);
+    else unseen.push(p);
+  }
+  if (unseen.length) {
+    discardCopies(copies);
+    fail(refusal(unseen));
   }
   let a: Approval;
   try {
@@ -2144,7 +2143,8 @@ function askOrTell(info: boolean): void {
           images,
           videos,
           copies,
-          detail: [detail, lookNote(looks)].filter(Boolean).join("\n\n"),
+          detail,
+          note: lookNote(looks),
           project: projectOf(cwd, loadOrchestrators()),
           terminal,
           parent: launch?.parent,

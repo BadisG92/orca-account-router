@@ -123,6 +123,7 @@ export function newApproval(
     videos?: VideoInfo[];
     copies?: Record<string, string>;
     detail?: string;
+    note?: string; // added by acr after the detail, outside its limit (what was looked at)
     project: string;
     terminal: string;
     parent?: string;
@@ -164,7 +165,7 @@ export function newApproval(
     ...(images.length ? { images } : {}),
     ...(videos.length ? { videos } : {}),
     ...(Object.keys(input.copies ?? {}).length ? { copies: input.copies } : {}),
-    ...(detail ? { detail } : {}),
+    ...(detail || input.note ? { detail: [detail, input.note].filter(Boolean).join("\n\n") } : {}),
     ...(input.info ? { kind: "info" as const, status: "unread" as const } : { status: "pending" as const }),
     delivered: !!input.forBadis,
   };

@@ -51,8 +51,13 @@ before(() => {
 });
 
 test("a picture nobody looked at is refused, with the commands to run; nothing is recorded", () => {
-  for (const cmd of ["ask", "tell"]) {
-    const r = acr(cmd, "Ce rendu te va ?", "--badis", "--image", img);
+  for (const [cmd, to] of [
+    ["ask", "--badis"],
+    ["tell", "--badis"],
+    ["ask", "--critical"],
+    ["ask", "--detail=x"], // to Jarvis: shown on the phone all the same
+  ]) {
+    const r = acr(cmd, "Ce rendu te va ?", to, "--image", img);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /pas encore regardé : nib\.png/);
     assert.match(r.stderr, /acr look ".*nib\.png" --ref/);
@@ -67,12 +72,12 @@ test("once every sheet was opened it goes, and Badis reads what was compared and
   const left = { ...form(codes), defects: "main gauche floue" };
   assert.throws(() => signLook(l.id, left, NOW), /il reste des défauts : corrige/);
   signLook(l.id, { ...left, reason: "ébauche" }, NOW);
-  const r = acr("ask", "Ce rendu te va ?", "--badis", "--image", img, "--detail", "Contexte.");
+  const r = acr("ask", "Ce rendu te va ?", "--badis", "--image", img, "--detail", `Contexte.${"x".repeat(5980)}`);
   assert.equal(r.status, 0, r.stderr);
   const a = loadApprovals().find((x) => x.id === r.stdout.trim());
   assert.match(
     a?.detail ?? "",
-    /^Contexte\.\n\n\*\*Contrôle avant envoi\*\* \(nib\.png\) : comparé à ref\.png .* défauts restants : main gauche floue \(montré quand même : ébauche\)\.$/,
+    /^Contexte\.x+\n\n\*\*Contrôle avant envoi\*\* \(nib\.png\) : comparé à ref\.png .* défauts restants : main gauche floue \(montré quand même : ébauche\)\.$/,
   );
 });
 
@@ -107,6 +112,29 @@ test("odd sizes and tiny pictures make sheets too", () => {
     ffmpeg("-f", "lavfi", "-i", `testsrc=s=${size}`, "-frames:v", "1", "-pix_fmt", "yuvj420p", odd);
     assert.equal(look([odd], []).l.sheets.length, n, size);
   }
+});
+
+test("a sound longer than the picture, one picture a second, a photo turned by its EXIF", () => {
+  const voice = join(TMP, "voice.mp4");
+  ffmpeg("-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=2", "-f", "lavfi", "-i", "sine=d=4", "-pix_fmt", "yuv420p", voice);
+  const slow = join(TMP, "slow.mp4");
+  ffmpeg("-f", "lavfi", "-i", "testsrc=s=320x180:r=1:d=3", "-pix_fmt", "yuv420p", slow);
+  for (const f of [voice, slow]) assert.ok(look([f]).l.sheets.length >= 4, f);
+  // JPEG with an EXIF block holding only Orientation = 6 (turned a quarter).
+  const flatJpg = join(TMP, "flat.jpg");
+  ffmpeg("-f", "lavfi", "-i", "testsrc=s=1600x1000", "-frames:v", "1", "-pix_fmt", "yuvj420p", flatJpg);
+  const exif = Buffer.from("ffe1002245786966000049492a000800000001001201030001000000060000000000" + "0000", "hex");
+  const turned = join(TMP, "turned.jpg");
+  const jpg = readFileSync(flatJpg);
+  writeFileSync(turned, Buffer.concat([jpg.subarray(0, 2), exif, jpg.subarray(2)]));
+  const sheet = look([turned], []).l.sheets[0].path;
+  const [w, h] = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", sheet], {
+    encoding: "utf8",
+  })
+    .trim()
+    .split(",")
+    .map(Number);
+  assert.ok(h > w, `${w}x${h}`);
 });
 
 test("the command says what to open, and wants a reference or a reason", () => {
