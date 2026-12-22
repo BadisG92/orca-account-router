@@ -15,6 +15,7 @@ after(() => rmSync(TMP, { recursive: true, force: true }));
 
 const { APPROVALS_FILE, loadApprovals } = await import("../src/approvals.ts");
 const { brokenMedia, COPY_TTL, freezeMedia, openPath, QUESTION_MEDIA, sweepCopies } = await import("../src/question-media.ts");
+const { saveLook, sha256 } = await import("../src/look.ts");
 const { buildSnapshot } = await import("../src/snapshot.ts");
 const { MEDIA_FILE, refreshMedia } = await import("../src/media-refresh.ts");
 
@@ -41,8 +42,17 @@ function acr(...args: string[]) {
   });
 }
 
+/** These files were looked at (look.test.ts covers the look itself). */
+function looked(...paths: string[]) {
+  const files = paths.map((path) => ({ path, sha256: sha256(path) }));
+  const at = Math.floor(Date.now() / 1000);
+  const signed = { at, by: "t", compared: "tout", defects: "aucun" };
+  saveLook({ id: "l-00000a", at, files, refs: [], noRef: "test", sheets: [], tries: 0, signed });
+}
+
 /** Ask Badis with these flags; the recorded question and what was printed on stderr. */
 function ask(...flags: string[]): { a: Approval; stderr: string } {
+  looked(...flags.filter((f) => f.startsWith("/")));
   const r = acr("ask", "Ce rendu ?", "--badis", ...flags);
   assert.equal(r.status, 0, r.stderr);
   const a = loadApprovals().find((x) => x.id === r.stdout.trim());
@@ -121,6 +131,7 @@ test("copy failure: a copy that stops half-way leaves nothing behind", () => {
 test("a refused question leaves no copy", () => {
   const img = join(WORK, "board.png");
   writeFileSync(img, PNG);
+  looked(img);
   const r = acr("ask", "Ce rendu ?", "--badis", ...Array(5).fill(["--image", img]).flat());
   assert.match(r.stderr, /at most 4 images/);
   assert.deepEqual(readdirSync(QUESTION_MEDIA), []);

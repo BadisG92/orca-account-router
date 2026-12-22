@@ -1063,7 +1063,6 @@ function linkMissing(fromDir: string, toDir: string, skip: (name: string) => boo
     const target = join(toDir, name);
     try {
       lstatSync(target);
-      continue; // already there (a link, or the account's own file)
     } catch {
       symlinkSync(join(fromDir, name), target);
       linked.push(name);
