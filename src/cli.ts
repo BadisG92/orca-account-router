@@ -56,7 +56,7 @@ import {
 import { accountBurns, burnAlertText, mechanicalModel } from "./burn.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
-import { freezeBlocks, loadFreeze, saveFreeze } from "./freeze.ts";
+import { forceAllowed, freezeBlocks, loadFreeze, saveFreeze } from "./freeze.ts";
 import {
   checkGeminiStartup,
   checkGeminiTerminalQuotaErrors,
@@ -430,6 +430,10 @@ function cmdLaunch(headless: boolean): void {
     v.account as string | undefined,
   );
   if (!frozen.ok) fail(`refused: ${frozen.reason}`);
+  if (v.force) {
+    const force = forceAllowed(process.env, v.approved as string | undefined, loadApprovals());
+    if (!force.ok) fail(`refused: ${force.reason}`);
+  }
   const task = (v.task as string) ?? fail("--task is required (a short title)");
   const prompt = promptText();
   // Admission: no new agent while the Mac is saturated (admission.ts). A replay from the queue was

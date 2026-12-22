@@ -32,6 +32,32 @@ export function saveFreeze(f: Freeze | undefined, file = FREEZE_FILE): void {
 
 const YES = /^\s*(oui|yes|ok|lance|go)\b/i;
 
+/** Did Badis himself answer "oui" to the question cited with --approved? */
+export function badisSaidYes(approved: string | undefined, approvals: Approval[]): boolean {
+  return Boolean(
+    approved && approvals.some((x) => x.id === approved && x.status === "answered" && x.by === "badis" && YES.test(x.answer ?? "")),
+  );
+}
+
+/**
+ * --force (start although the Mac is saturated) is Badis's: refused to anything launched by acr
+ * (ACR_ROLE) or running inside a Claude Code session (CLAUDECODE, which covers Jarvis's home
+ * terminal), unless it cites a question he answered "oui". A plain shell is Badis. Like roles.ts,
+ * this prevents accidents, not a determined agent.
+ */
+export function forceAllowed(
+  env: Record<string, string | undefined>,
+  approved: string | undefined,
+  approvals: Approval[],
+): { ok: true } | { ok: false; reason: string } {
+  if ((!env.ACR_ROLE && !env.CLAUDECODE) || badisSaidYes(approved, approvals)) return { ok: true };
+  return {
+    ok: false,
+    reason:
+      '--force is reserved to Badis. Launch without it: the agent is queued and starts by itself when the Mac has room. If Badis asked for it, cite his answer with --approved <q-id> (a question he answered "oui").',
+  };
+}
+
 export function freezeBlocks(
   f: Freeze | undefined,
   project: string,
@@ -44,9 +70,7 @@ export function freezeBlocks(
   if (!f || provider !== "claude") return { ok: true };
   const name = project.replace(/\/+$/, "").split("/").pop() ?? project;
   const projectAllowed = f.allow.includes(name);
-  const badisApproved = Boolean(
-    approved && approvals.some((x) => x.id === approved && x.status === "answered" && x.by === "badis" && YES.test(x.answer ?? "")),
-  );
+  const badisApproved = badisSaidYes(approved, approvals);
   if (!projectAllowed && !badisApproved) {
     const end = new Date(f.until * 1000).toLocaleString("fr-FR", { weekday: "short", hour: "2-digit", minute: "2-digit" });
     return {
