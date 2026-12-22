@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { effectivePct } from "../src/pick.ts";
-import { mergeReadings, readUsage } from "../src/store.ts";
+import { manualResetAt, mergeReadings, readUsage } from "../src/store.ts";
 
 // 2026-12-10: a `claude -p` automation on the support account reported no 5-hour window and
 // overwrote the 17 % an agent's session had reported: support showed « 5h None% ».
@@ -75,4 +75,18 @@ test("readUsage: an idle session's redrawn reading dates from when its figures l
   // Figures that differ from the key file (it lags): the redraw time is kept.
   writeFileSync(`${snap}.${sid}.last`, JSON.stringify({ seven_day: { used_percentage: 38, resets_at: 2_000_000_000 } }));
   assert.equal(readUsage(dir, 1_900_000_100)?.ts, 1_900_000_000);
+});
+
+test("manualResetAt: a big weekly drop with the same reset date is a used reset, small or old ones are not", () => {
+  const seven = (pct: number, resets_at = 9_000_000) => ({ used_percentage: pct, resets_at });
+  const week = (ts: number, pct: number, resets_at?: number) => ({
+    ts,
+    rate_limits: { five_hour: { used_percentage: 0, resets_at: ts + 600 }, seven_day: seven(pct, resets_at) },
+  });
+  assert.equal(manualResetAt([week(100, 97), week(200, 100), week(300, 0)]), 300);
+  assert.equal(manualResetAt([week(300, 0), week(200, 100), week(400, 3)]), 300); // whatever the order in the file
+  assert.equal(manualResetAt([week(100, 40), week(200, 38), week(300, 41)]), undefined); // answers out of order
+  assert.equal(manualResetAt([week(100, 100), week(200, 0, 9_600_000)]), undefined); // the usual weekly reset
+  assert.equal(manualResetAt([week(100, 30), { ts: 200, rate_limits: { seven_day: seven(14) } }]), undefined); // an idle session whose 5-hour window ended
+  assert.equal(manualResetAt([]), undefined);
 });
