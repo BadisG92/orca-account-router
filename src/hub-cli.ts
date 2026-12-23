@@ -79,7 +79,7 @@ import { readCache as readLimitsCache } from "./limits.ts";
 import { mediaIndex } from "./media-refresh.ts";
 import { loadOrchestrators, saveOrchestrators } from "./orchestrator.ts";
 import { currentSnapshot } from "./snapshot.ts";
-import { DATA, ensureData, HOME, loadConfig, readSessions, writeAtomic } from "./store.ts";
+import { DATA, ensureData, HOME, loadConfig, readSessionLog, readSessions, writeAtomic } from "./store.ts";
 import { activityLine, lastMessages, type Pending, pendingDialog } from "./transcript.ts";
 
 const run = promisify(execFile);
@@ -234,10 +234,12 @@ async function countFable(accounts: { id: string; sevenReset: number | null }[])
       seen.set(o.sessionId, [...(seen.get(o.sessionId) ?? []), { account: o.account, first: o.startedAt, last: now }]);
   }
   const from = Math.min(...weekStart.values());
-  // So do the agents acr launched: their transcript is found from their brief.
-  for (const x of readSessions()) {
+  // So do the agents acr launched: their transcript is found from their brief (written at launch).
+  // A moved agent counts on each account from its move on, hence the whole log.
+  const launchedAt = new Map(readSessions().map((x) => [x.id, x.ts]));
+  for (const x of readSessionLog()) {
     if (x.ts < from || x.mode !== "terminal" || x.provider === "gemini") continue;
-    const f = safe(() => agentTranscript(x), undefined);
+    const f = safe(() => agentTranscript({ ...x, ts: launchedAt.get(x.id) ?? x.ts }), undefined);
     if (!f) continue;
     const sid = basename(f, ".jsonl");
     const last = safe(() => statSync(f).mtimeMs / 1000, now);

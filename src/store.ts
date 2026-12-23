@@ -206,8 +206,23 @@ export function readJsonl<T>(file: string): T[] {
   return out;
 }
 
-export function readSessions(): Session[] {
-  return readJsonl<Session>(SESSIONS_FILE);
+/** Every line of the log, moves included: which account an agent was on, and since when. */
+export function readSessionLog(file = SESSIONS_FILE): Session[] {
+  return readJsonl<Session>(file);
+}
+
+/**
+ * One session per id. An agent moved to another account gets a second line in the log: the newest
+ * line wins (its account, reason, terminal), at the place and start time of the first one, because
+ * the agent's transcript is found by when it was launched.
+ */
+export function readSessions(file = SESSIONS_FILE): Session[] {
+  const byId = new Map<string, Session>();
+  for (const s of readSessionLog(file)) {
+    const first = byId.get(s.id);
+    byId.set(s.id, first ? { ...s, ts: first.ts } : s);
+  }
+  return [...byId.values()];
 }
 
 export function logSession(s: Session): void {
