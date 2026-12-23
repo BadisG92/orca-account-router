@@ -9,6 +9,7 @@ Phase 2 + 3 built and verified (2026-12-08): CLI, launch via Orca terminals, hea
 
 ## Règles de Badis (à respecter, relues à chaque démarrage)
 Chaque nouvelle règle de Badis s'écrit ici le jour même, avant toute autre chose (consigne Jarvis, 2026-12-18). Détail technique des exceptions : « Non-negotiable constraints » ci-dessous.
+Quand deux règles de Badis se contredisent, sa décision la plus récente reste et l'ancienne est retirée ; si rien ne dit laquelle est la plus récente, lui poser la question à part. Exception : mots de passe tapés par Friday, la plus stricte reste (« jamais »). (2026-12-23, q-57d2dc)
 
 Architecture et sécurité
 - Utiliser Claude Code officiel, non modifié ; acr choisit seulement le compte avant le lancement. (2026-12-08, validation de l'architecture)
