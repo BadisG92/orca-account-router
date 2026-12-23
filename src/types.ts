@@ -81,6 +81,7 @@ export interface Session {
   // Agent moved to `account` because its account was full (move.ts): the account it left, and the
   // Claude Code session it goes on in (a fork: the original conversation stays as it was).
   movedFrom?: string;
+  movedAt?: number; // when (epoch seconds): `ts` stays the launch time once the log is read (readSessions)
   claudeSession?: string;
 }
 

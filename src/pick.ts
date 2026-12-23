@@ -29,6 +29,11 @@ export const WEEK_MARGIN: Record<Size, number> = { s: 2, m: 5, l: 10 };
 // 2026-12-22/23: 1.5 to 3.5 on Opus). Counts when the readings do not show its use yet.
 export const AGENT_PACE = 2;
 
+/** Weight of a model given by alias or full id ("fable", "claude-fable-5-2"). */
+function modelWeight(model: string): number {
+  return Object.entries(MODEL_WEIGHT).find(([name]) => model.toLowerCase().includes(name))?.[1] ?? 1;
+}
+
 /** Usage of a window right now: once its reset time has passed, the window is back to 0 %. */
 export function effectivePct(w: Window | undefined, now: number): number {
   if (!w) return 0; // never used on this Mac: assume a fresh window
@@ -69,7 +74,7 @@ interface Headroom {
 }
 
 export function headroom(s: AccountState, cfg: Config, size: Size, now: number, model = "any"): Headroom {
-  const w = MODEL_WEIGHT[model] ?? 1;
+  const w = modelWeight(model);
   const pending5 = s.inFlight.reduce((sum, z) => sum + COST_5H[z], 0);
   const pending7 = s.inFlight.reduce((sum, z) => sum + COST_7D[z], 0);
   const fiveUsed = effectivePct(s.usage?.fiveHour, now) + pending5;
@@ -187,7 +192,7 @@ export function pick(cfg: Config, accountStates: AccountState[], req: PickReques
       .sort((a, b) => b.h.five - a.h.five || b.h.seven - a.h.seven);
 
   const all = usable(workers).map((x) => ({ ...x, week: weeklyResetAt(x.s, now), five: fiveHourResetAt(x.s, now) }));
-  const margin = WEEK_MARGIN[req.size] * (MODEL_WEIGHT[req.model] ?? 1);
+  const margin = WEEK_MARGIN[req.size] * modelWeight(req.model);
   const roomy = all.filter((x) => x.h.seven >= margin);
   // An unknown 5-hour window (no reading: mergeReadings keeps the last one while inside its window)
   // counts as 0 % but ranks after every account with a known reading.

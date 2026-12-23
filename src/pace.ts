@@ -4,6 +4,7 @@
 
 import { join } from "node:path";
 import { knownTerminals } from "./facts.ts";
+import { effectivePct } from "./pick.ts";
 import { readAgentStates } from "./snapshot.ts";
 import { DATA, readJsonl } from "./store.ts";
 import type { AccountState, Session } from "./types.ts";
@@ -15,11 +16,17 @@ export interface Reading {
 
 const MIN_SPAN = 600; // under 10 minutes of readings, a rise says nothing
 
+const RESET_DROP = 5; // smaller drops are readings out of order
+
 /**
  * Points of the 5-hour window used per hour (pure): the faster of the last half hour and the last
  * hour, so that a burst of launches shows quickly. A drop is a reset, never negative use.
+ * `sinceReset`: only what came after the last reset counts (no agent at work any more: the pace that
+ * filled the previous window says nothing about the new one).
  */
-export function fiveHourRate(readings: Reading[], now: number): number {
+export function fiveHourRate(all: Reading[], now: number, sinceReset = false): number {
+  const reset = sinceReset ? all.findLastIndex((r, i) => i > 0 && (all[i - 1].pct ?? 0) - (r.pct ?? 100) >= RESET_DROP) : -1;
+  const readings = all.slice(Math.max(0, reset));
   const over = (span: number): number => {
     const pts = readings
       .filter((p): p is { ts: number; pct: number } => p.pct !== null && p.ts >= now - span && p.ts <= now)
@@ -48,7 +55,7 @@ export function workingAgents(
   const out: Record<string, number> = {};
   for (const s of sessions) {
     if (s.provider === "gemini" || s.mode !== "terminal" || !s.terminal || s.ts < now - 48 * 3600) continue;
-    const recent = s.ts > now - 600;
+    const recent = (s.movedAt ?? s.ts) > now - 600;
     if (live && !live.has(s.terminal) && !recent) continue;
     const state = states[s.id]?.state ?? (recent ? "working" : undefined);
     if (state === "working") out[s.account] = (out[s.account] ?? 0) + 1;
@@ -68,7 +75,8 @@ export function withLoads(states: AccountState[], sessions: Session[], now: numb
     const readings: Reading[] = samples.map((x) => ({ ts: x.ts, pct: x.u[id]?.[0] ?? null }));
     // The history is 5 minutes behind at most: end it on the current reading.
     const five = s.usage?.fiveHour;
-    if (five && five.resetsAt > now) readings.push({ ts: now, pct: five.usedPct });
-    return { ...s, load: { agents: agents[id] ?? 0, perHour: fiveHourRate(readings, now) } };
+    if (five) readings.push({ ts: now, pct: effectivePct(five, now) });
+    const working = agents[id] ?? 0;
+    return { ...s, load: { agents: working, perHour: fiveHourRate(readings, now, working === 0) } };
   });
 }

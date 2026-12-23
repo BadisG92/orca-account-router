@@ -16,6 +16,10 @@ test("rise per hour: the faster of the last half hour and the last hour, resets 
   assert.equal(fiveHourRate(readings(10, 90), NOW), 0, "5 minutes of readings say nothing");
   assert.equal(fiveHourRate(readings(null, null, null), NOW), 0);
   assert.equal(fiveHourRate([], NOW), 0);
+  // No agent at work any more: the pace that filled the window before its reset does not count.
+  const filled = readings(60, 70, 80, 90, 100, 0, 0, 0, 1);
+  assert.ok(fiveHourRate(filled, NOW) > 60);
+  assert.equal(Math.round(fiveHourRate(filled, NOW, true)), 4);
 });
 
 test("agents at work: live terminal and state « working »; a launch of the last 10 minutes counts at once", () => {

@@ -40,9 +40,16 @@ export function newSessionId(): string {
   return `${stamp}-${randomBytes(3).toString("hex")}`;
 }
 
+/** Longer than any wait acr asks Orca for (60 s): a frozen Orca must not hold a caller (and its lock) for ever. */
+const ORCA_TIMEOUT_MS = 90_000;
+
 /** Run Orca's CLI and return the parsed `result` of its JSON output. */
 export function orca(args: string[], timeoutMs?: number): any {
-  const out = execFileSync("orca", [...args, "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
+  const out = execFileSync("orca", [...args, "--json"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: timeoutMs ?? ORCA_TIMEOUT_MS,
+  });
   const parsed = JSON.parse(out);
   if (parsed.ok === false) throw new Error(`orca ${args[0]} ${args[1] ?? ""}: ${JSON.stringify(parsed.error ?? parsed)}`);
   return parsed.result;
@@ -79,14 +86,17 @@ function workerClaude(a: Account, model: string, effort?: Effort, settingsFile?:
  * launched: same folder, model, effort, hooks and system prompt. `--fork-session`: it goes on in a
  * new conversation (`to`), the original (`from`) stays untouched. The account dialog is turned off
  * with Claude Code's documented variable, as for orchestrators: only call this with Badis's
- * permission recorded (autoMoveAllowed).
+ * permission recorded (autoMoveAllowed). Without `to` (a failed move): the original conversation
+ * itself, on its own account, where no dialog has to be turned off.
  */
 export function resumeCommand(
   a: Account,
-  opts: { cwd: string; model: string; effort?: Effort; settingsFile: string; review: boolean; from: string; to: string },
+  opts: { cwd: string; model: string; effort?: Effort; settingsFile: string; review: boolean; from: string; to?: string },
 ): string {
   const claude = workerClaude(a, opts.model, opts.effort, opts.settingsFile, opts.review);
-  return `clear; cd ${shq(opts.cwd)} && ${CHILD_ENV} ${NO_ACCOUNT_DIALOG} ${claude} --resume ${shq(opts.from)} --fork-session --session-id ${shq(opts.to)}`;
+  const start = `clear; cd ${shq(opts.cwd)} && ${CHILD_ENV}`;
+  if (!opts.to) return `${start} ${claude} --resume ${shq(opts.from)}`;
+  return `${start} ${NO_ACCOUNT_DIALOG} ${claude} --resume ${shq(opts.from)} --fork-session --session-id ${shq(opts.to)}`;
 }
 
 const ACR_BIN = join(import.meta.dirname, "..", "bin", "acr");

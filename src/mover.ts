@@ -32,10 +32,18 @@ export interface MoverDeps {
   stop(pid: number): boolean;
   /** Type the resume command in the agent's terminal and answer its usual start screens. */
   resume(s: Session, to: Account, at: Running, conversation: string): { outcome: StartupOutcome; why?: string };
+  /** Is any Claude Code of this agent still there, on whatever account? */
+  alive(s: Session): boolean;
+  /** After a failed move, with no Claude Code left: the original conversation again, on its own account. */
+  restore(s: Session, from: Account, at: Running): boolean;
+  /** Hold back what others type in its terminal while Claude Code is not there to read it. */
+  hold(s: Session, on: boolean): void;
   /** Type a line to the agent; false when the screen never shows it. */
   say(s: Session, text: string): boolean;
   /** Record the session on its new account. */
   log(s: Session): void;
+  /** Remember that the move failed for this limit (MoveFacts.failed). */
+  failed(s: Session, limit: string): void;
   state(id: string, state: string): void;
   /** Tell the agent's orchestrator, once per `event`. */
   tell(s: Session, event: string, text: string): void;
@@ -85,11 +93,21 @@ export function moveAgent(session: Session, d: MoverDeps, to?: string): MoveResu
   const again = moveDecision({ ...d.facts(session, target.id), session: s }, d.config(), d.now(), d.home);
   if (again.action !== "move") return settle(again);
 
+  // Never leave the agent switched off: it would have gone on by itself at the reset.
   const fail = (why: string): MoveResult => {
+    let restored = false;
+    try {
+      restored = !d.alive(s) && d.restore(s, from, at);
+    } catch {
+      // Orca does not answer: said below
+    }
+    if (restored || d.alive(s)) d.hold(s, false);
+    d.failed(s, event);
     d.state(s.id, "blocked");
-    d.tell(s, `fail:${event}`, failedNote(s, target.id, why, at.conversation));
+    d.tell(s, `fail:${event}`, failedNote(s, target.id, why, at.conversation, restored));
     return result("failed", why, target.id);
   };
+  d.hold(s, true);
   if (!d.stop(at.pid)) return fail("son Claude Code ne s'est pas arrêté");
   const conversation = randomUUID();
   let started: ReturnType<MoverDeps["resume"]>;
@@ -98,7 +116,8 @@ export function moveAgent(session: Session, d: MoverDeps, to?: string): MoveResu
   } catch (e) {
     return fail(`Orca n'a pas relancé la conversation (${(e as Error).message.split("\n")[0].slice(0, 120)})`);
   }
-  if (started.outcome !== "ready" && started.outcome !== "trusted")
+  // A timeout is a slow start as often as a failure: the proof below decides.
+  if (started.outcome === "blocked" || started.outcome === "needs-owner")
     return fail(`écran inattendu au redémarrage (${started.why ?? started.outcome})`);
   // Proof that it runs on the new account, in the new conversation: Claude Code's own file there.
   let up: Running | undefined;
@@ -111,6 +130,7 @@ export function moveAgent(session: Session, d: MoverDeps, to?: string): MoveResu
   const moved: Session = {
     ...s,
     ts: d.now(),
+    movedAt: d.now(),
     account: target.id,
     reason: `moved from ${from.id} (${f.limit?.kind === "week" ? "weekly" : "5 h"} limit): ${decision.reason}`,
     movedFrom: from.id,
@@ -118,6 +138,7 @@ export function moveAgent(session: Session, d: MoverDeps, to?: string): MoveResu
   };
   d.log(moved);
   const resumed = d.say(moved, RESUME_TEXT);
+  d.hold(s, false);
   d.state(s.id, resumed ? "working" : "waiting");
   d.tell(moved, `moved:${event}`, movedNote(s, from.id, target.id, resumed));
   return result("moved", resumed ? decision.reason : "ligne de reprise non confirmée", target.id);

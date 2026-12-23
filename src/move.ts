@@ -79,6 +79,7 @@ export interface MoveFacts {
   request: Pick<PickRequest, "modelFull" | "modelWeek">;
   allowed: boolean; // autoMoveAllowed
   to?: string; // account asked for by hand
+  failed?: string; // the limit (its uuid) an earlier move of this agent failed on
 }
 
 /**
@@ -97,14 +98,17 @@ export function moveDecision(f: MoveFacts, cfg: Config, now: number, home: strin
   if (s.provider === "gemini" || s.mode !== "terminal" || !s.terminal) return leave("pas un agent Claude dans un terminal");
   if (!f.limit) return leave("pas arrêté par la limite de son compte");
   if (f.limit.at <= lastMoveAt(f.log, s.id)) return leave("déjà déplacé pour cette limite");
-  if (!f.screen.some((l) => l.trim())) return leave("écran illisible");
   if (turnRunningOnScreen(f.screen) || f.status === "busy") return leave("il travaille");
-  if (dialogShown(f.screen.join("\n"))) return leave("une question attend à l'écran");
+  // Once per limit: a move that fails would fail again every 5 minutes. By hand, it can be tried again.
+  if (!f.to && f.failed && f.failed === f.limit.uuid) return leave("déplacement déjà raté pour cette limite");
   const from = cfg.accounts.find((a) => a.id === s.account);
   if (!from) return stay(`compte ${s.account} inconnu`);
   const resetsAt = f.limit.resetsAt ?? resetOf(f.states, s.account, f.limit.kind);
   if (!resetsAt) return stay("heure de remise à zéro inconnue");
   if (resetsAt <= now) return leave("la limite est déjà remise à zéro");
+  // Blocked for sure from here on: whatever keeps it there is said (its « bloqué » notice was left to us).
+  if (!f.screen.some((l) => l.trim())) return stay("son écran est illisible");
+  if (dialogShown(f.screen.join("\n"))) return stay("une question attend à son écran");
   if (resetsAt - now <= RESET_SOON) return stay("la remise à zéro est dans moins de 15 min");
   if (f.background || f.status === "shell" || backgroundOnScreen(f.screen) || f.screen.some((l) => BACKGROUND_FOOTER.test(l)))
     return stay("une commande tourne encore en arrière-plan et serait coupée");
@@ -159,8 +163,12 @@ export function stayNote(s: Session, limit: AccountLimit, resetsAt: number | und
 }
 
 /** The one line the orchestrator gets when a move stopped halfway. */
-export const failedNote = (s: Session, to: string, why: string, conversation: string): string =>
-  `[acr] L'agent « ${s.task} » n'a pas pu passer de ${s.account} à ${to} : ${why}. Il est arrêté, sa conversation est intacte (${conversation}) : regarde son terminal ${s.terminal} et relance-le.`;
+export const failedNote = (s: Session, to: string, why: string, conversation: string, restored: boolean): string =>
+  `[acr] L'agent « ${s.task} » n'a pas pu passer de ${s.account} à ${to} : ${why}. ${
+    restored
+      ? `Remis sur ${s.account}, il attend la remise à zéro : écris-lui alors de continuer.`
+      : `Sa conversation est intacte (${conversation}) : regarde son terminal ${s.terminal} et relance-le.`
+  }`;
 
 /** What the agent reads when it wakes up on its new account. */
 export const RESUME_TEXT =

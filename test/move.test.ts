@@ -105,11 +105,20 @@ test("nothing is done nor said for an agent that is not blocked, or at work", ()
   isLeave(decide({ limit: undefined }), /pas arrêté/);
   isLeave(decide({ screen: [...screen("limit-idle"), "  ⏵⏵ bypass permissions on · esc to interrupt"] }), /travaille/);
   isLeave(decide({ status: "busy" }), /travaille/);
-  isLeave(decide({ screen: [] }), /illisible/);
-  isLeave(decide({ screen: [" Do you want to proceed?", " ❯ 1. Yes", "   2. No"] }), /question/);
   isLeave(decide({ limit: { ...limit, resetsAt: NOW - 1 } }), /déjà remise à zéro/);
   isLeave(decide({ log: [session, moved(30)] }), /déjà déplacé pour cette limite/);
   isLeave(decide({ session: { ...session, provider: "gemini" } }), /pas un agent Claude/);
+});
+
+test("blocked, but its screen is unreadable or asks something: said, never silent", () => {
+  isStay(decide({ screen: [] }), /illisible/);
+  isStay(decide({ screen: [" Do you want to proceed?", " ❯ 1. Yes", "   2. No"] }), /question/);
+});
+
+test("a move that failed is not tried again for the same limit, except by hand", () => {
+  isLeave(decide({ failed: limit.uuid }), /déjà raté/);
+  assert.equal(decide({ failed: limit.uuid, to: "ink" }).action, "move");
+  assert.equal(decide({ failed: "an older limit" }).action, "move");
 });
 
 test("a reset within 15 minutes is waited for", () => {
@@ -199,6 +208,9 @@ test("resume command: a fork in the same folder, own hooks, no account dialog", 
     /ACR_ROLE=worker CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 CLAUDE_CONFIG_DIR='\/p\/badis' claude --model 'opus' --effort 'high' --settings '\/h\/a.json'/,
   );
   assert.match(c, /--resume 'old' --fork-session --session-id 'new'$/);
+  const back = resumeCommand(hub, { cwd: "/w", model: "opus", settingsFile: "/h/a.json", review: false, from: "old" });
+  assert.match(back, /--resume 'old'$/);
+  assert.doesNotMatch(back, /DISABLE_ACCOUNT_DIALOG|fork/);
 });
 
 test("the account dialogs, if they ever show, are never answered", () => {
@@ -232,6 +244,10 @@ function fake(over: Partial<MoverDeps> = {}, f: Partial<AgentFacts> = {}) {
       conversation = c;
       return { outcome: "ready" };
     },
+    alive: () => false,
+    restore: (_s, a) => !!calls.push(`restore ${a.id}`),
+    hold: (_s, on) => void calls.push(on ? "hold" : "release"),
+    failed: (_s, l) => void calls.push(`failed ${l}`),
     say: () => !!calls.push("say"),
     log: (s) => {
       logged.push(s);
@@ -248,7 +264,7 @@ test("a move: stop, resume, log once it runs there, tell the agent, one line to 
   const t = fake();
   const r = moveAgent(session, t.d);
   assert.equal(r.outcome, "moved");
-  assert.deepEqual(t.calls, ["stop 7", `resume ${r.to}`, `log ${r.to}`, "say", "state working"]);
+  assert.deepEqual(t.calls, ["hold", "stop 7", `resume ${r.to}`, `log ${r.to}`, "say", "release", "state working"]);
   assert.equal(t.told.length, 1);
   assert.match(t.told[0], new RegExp(`passé de hub à ${r.to} .*reprend seul`));
   assert.equal(t.logged[0].movedFrom, "hub");
@@ -277,9 +293,8 @@ test("a turn started, or a permission withdrawn, between the decision and the st
 
 test("a move that stops halfway is reported, blocked, and never logged as moved", () => {
   const cases: [Partial<MoverDeps>, RegExp][] = [
-    [{ stop: () => false }, /ne s'est pas arrêté/],
     [{ resume: () => ({ outcome: "blocked", why: "unknown dialog" }) }, /écran inattendu.*unknown dialog/],
-    [{ resume: () => ({ outcome: "timeout" }) }, /écran inattendu/],
+    [{ resume: () => ({ outcome: "timeout" }) }, /rien ne prouve/],
     [{ resume: () => ({ outcome: "ready" }) }, /rien ne prouve/], // up, but not in the new conversation
     [
       {
@@ -297,8 +312,27 @@ test("a move that stops halfway is reported, blocked, and never logged as moved"
     assert.ok(t.calls.includes("state blocked"));
     assert.equal(t.told.length, 1);
     assert.match(t.told[0], why);
-    assert.match(t.told[0], /conversation est intacte \(old\)/);
+    assert.match(t.told[0], /Remis sur hub/);
+    assert.deepEqual(t.calls.slice(-4), ["restore hub", "release", "failed err-1", "state blocked"]);
   }
+});
+
+test("a failed move restores nothing over a Claude Code still there, and keeps the shell closed when it cannot restore", () => {
+  const stuck = fake({ stop: () => false, alive: () => true });
+  assert.equal(moveAgent(session, stuck.d).outcome, "failed");
+  assert.ok(!stuck.calls.includes("restore hub") && stuck.calls.includes("release"));
+  assert.match(stuck.told[0], /ne s'est pas arrêté.*conversation est intacte \(old\)/);
+  const lost = fake({ resume: () => ({ outcome: "blocked" }), restore: () => false });
+  assert.equal(moveAgent(session, lost.d).outcome, "failed");
+  assert.ok(!lost.calls.includes("release"));
+  assert.match(lost.told[0], /relance-le/);
+});
+
+test("a slow start that ends up running on the new account is a move, not a failure", () => {
+  const t = fake();
+  const resume = t.d.resume;
+  t.d.resume = (...a) => ({ ...resume(...a), outcome: "timeout" });
+  assert.equal(moveAgent(session, t.d).outcome, "moved");
 });
 
 test("a resume line that never shows is said, not hidden", () => {
@@ -379,6 +413,13 @@ test("Orca reports a blocked agent: one line to the orchestrator, no « attend u
     for (let i = 0; i < 100 && existsSync(join(data, "mover.lock")); i++) await new Promise((r) => setTimeout(r, 100));
     acr("move"); // as acr tick does every 5 minutes
     assert.equal(sent().trim().split("\n").length, 1, sent());
+    // While an agent is moved, what others type waits: its terminal is a bare shell.
+    const held = `const { holdTerminal, typeInto } = await import(${JSON.stringify(join(import.meta.dirname, "..", "src", "actions.ts"))});
+      const live = new Set(["term_held"]);
+      holdTerminal("term_held", true); const during = typeInto("term_held", "x", live);
+      holdTerminal("term_held", false); console.log(during, typeInto("term_held", "x", live));`;
+    const typed = spawnSync(process.execPath, ["--input-type=module", "-e", held], { env: { ...env, FAKE_ORCA: bin }, encoding: "utf8" });
+    assert.equal(typed.stdout.trim(), "false true", typed.stderr);
     assert.match(sent(), /^term_parent \[acr\] L'agent « Tâche » est arrêté : limite de 5 h du compte hub/);
     assert.doesNotMatch(sent(), /attend une réponse/);
     // Le Hub (checkedState on agentTranscript): blocked in the old conversation, at work in the new one.

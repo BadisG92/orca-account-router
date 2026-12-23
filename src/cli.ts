@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { applyAnswer, deliverAnswer, typeInto } from "./actions.ts";
+import { applyAnswer, deliverAnswer, holdTerminal, typeInto } from "./actions.ts";
 import {
   admission,
   liveItems,
@@ -125,7 +125,7 @@ import {
 import { hasModelLimit, limitsFor, modelLimitFull } from "./limits.ts";
 import { addEye, condemned, eyePoints, LOOKS, type Look, lookNote, makeLook, refusal, sha256, signedLook, signLook } from "./look.ts";
 import { refreshMediaBehind, refreshMediaOnce } from "./media-refresh.ts";
-import { autoMoveAllowed, limitOnScreen, moveTargets, workerPid } from "./move.ts";
+import { autoMoveAllowed, limitOnScreen, moveTargets, resumeModel, workerPid } from "./move.ts";
 import { type MoveResult, type MoverDeps, moveAgent, type Running } from "./mover.ts";
 import {
   askReminderText,
@@ -187,7 +187,7 @@ import {
   lastTurnEnd,
   modelLimit,
 } from "./transcript.ts";
-import type { AccountState, Effort, Orchestrator, PickRequest, Provider, Session, Size } from "./types.ts";
+import type { Account, AccountState, Effort, Orchestrator, PickRequest, Provider, Session, Size } from "./types.ts";
 import { checkVideo, MAX_VIDEOS, probeVideo } from "./video.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
@@ -1689,6 +1689,21 @@ function moveOne(s: Session, to?: string): MoveResult {
   return r;
 }
 
+const processes = () =>
+  execFileSync("ps", ["-Axww", "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 256 << 20, timeout: 10_000 }).split("\n");
+
+/** The resume command of an agent stopped by the mover: `to` = the new conversation, none = the original. */
+const resumeLine = (s: Session, account: Account, at: Running, to?: string) =>
+  resumeCommand(account, {
+    cwd: at.cwd,
+    model: s.model,
+    effort: s.effort,
+    settingsFile: join(HOOKS_DIR, `${s.id}.json`),
+    review: changesCode(s.model),
+    from: at.conversation,
+    to,
+  });
+
 const moverDeps: MoverDeps = {
   now,
   home: HOME,
@@ -1705,14 +1720,15 @@ const moverDeps: MoverDeps = {
     } catch {
       // unreadable: left alone
     }
-    limit ??= limitOnScreen(screen, now());
+    // Not for a moved agent: its new conversation may not be written yet, and the old notice still shows.
+    if (!s.claudeSession) limit ??= limitOnScreen(screen, now());
     if (!limit) return none;
     const cfg = loadConfig();
     const sessions = readSessions();
     const states = withLoads(accountStates(cfg, sessions), sessions, now());
     const from = cfg.accounts.find((a) => a.id === s.account);
     const model = (file && lastModel(file)) || s.model;
-    const req: PickRequest = { project: s.project, model: s.model, size: s.size };
+    const req: PickRequest = { project: s.project, model: resumeModel(s.model, model), size: s.size };
     const allowed = autoMoveAllowed(cfg, loadApprovals());
     return {
       session: s,
@@ -1726,12 +1742,12 @@ const moverDeps: MoverDeps = {
       request: allowed && from && hasModelLimit(model) ? modelLimitsFor(moveTargets(states, from), req) : {},
       allowed,
       to,
+      failed: readNotified(NOTIFIED)[`${s.id}:move-failed`],
       lastModel: model,
     };
   },
   running: (s, account): Running | undefined => {
-    const ps = execFileSync("ps", ["-Axww", "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 256 << 20 });
-    const pid = workerPid(ps.split("\n"), s.id);
+    const pid = workerPid(processes(), s.id);
     if (!pid) return undefined;
     try {
       const j = JSON.parse(readFileSync(join(account.configDir, "sessions", `${pid}.json`), "utf8"));
@@ -1753,16 +1769,7 @@ const moverDeps: MoverDeps = {
   },
   resume: (s, to, at, conversation) => {
     const terminal = s.terminal as string;
-    const command = resumeCommand(to, {
-      cwd: at.cwd,
-      model: s.model,
-      effort: s.effort,
-      settingsFile: join(HOOKS_DIR, `${s.id}.json`),
-      review: changesCode(s.model),
-      from: at.conversation,
-      to: conversation,
-    });
-    orca(["terminal", "send", "--terminal", terminal, "--text", command, "--enter"]);
+    orca(["terminal", "send", "--terminal", terminal, "--text", resumeLine(s, to, at, conversation), "--enter"]);
     let why: string | undefined;
     const outcome = answerStartupScreens(terminal, rootsRule(loadConfig().trustedRoots, at.cwd), {
       resume: "summary",
@@ -1773,6 +1780,14 @@ const moverDeps: MoverDeps = {
     });
     return { outcome, why };
   },
+  alive: (s) => workerPid(processes(), s.id) !== undefined,
+  restore: (s, from, at) => {
+    const terminal = s.terminal as string;
+    orca(["terminal", "send", "--terminal", terminal, "--text", resumeLine(s, from, at), "--enter"]);
+    answerStartupScreens(terminal, rootsRule(loadConfig().trustedRoots, at.cwd), { resume: "summary" });
+    return moverDeps.running(s, from) !== undefined;
+  },
+  hold: (s, on) => holdTerminal(s.terminal as string, on),
   say: (s, text) => {
     try {
       // « Resume from summary » compacts first: wait for the input box.
@@ -1787,12 +1802,24 @@ const moverDeps: MoverDeps = {
     }
   },
   log: logSession,
+  failed: (s, limit) => void markOnce(`${s.id}:move-failed`, limit),
   state: (id, state) => void writeAgentState(id, state, now()),
   tell: (s, event, text) => {
-    if (!s.parent || !markOnce(`${s.id}:move`, event)) return;
+    if (!s.parent) return;
+    // Marked only once there is someone to tell: Orca, when busy, lists no terminal for a while.
     const parent = parentTerminal(s.parent, s.project, liveTerminals());
-    if (parent) tellParent(parent, text);
-    logNotify({ source: "move", matched: s.id, told: parent ? text : "parent gone" });
+    if (!parent) {
+      logNotify({ source: "move", matched: s.id, outcome: "not told: parent gone", text });
+      return;
+    }
+    if (!markOnce(`${s.id}:move`, event)) return;
+    try {
+      tellParent(parent, text);
+      logNotify({ source: "move", matched: s.id, told: text });
+    } catch (e) {
+      markOnce(`${s.id}:move`, ""); // told again at the next look
+      logNotify({ source: "move", matched: s.id, outcome: `not told: ${(e as Error).message.slice(0, 200)}`, text });
+    }
   },
 };
 

@@ -30,7 +30,7 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
-import { answerDeliveries, missionTerminal, recordAnswerDelivery } from "./actions.ts";
+import { answerDeliveries, missionTerminal, recordAnswerDelivery, terminalHeld } from "./actions.ts";
 import { agentTranscript, orchTranscript, projectsDir } from "./agent-state.ts";
 import { type ApnsConfig, apnsJwt, lineToPem, pemToLine, sendApns } from "./apns.ts";
 import { answerApproval, loadApprovals, oneLine, readInfo, updateApprovals } from "./approvals.ts";
@@ -402,8 +402,11 @@ function orcaWasDown(e: unknown): boolean {
 
 function typeBehind(terminal: string, text: string, what: string, done?: (typed: boolean) => void): void {
   const prev = typing.get(terminal) ?? Promise.resolve();
-  const send = () =>
-    run("orca", ["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter", "--json"], { timeout: 60_000 });
+  const send = async () => {
+    // Its agent is being moved to another account: a bare shell would run the text (mover.ts).
+    while (terminalHeld(terminal)) await new Promise((r) => setTimeout(r, 2000));
+    return run("orca", ["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter", "--json"], { timeout: 60_000 });
+  };
   const next = prev
     .then(async () => {
       for (let attempt = 0; ; attempt++) {

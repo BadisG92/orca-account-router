@@ -2,6 +2,8 @@
 // Orca terminal, answering an approval as someone, sending a mission to an orchestrator.
 // All text typed into a terminal is one line (oneLine), so Enter is pressed only once.
 
+import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   type Answerer,
   type Approval,
@@ -16,14 +18,33 @@ import {
 import { missionText } from "./hud.ts";
 import { liveTerminals, orca } from "./launch.ts";
 import { loadOrchestrators } from "./orchestrator.ts";
-import { readSessions } from "./store.ts";
+import { DATA, readSessions } from "./store.ts";
 import type { Provider } from "./types.ts";
 
 const now = () => Math.floor(Date.now() / 1000);
 
-/** Type text into a terminal if it is still open; false when it is closed or Orca refuses. */
+// While an agent is moved to another account (mover.ts), its terminal is a bare shell for a few
+// seconds: a text typed there would be run as a command. Its mark holds it back (10 min at most).
+const HOLD_MS = 10 * 60_000;
+const holdFile = (terminal: string) => join(DATA, "moving", terminal);
+
+export function holdTerminal(terminal: string, on: boolean): void {
+  mkdirSync(join(DATA, "moving"), { recursive: true, mode: 0o700 });
+  if (on) writeFileSync(holdFile(terminal), "", { mode: 0o600 });
+  else rmSync(holdFile(terminal), { force: true });
+}
+
+export function terminalHeld(terminal: string, now = Date.now()): boolean {
+  try {
+    return now - statSync(holdFile(terminal)).mtimeMs < HOLD_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** Type text into a terminal if it is still open; false when it is closed, held (being moved) or Orca refuses. */
 export function typeInto(terminal: string | undefined, text: string, live = liveTerminals()): boolean {
-  if (!terminal || !live.has(terminal)) return false;
+  if (!terminal || !live.has(terminal) || terminalHeld(terminal)) return false;
   try {
     orca(["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter"]);
     return true;
