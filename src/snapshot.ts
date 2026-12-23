@@ -7,7 +7,8 @@ import { randomUUID } from "node:crypto";
 // ~/.acr/agent-states.json (last status Orca reported for each agent).
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
 import { liveItems, loadQueue, pidAlive } from "./admission.ts";
 import { agentTranscript, checkStates, orchTranscript } from "./agent-state.ts";
 import { type Approval, loadApprovals, loadRoles, pendingApprovals, undeliveredAnswers, visibleInfos, withLock } from "./approvals.ts";
@@ -190,6 +191,23 @@ function openMedia(a: Approval): { images?: string[]; videos?: VideoInfo[] } {
   };
 }
 
+/**
+ * The orchestrator in charge of a folder, by name, so that no agent shows up without one in Le Hub:
+ * its own project, a worktree of it (~/orca/workspaces/<project>/…, <project>.worktrees/…), a side
+ * copy (<project>-audit), else the orchestrator of the folder around (Jarvis's is the home folder).
+ */
+export function ownerOf(path: string, orchestrators: { project: string; name: string }[], home = homedir()): string {
+  const under = (dir: string) => path === dir || path.startsWith(`${dir}/`);
+  const workspaces = join(home, "orca/workspaces");
+  const side = orchestrators.filter(
+    (o) => under(join(workspaces, basename(o.project))) || path.startsWith(`${o.project}.worktrees/`) || path.startsWith(`${o.project}-`),
+  );
+  const around = orchestrators.filter((o) => under(o.project));
+  const deepest = (list: typeof orchestrators) => list.toSorted((a, b) => b.project.length - a.project.length)[0];
+  const own = deepest(around.filter((o) => o.project !== home));
+  return (own ?? deepest(side) ?? deepest(around))?.name ?? (basename(path) || path);
+}
+
 export function buildSnapshot(
   states: AccountState[],
   sessions: Session[],
@@ -213,8 +231,7 @@ export function buildSnapshot(
     id: s.id,
     ts: s.ts,
     provider: s.provider ?? ("claude" as Provider),
-    // The orchestrator owning exactly that folder names it (agents started from ~ are Jarvis's, not « badis »).
-    project: orchestrators.find((o) => o.project === s.project)?.name ?? s.project.split("/").pop() ?? s.project,
+    project: ownerOf(s.project, orchestrators),
     account: s.account,
     task: s.task,
     model: s.model,
@@ -331,7 +348,7 @@ function queuedAgents(orchestrators: Orchestrator[]): Snapshot["agents"] {
       id: q.id,
       ts: q.ts,
       provider: q.provider ?? ("claude" as Provider),
-      project: orchestrators.find((o) => o.project === q.project)?.name ?? q.project.split("/").pop() ?? q.project,
+      project: ownerOf(q.project, orchestrators),
       account: "", // chosen when it starts
       task: q.task,
       model: q.model,
