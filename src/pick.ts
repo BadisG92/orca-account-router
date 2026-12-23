@@ -109,7 +109,7 @@ const hhmm = (t: number) => new Date(t * 1000).toTimeString().slice(0, 5);
 
 function allowsModel(a: Account, model: string): boolean {
   // "any": the launcher did not say which model (e.g. an agent started from Orca's UI).
-  return model === "any" || a.models.includes("*") || a.models.includes(model);
+  return model === "any" || a.models.includes("*") || a.models.some((m) => model.toLowerCase().includes(m.toLowerCase())); // alias or full id
 }
 
 /** May this account serve this project with this model (explicit config)? */

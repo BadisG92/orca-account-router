@@ -2,7 +2,7 @@
 // Orca terminal, answering an approval as someone, sending a mission to an orchestrator.
 // All text typed into a terminal is one line (oneLine), so Enter is pressed only once.
 
-import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type Answerer,
@@ -24,8 +24,8 @@ import type { Provider } from "./types.ts";
 const now = () => Math.floor(Date.now() / 1000);
 
 // While an agent is moved to another account (mover.ts), its terminal is a bare shell for a few
-// seconds: a text typed there would be run as a command. Its mark holds it back (10 min at most).
-const HOLD_MS = 10 * 60_000;
+// seconds, or longer when the move failed: a text typed there would be run as a command. Its mark holds
+// it back until Claude Code is seen there again (`acr move` checks every tick).
 const holdFile = (terminal: string) => join(DATA, "moving", terminal);
 
 export function holdTerminal(terminal: string, on: boolean): void {
@@ -34,11 +34,13 @@ export function holdTerminal(terminal: string, on: boolean): void {
   else rmSync(holdFile(terminal), { force: true });
 }
 
-export function terminalHeld(terminal: string, now = Date.now()): boolean {
+export const terminalHeld = (terminal: string): boolean => existsSync(holdFile(terminal));
+
+export function heldTerminals(): string[] {
   try {
-    return now - statSync(holdFile(terminal)).mtimeMs < HOLD_MS;
+    return readdirSync(join(DATA, "moving"));
   } catch {
-    return false;
+    return []; // none yet
   }
 }
 

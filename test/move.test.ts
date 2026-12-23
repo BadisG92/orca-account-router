@@ -87,6 +87,7 @@ test("limit texts: 5-hour and weekly, next reset in local time; a per-model limi
 test("limit on screen: the last notice counts, not one a finished turn left behind", () => {
   assert.equal(limitOnScreen(screen("limit-idle"), NOW)?.resetsAt, AT_440);
   assert.equal(limitOnScreen(screen("limit-over"), NOW), undefined);
+  assert.equal(limitOnScreen(screen("limit-idle"), AT_440 + 6 * 3600), undefined, "10:40: this morning's notice, not tomorrow's");
   assert.equal(limitOnScreen(["❯ You've hit your 5-hour limit, dit-il"], NOW), undefined, "someone's words");
 });
 
@@ -113,6 +114,13 @@ test("nothing is done nor said for an agent that is not blocked, or at work", ()
 test("blocked, but its screen is unreadable or asks something: said, never silent", () => {
   isStay(decide({ screen: [] }), /illisible/);
   isStay(decide({ screen: [" Do you want to proceed?", " ❯ 1. Yes", "   2. No"] }), /question/);
+});
+
+test("the limit is over but the agent did not go on: said, unless it is old news", () => {
+  const over = (ago: number) => decide({ limit: { ...limit, resetsAt: NOW - ago } });
+  isLeave(over(60), /déjà remise à zéro/);
+  isStay(over(600), /n'a pas repris/);
+  isLeave(over(3 * 3600), /déjà remise à zéro/);
 });
 
 test("a move that failed is not tried again for the same limit, except by hand", () => {
@@ -287,7 +295,7 @@ test("a turn started, or a permission withdrawn, between the decision and the st
     let reads = 0;
     const t = fake({ facts: () => ({ ...facts(), ...(reads++ ? second : {}) }) });
     assert.equal(moveAgent(session, t.d).outcome, outcome);
-    assert.deepEqual(t.calls, []);
+    assert.deepEqual(t.calls, ["hold", "release"]);
   }
 });
 
@@ -326,6 +334,20 @@ test("a failed move restores nothing over a Claude Code still there, and keeps t
   assert.equal(moveAgent(session, lost.d).outcome, "failed");
   assert.ok(!lost.calls.includes("release"));
   assert.match(lost.told[0], /relance-le/);
+});
+
+test("ps or Orca failing once the agent is stopped never leaves it unsaid nor its messages lost", () => {
+  const down = () => {
+    throw new Error("ps timed out");
+  };
+  const t = fake({ alive: down, resume: down, state: down, failed: down });
+  assert.equal(moveAgent(session, t.d).outcome, "failed");
+  assert.deepEqual(t.calls, ["hold", "stop 7"], "not known to be gone: nothing typed over it, messages still held");
+  assert.match(t.told[0], /relance-le/);
+  let reads = 0;
+  const early = fake({ facts: () => (reads++ ? down() : facts()) });
+  assert.throws(() => moveAgent(session, early.d), /timed out/);
+  assert.deepEqual(early.calls, ["hold", "release"], "nothing was stopped");
 });
 
 test("a slow start that ends up running on the new account is a move, not a failure", () => {

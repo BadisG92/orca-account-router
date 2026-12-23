@@ -404,7 +404,10 @@ function typeBehind(terminal: string, text: string, what: string, done?: (typed:
   const prev = typing.get(terminal) ?? Promise.resolve();
   const send = async () => {
     // Its agent is being moved to another account: a bare shell would run the text (mover.ts).
-    while (terminalHeld(terminal)) await new Promise((r) => setTimeout(r, 2000));
+    for (let i = 0; terminalHeld(terminal); i++) {
+      if (i >= 150) throw new Error("its agent is stopped (a move to another account failed)");
+      await new Promise((r) => setTimeout(r, 2000));
+    }
     return run("orca", ["terminal", "send", "--terminal", terminal, "--text", oneLine(text), "--enter", "--json"], { timeout: 60_000 });
   };
   const next = prev

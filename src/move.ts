@@ -14,6 +14,8 @@ import type { Account, AccountState, Config, PickRequest, Session } from "./type
 
 /** A reset this close is waited for: the agent goes on by itself, without rereading its conversation. */
 export const RESET_SOON = 15 * 60;
+/** How long after the reset an agent has to go on by itself before its orchestrator is told. */
+const RESUME_GRACE = 5 * 60;
 /** The same agent moves at most this often in MOVE_WINDOW. */
 export const MAX_MOVES = 2;
 export const MOVE_WINDOW = 5 * 3600;
@@ -61,6 +63,8 @@ export function limitOnScreen(tail: string[], now: number): AccountLimit | undef
   if (at < 0 || tail.slice(at + 1).some((l) => /^\s*✻ .* · done\b/.test(l))) return undefined;
   // The screen has no date: a reset already past today reads as tomorrow's, so look 5 hours back.
   const said = parseAccountLimit(tail[at], now - MOVE_WINDOW);
+  // Further away than its window is long: that notice is an old one, its limit has been reset since.
+  if (said?.resetsAt && said.resetsAt - now > (said.kind === "week" ? 7 * 86400 : MOVE_WINDOW)) return undefined;
   return said && { ...said, at: now, uuid: `screen:${tail[at].trim()}` };
 }
 
@@ -105,7 +109,13 @@ export function moveDecision(f: MoveFacts, cfg: Config, now: number, home: strin
   if (!from) return stay(`compte ${s.account} inconnu`);
   const resetsAt = f.limit.resetsAt ?? resetOf(f.states, s.account, f.limit.kind);
   if (!resetsAt) return stay("heure de remise à zéro inconnue");
-  if (resetsAt <= now) return leave("la limite est déjà remise à zéro");
+  if (resetsAt <= now) {
+    // Claude Code goes on by itself at the reset, but not always. Older ones are not news.
+    const since = now - resetsAt;
+    return since > RESUME_GRACE && since < 2 * 3600
+      ? stay("la limite est levée mais il n'a pas repris, écris-lui de continuer")
+      : leave("la limite est déjà remise à zéro");
+  }
   // Blocked for sure from here on: whatever keeps it there is said (its « bloqué » notice was left to us).
   if (!f.screen.some((l) => l.trim())) return stay("son écran est illisible");
   if (dialogShown(f.screen.join("\n"))) return stay("une question attend à son écran");

@@ -254,7 +254,7 @@ export type StartupScreen =
       /** Claude Code's footer is drawn below the dialog: a dialog already answered, left on screen. */
       readyBelow: boolean;
     }
-  | { kind: "resume"; summarySelected: boolean; readyBelow: boolean }
+  | { kind: "resume"; summarySelected: boolean; fullSelected: boolean; readyBelow: boolean }
   | { kind: "account" } // « This session belongs to another account » / « Copy this session to …? »: never answered by acr
   | { kind: "auto-mode" }
   | { kind: "onboarding" }
@@ -322,7 +322,12 @@ export function readStartupScreen(text: string): StartupScreen {
     };
   }
   if (RESUME_SCREEN.test(text))
-    return { kind: "resume", summarySelected: selected(lines, /^Resume from summary \(instant, recommended\)/), readyBelow };
+    return {
+      kind: "resume",
+      summarySelected: selected(lines, /^Resume from summary \(instant, recommended\)/),
+      fullSelected: selected(lines, /^Resume full session as-is/),
+      readyBelow,
+    };
   if (/Make auto mode your default/.test(text)) return { kind: "auto-mode" };
   if (/Choose the text style|Syntax theme:|Press Enter to continue/.test(text)) return { kind: "onboarding" };
   // Claude Code's footer (model · folder · /effort) or a running turn: the agent is up.
@@ -440,8 +445,11 @@ export function trustAllowed(
 
 /** `true`: answer Yes whatever the folder (registered orchestrators); `false`: never; else ask the rule. */
 export type TrustRule = boolean | ((s: Extract<StartupScreen, { kind: "trust" }>) => boolean);
-/** What an orchestrator restart asked for: resume its session, or start a new one (--fresh). */
-export type ResumeWanted = "summary" | "fresh";
+/**
+ * What the restart asked for: resume the session (from its summary, or whole: an agent put back on a
+ * full account, which could not even summarise it), or start a new one (--fresh).
+ */
+export type ResumeWanted = "summary" | "full" | "fresh";
 export type StartupOutcome = "trusted" | "ready" | "needs-owner" | "timeout" | "blocked";
 export type StartupState = { downs: number; waits: number; trusted: boolean; resumed: boolean; readySince?: number };
 /** How long a resumed session's footer must stay up before acr stops looking for the resume screen. */
@@ -487,6 +495,21 @@ export function startupStep(
       if (st.resumed) return s.readyBelow ? { done: st.trusted ? "trusted" : "ready" } : { wait: true };
       if (resume === "fresh")
         return { done: "blocked", report: "resume screen after a --fresh start (this screen has no new-session option); nothing pressed" };
+      if (resume === "full") {
+        if (s.fullSelected) {
+          st.resumed = true;
+          return { key: "enter" };
+        }
+        if (s.summarySelected && st.downs === 0) {
+          st.downs++;
+          return { key: "down" };
+        }
+        if (st.waits < 2) {
+          st.waits++;
+          return { wait: true }; // the arrow may not be drawn yet
+        }
+        return { done: "blocked", report: "resume screen: « Resume full session » is not shown selected; nothing pressed" };
+      }
       if (resume !== "summary") return { done: "blocked", report: "resume screen not expected by this start; nothing pressed" };
       if (!s.summarySelected)
         return { done: "blocked", report: "resume screen: « Resume from summary » is not shown selected; nothing pressed" };
@@ -504,7 +527,7 @@ export function startupStep(
     case "ready":
       // A resumed session may draw its footer before the resume screen: read it twice first.
       // A large session can take seconds to load after its footer is drawn.
-      if (resume === "summary" && !st.resumed) {
+      if ((resume === "summary" || resume === "full") && !st.resumed) {
         st.readySince ??= now;
         if (now - st.readySince < RESUME_SETTLE_MS) return { wait: true };
       }

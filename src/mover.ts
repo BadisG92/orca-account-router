@@ -89,43 +89,59 @@ export function moveAgent(session: Session, d: MoverDeps, to?: string): MoveResu
   const target = decision.to;
   const at = d.running(s, from);
   if (!at) return settle({ action: "stay", reason: "son processus Claude Code est introuvable" });
-  // Read again right before stopping it: it may have started a turn, or Badis taken his word back.
-  const again = moveDecision({ ...d.facts(session, target.id), session: s }, d.config(), d.now(), d.home);
-  if (again.action !== "move") return settle(again);
+  // Hold what others type, then read again right before stopping it: it may have started a turn, or
+  // Badis taken his word back.
+  d.hold(s, true);
+  let again: MoveDecision;
+  try {
+    again = moveDecision({ ...d.facts(session, target.id), session: s }, d.config(), d.now(), d.home);
+  } catch (e) {
+    d.hold(s, false);
+    throw e; // nothing touched yet: looked at again next time
+  }
+  if (again.action !== "move") {
+    d.hold(s, false);
+    return settle(again);
+  }
 
+  // From here on the agent is stopped: whatever goes wrong ends in fail(), which never throws.
+  const attempt = <T>(fn: () => T): T | undefined => {
+    try {
+      return fn();
+    } catch {
+      return undefined; // Orca or ps does not answer
+    }
+  };
   // Never leave the agent switched off: it would have gone on by itself at the reset.
   const fail = (why: string): MoveResult => {
-    let restored = false;
-    try {
-      restored = !d.alive(s) && d.restore(s, from, at);
-    } catch {
-      // Orca does not answer: said below
-    }
-    if (restored || d.alive(s)) d.hold(s, false);
-    d.failed(s, event);
-    d.state(s.id, "blocked");
-    d.tell(s, `fail:${event}`, failedNote(s, target.id, why, at.conversation, restored));
+    // Unknown counts as alive: nothing is typed over a Claude Code that may be there.
+    const gone = attempt(() => d.alive(s)) === false;
+    const restored = gone && attempt(() => d.restore(s, from, at)) === true;
+    if (restored || attempt(() => d.alive(s))) attempt(() => d.hold(s, false));
+    attempt(() => d.failed(s, event));
+    attempt(() => d.state(s.id, "blocked"));
+    attempt(() => d.tell(s, `fail:${event}`, failedNote(s, target.id, why, at.conversation, restored)));
     return result("failed", why, target.id);
   };
-  d.hold(s, true);
-  if (!d.stop(at.pid)) return fail("son Claude Code ne s'est pas arrêté");
   const conversation = randomUUID();
-  let started: ReturnType<MoverDeps["resume"]>;
   try {
-    started = d.resume(s, target, at, conversation);
+    if (!d.stop(at.pid)) return fail("son Claude Code ne s'est pas arrêté");
+    const started = d.resume(s, target, at, conversation);
+    // A timeout is a slow start as often as a failure: the proof below decides.
+    if (started.outcome === "blocked" || started.outcome === "needs-owner")
+      return fail(`écran inattendu au redémarrage (${started.why ?? started.outcome})`);
+    // Proof that it runs on the new account, in the new conversation: Claude Code's own file there.
+    // Longer while a Claude Code is there: a large conversation is slow to load on a busy Mac.
+    let proven = false;
+    for (let i = 0; i < 90 && !proven; i++) {
+      if (i) d.sleep(1000);
+      proven = d.running(s, target)?.conversation === conversation;
+      if (!proven && i >= 20 && attempt(() => d.alive(s)) === false) break;
+    }
+    if (!proven) return fail(`rien ne prouve que la conversation tourne sur ${target.id}`);
   } catch (e) {
     return fail(`Orca n'a pas relancé la conversation (${(e as Error).message.split("\n")[0].slice(0, 120)})`);
   }
-  // A timeout is a slow start as often as a failure: the proof below decides.
-  if (started.outcome === "blocked" || started.outcome === "needs-owner")
-    return fail(`écran inattendu au redémarrage (${started.why ?? started.outcome})`);
-  // Proof that it runs on the new account, in the new conversation: Claude Code's own file there.
-  let up: Running | undefined;
-  for (let i = 0; i < 20 && up?.conversation !== conversation; i++) {
-    if (i) d.sleep(1000);
-    up = d.running(s, target);
-  }
-  if (up?.conversation !== conversation) return fail(`rien ne prouve que la conversation tourne sur ${target.id}`);
 
   const moved: Session = {
     ...s,

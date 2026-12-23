@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { applyAnswer, deliverAnswer, holdTerminal, typeInto } from "./actions.ts";
+import { applyAnswer, deliverAnswer, heldTerminals, holdTerminal, typeInto } from "./actions.ts";
 import {
   admission,
   liveItems,
@@ -112,6 +112,7 @@ import {
   orca,
   parseEffort,
   readLiveTerminals,
+  readStartupScreen,
   resumeCommand,
   runHeadless,
   type StartupOutcome,
@@ -1666,12 +1667,22 @@ function cmdMove(): void {
     MOVER,
     () => {
       const live = liveTerminals();
+      releaseHeld(live);
+      retellMoves();
       for (const s of readSessions()) {
         if (s.provider === "gemini" || s.mode !== "terminal" || !s.terminal || !live.has(s.terminal)) continue;
         try {
           moveOne(s);
         } catch (e) {
-          logNotify({ source: "move", matched: s.id, outcome: `error: ${(e as Error).message.slice(0, 300)}` });
+          const why = (e as Error).message.split("\n")[0].slice(0, 200);
+          logNotify({ source: "move", matched: s.id, outcome: `error: ${why}` });
+          // Its « bloqué » notice was left to the mover: an error must not keep it silent.
+          if (stoppedByAccountLimit(s, undefined))
+            moverDeps.tell(
+              s,
+              "error",
+              `[acr] L'agent « ${s.task} » est arrêté par la limite du compte ${s.account}, et acr n'a pas pu le déplacer : ${why}.`,
+            );
         }
       }
     },
@@ -1687,6 +1698,61 @@ function moveOne(s: Session, to?: string): MoveResult {
     if (r.outcome === "moved") refresh();
   }
   return r;
+}
+
+/** Let messages through again to a terminal where Claude Code is back (or that is closed). */
+function releaseHeld(live: Set<string>): void {
+  if (!live.size) return; // Orca does not answer
+  for (const t of heldTerminals()) {
+    try {
+      if (!live.has(t) || readStartupScreen(screenText(t)).kind === "ready") holdTerminal(t, false);
+    } catch {
+      // unreadable: held until the next look
+    }
+  }
+}
+
+// Lines about moves that reached no orchestrator (Orca busy, orchestrator restarting): told again at
+// the next looks, for a day.
+const UNTOLD = join(DATA, "move-untold.json");
+type Untold = Record<string, { session: Session; event: string; text: string; at: number }>;
+
+function changeUntold(fn: (all: Untold) => void): void {
+  withLock(UNTOLD, () => {
+    const all = readUntold();
+    fn(all);
+    writeAtomic(UNTOLD, JSON.stringify(all));
+  });
+}
+
+function readUntold(): Untold {
+  try {
+    return JSON.parse(readFileSync(UNTOLD, "utf8"));
+  } catch {
+    return {}; // none yet
+  }
+}
+
+function retellMoves(): void {
+  for (const [id, x] of Object.entries(readUntold())) {
+    if (x.at < now() - 86400 || tellMove(x.session, x.event, x.text)) changeUntold((all) => void delete all[id]);
+  }
+}
+
+/** Tell the agent's orchestrator, once per event; false when it could not be told now. */
+function tellMove(s: Session, event: string, text: string): boolean {
+  // Marked only once there is someone to tell: Orca, when busy, lists no terminal for a while.
+  const parent = s.parent && parentTerminal(s.parent, s.project, liveTerminals());
+  if (!parent) return false;
+  if (!markOnce(`${s.id}:move`, event)) return true;
+  try {
+    tellParent(parent, text);
+    logNotify({ source: "move", matched: s.id, told: text });
+    return true;
+  } catch {
+    markOnce(`${s.id}:move`, "");
+    return false;
+  }
 }
 
 const processes = () =>
@@ -1747,14 +1813,14 @@ const moverDeps: MoverDeps = {
     };
   },
   running: (s, account): Running | undefined => {
-    const pid = workerPid(processes(), s.id);
-    if (!pid) return undefined;
     try {
+      const pid = workerPid(processes(), s.id);
+      if (!pid) return undefined;
       const j = JSON.parse(readFileSync(join(account.configDir, "sessions", `${pid}.json`), "utf8"));
       if (typeof j.sessionId !== "string" || typeof j.cwd !== "string") return undefined;
       return { pid, conversation: j.sessionId, cwd: j.cwd, status: j.status };
     } catch {
-      return undefined; // not on that account
+      return undefined; // not on that account, or ps did not answer
     }
   },
   stop: (pid) => {
@@ -1784,7 +1850,7 @@ const moverDeps: MoverDeps = {
   restore: (s, from, at) => {
     const terminal = s.terminal as string;
     orca(["terminal", "send", "--terminal", terminal, "--text", resumeLine(s, from, at), "--enter"]);
-    answerStartupScreens(terminal, rootsRule(loadConfig().trustedRoots, at.cwd), { resume: "summary" });
+    answerStartupScreens(terminal, rootsRule(loadConfig().trustedRoots, at.cwd), { resume: "full" });
     return moverDeps.running(s, from) !== undefined;
   },
   hold: (s, on) => holdTerminal(s.terminal as string, on),
@@ -1805,21 +1871,11 @@ const moverDeps: MoverDeps = {
   failed: (s, limit) => void markOnce(`${s.id}:move-failed`, limit),
   state: (id, state) => void writeAgentState(id, state, now()),
   tell: (s, event, text) => {
-    if (!s.parent) return;
-    // Marked only once there is someone to tell: Orca, when busy, lists no terminal for a while.
-    const parent = parentTerminal(s.parent, s.project, liveTerminals());
-    if (!parent) {
-      logNotify({ source: "move", matched: s.id, outcome: "not told: parent gone", text });
-      return;
-    }
-    if (!markOnce(`${s.id}:move`, event)) return;
-    try {
-      tellParent(parent, text);
-      logNotify({ source: "move", matched: s.id, told: text });
-    } catch (e) {
-      markOnce(`${s.id}:move`, ""); // told again at the next look
-      logNotify({ source: "move", matched: s.id, outcome: `not told: ${(e as Error).message.slice(0, 200)}`, text });
-    }
+    if (!s.parent || tellMove(s, event, text)) return;
+    logNotify({ source: "move", matched: s.id, outcome: "not told yet: no orchestrator answers", text });
+    changeUntold((all) => {
+      all[s.id] = { session: s, event, text, at: now() };
+    });
   },
 };
 

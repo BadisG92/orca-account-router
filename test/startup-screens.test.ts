@@ -82,7 +82,7 @@ const fresh = (): StartupState => ({ downs: 0, waits: 0, trusted: false, resumed
 
 test("resume screen: a resume confirms « Resume from summary » when it is selected", () => {
   const s = readStartupScreen(RESUME);
-  assert.deepEqual(s, { kind: "resume", summarySelected: true, readyBelow: false });
+  assert.deepEqual(s, { kind: "resume", summarySelected: true, fullSelected: false, readyBelow: false });
   const st = fresh();
   assert.deepEqual(startupStep(s, true, "summary", st), { key: "enter" });
   // The same screen read again while our Enter is handled: never a second Enter.
@@ -107,7 +107,7 @@ test("resume screen: --fresh presses nothing (no new-session option on it)", () 
 
 test("resume screen: wanted option not selected presses nothing", () => {
   const s = readStartupScreen(RESUME_ON_2);
-  assert.deepEqual(s, { kind: "resume", summarySelected: false, readyBelow: false });
+  assert.deepEqual(s, { kind: "resume", summarySelected: false, fullSelected: true, readyBelow: false });
   const step = startupStep(s, true, "summary", fresh());
   assert.equal("done" in step && step.done, "blocked");
 });
@@ -338,4 +338,11 @@ test("notWaiting: a dialog on screen, or a screen not understood, keeps the aler
   no(" Enter the code shown in your browser\n > ");
   // An old spinner line far above a dialog acr does not know is not the live footer.
   no(`✻ Working… (esc to interrupt)\n${"⏺ ligne\n".repeat(8)} Claude needs your permission to open a URL\n ❯ 1. Open\n   2. Cancel`);
+});
+
+test("an agent put back on its full account resumes the whole session: down, then Enter once it is selected", () => {
+  const st: StartupState = { downs: 0, waits: 0, trusted: false, resumed: false };
+  assert.deepEqual(startupStep(readStartupScreen(RESUME), true, "full", st), { key: "down" });
+  assert.deepEqual(startupStep(readStartupScreen(RESUME), true, "full", st), { wait: true }, "not drawn yet: no second arrow");
+  assert.deepEqual(startupStep(readStartupScreen(RESUME_ON_2), true, "full", st), { key: "enter" });
 });
