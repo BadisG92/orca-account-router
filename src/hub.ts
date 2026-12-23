@@ -351,9 +351,22 @@ export function pushPayload(
 
 /** Pending approvals for Badis (critical ones, questions asked to him) not pushed yet; informations to him still unread too. */
 export function toPush(list: Approval[], pushed: string[]): Approval[] {
-  const due = (a: Approval) =>
-    a.kind === "info" ? a.status === "unread" && !!a.forBadis : a.status === "pending" && (a.critical || a.forBadis);
-  return list.filter((a) => due(a) && !pushed.includes(a.id));
+  return list.filter((a) => duePush(a) && !pushed.includes(a.id));
+}
+
+function duePush(a: Approval): boolean {
+  return a.kind === "info" ? a.status === "unread" && !!a.forBadis : a.status === "pending" && !!(a.critical || a.forBadis);
+}
+
+/**
+ * The ids already pushed, `id` added. An id still due is never forgotten, however many there are: with a plain
+ * cap, 200+ unread informations were pushed again in a loop (2026-12-23). Only closed ones are cut to the last 200.
+ */
+export function rememberPushed(list: Approval[], pushed: string[], id: string): string[] {
+  const due = new Set(list.filter(duePush).map((a) => a.id));
+  const all = [...pushed.filter((x) => x !== id), id];
+  const closed = new Set(all.filter((x) => !due.has(x)).slice(-200));
+  return all.filter((x) => due.has(x) || closed.has(x));
 }
 
 /** Said instead of an information of a private project. */
