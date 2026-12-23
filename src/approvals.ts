@@ -44,6 +44,8 @@ export interface Approval {
   answer?: string;
   by?: Answerer;
   answeredAt?: number;
+  askedByJarvis?: boolean; // asked from Jarvis's own terminal: his « oui » to it is not someone else's (freeze.ts lookApproved)
+  answeredFrom?: "jarvis"; // `acr answer` was run in Jarvis's terminal (--by alone is only a claim)
   delivered?: boolean; // the question reached Jarvis's or Friday's terminal (retried by `acr tick`)
   parent?: string; // terminal of the orchestrator that launched the asker (an acr agent): it gets the answer too
   answerDelivered?: boolean; // the answer was typed somewhere (false: retried by `acr tick`); absent before 2026-12-12
@@ -246,7 +248,7 @@ export function readInfo(list: Approval[], id: string, now: number): Approval {
 }
 
 /** Record an answer in `list` (mutated) and return the approval. Throws on any rule violation. */
-export function answerApproval(list: Approval[], id: string, answer: string, by: Answerer, now: number): Approval {
+export function answerApproval(list: Approval[], id: string, answer: string, by: Answerer, now: number, from?: "jarvis"): Approval {
   const a = list.find((x) => x.id === id);
   if (!a) throw new Error(`no question ${id}`);
   if (a.kind === "info") throw new Error(`${id} is an information: there is nothing to answer`);
@@ -258,7 +260,7 @@ export function answerApproval(list: Approval[], id: string, answer: string, by:
   const text = oneLine(answer);
   if (!text) throw new Error("the answer is empty");
   if (text.length > MAX_ANSWER) throw new Error(`the answer is longer than ${MAX_ANSWER} characters`);
-  Object.assign(a, { status: "answered", answer: text, by, answeredAt: now });
+  Object.assign(a, { status: "answered", answer: text, by, answeredAt: now, ...(from && { answeredFrom: from }) });
   return a;
 }
 

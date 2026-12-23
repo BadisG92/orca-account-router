@@ -56,7 +56,8 @@ import {
 import { accountBurns, burnAlertText, mechanicalModel } from "./burn.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
-import { forceAllowed, freezeBlocks, loadFreeze, saveFreeze } from "./freeze.ts";
+import { forceAllowed, freezeBlocks, loadFreeze, lookApproved, saveFreeze } from "./freeze.ts";
+import { EYE_MODEL, type Eye, freshEye } from "./fresh-eye.ts";
 import {
   checkGeminiStartup,
   checkGeminiTerminalQuotaErrors,
@@ -120,7 +121,7 @@ import {
   trustAllowed,
 } from "./launch.ts";
 import { hasModelLimit, limitsFor, modelLimitFull } from "./limits.ts";
-import { type Look, lookNote, makeLook, refusal, sha256, signedLook, signLook } from "./look.ts";
+import { addEye, condemned, eyePoints, LOOKS, type Look, lookNote, makeLook, refusal, sha256, signedLook, signLook } from "./look.ts";
 import { refreshMediaBehind, refreshMediaOnce } from "./media-refresh.ts";
 import {
   askReminderText,
@@ -206,6 +207,7 @@ const { positionals, values: v } = parseArgs({
     codes: { type: "string" },
     compared: { type: "string" },
     defects: { type: "string" },
+    answer: { type: "string", multiple: true },
     agent: { type: "string" },
     written: { type: "string" },
     reset: { type: "string" },
@@ -2001,14 +2003,48 @@ function deliver(a: Approval, live = liveTerminals()): boolean {
   return true;
 }
 
+/** The project the caller works for, and its acr launch if it is an agent. */
+function askerPlace(terminal: string): { launch?: Session; cwd: string } {
+  // An acr agent asks for the project it was launched for; its orchestrator gets the answer too.
+  const launch = terminal
+    ? readSessions()
+        .reverse()
+        .find((s) => s.mode === "terminal" && s.terminal === terminal)
+    : undefined;
+  // An orchestrator asks for its own project, whatever folder it is in (Jarvis works all over ~/Projects).
+  const scope = process.env.ACR_ROLE === "orchestrator" ? process.env.ACR_SCOPE : undefined;
+  // Same from a registered orchestrator's terminal started without acr's environment (Jarvis's
+  // home terminal, opened by Orca): its folder never decides (2026-12-12, filed under revery-silk).
+  const registered = terminal ? loadOrchestrators().find((o) => o.terminal === terminal) : undefined;
+  const cwd = askerFolder({
+    explicit: v.project ? realpathSync(resolve(v.project as string)) : undefined,
+    launched: launch?.project,
+    scope,
+    orchestrator: registered?.project,
+    gitRoot: mainRepoOf(process.cwd()),
+    cwd: process.cwd(),
+  });
+  return { launch, cwd };
+}
+
+/** Ask the fresh eye, on an account allowed for this project: a short call, not an agent (no role or queue). */
+function askEye(images: string[]): Eye {
+  const r = choose({ project: askerPlace(process.env.ORCA_TERMINAL_HANDLE ?? "").cwd, model: EYE_MODEL, size: "s" });
+  if (!r.ok) throw new Error(r.reason);
+  return freshEye(r.account, images, LOOKS);
+}
+
 /** `acr look`: the control sheets of a picture or video, then their signature (look.ts). */
 function cmdLook(): void {
   const args = positionals.slice(1);
   if (args[0] === "sign") {
     const by = process.env.ORCA_TERMINAL_HANDLE ?? "terminal";
     const { codes = "", compared = "", defects = "" } = v;
+    const { approved, answer: answers } = v;
+    if (approved && !lookApproved(args[1] ?? "", approved, loadApprovals()))
+      fail(`--approved ${approved} : il faut un « oui » de Jarvis ou de Badis à une question qui cite ${args[1]}`);
     try {
-      const look = signLook(args[1] ?? "", { codes, compared, defects, reason: v.reason, by }, now());
+      const look = signLook(args[1] ?? "", { codes, compared, defects, reason: v.reason, answers, approved, by }, now());
       console.log(`${look.id} signé : ${look.files.map((f) => basename(f.path)).join(", ")} peut partir (acr ask|tell --badis).`);
     } catch (e) {
       fail((e as Error).message);
@@ -2019,7 +2055,7 @@ function cmdLook(): void {
   const refs = (v.ref ?? []).map(real);
   const noRef = v["no-ref"]?.trim();
   if (!args.length)
-    fail('usage: acr look <file>… --ref <image>… | --no-ref "<why>" ; acr look sign <id> --codes … --compared … --defects …');
+    fail('usage: acr look <file>… --ref <image>… | --no-ref "<why>" ; acr look sign <id> --codes … --compared … --defects … --answer …');
   if (!refs.length && !noRef) fail('--ref <image de référence validée>, ou --no-ref "<pourquoi il n\'y en a pas>"');
   const files = args.map(real);
   if (refs.some((r) => files.some((f) => sha256(f) === sha256(r)))) fail("la référence est le fichier lui-même");
@@ -2030,8 +2066,14 @@ function cmdLook(): void {
     console.log(
       "Cherche : visage, yeux, mains, nombre de membres, arme et accessoires, proportions, éléments coupés ou disparus, texte, mouvement.",
     );
+    const eye = addEye(look, askEye);
+    if (eye.failed)
+      console.log(`Relecteur neuf indisponible (${eye.failed}) : Badis le lira. Regarde comme si tu ne connaissais pas le projet.`);
+    else
+      console.log(`Un relecteur neuf, sans contexte, le juge « ${eye.level} ». Ce qui lui paraît bizarre :\n${eyePoints(eye) || "  rien"}`);
     console.log(
-      `Puis : acr look sign ${look.id} --codes "<dans l'ordre>" --compared "<ce que tu as vérifié>" --defects "aucun" (s'il en reste : corrige, puis recommence)`,
+      `Puis : acr look sign ${look.id} --codes "<dans l'ordre>" --compared "<ce que tu as vérifié>" --defects "aucun" (s'il en reste : corrige, puis recommence)` +
+        (eye.odd.length ? `, et pour chacun de ses ${eye.odd.length} points, dans l'ordre : --answer "voulu|faux|reste : <pourquoi>"` : ""),
     );
   } catch (e) {
     fail((e as Error).message);
@@ -2068,25 +2110,7 @@ function askOrTell(info: boolean): void {
       );
   }
   const terminal = (v.terminal as string) ?? process.env.ORCA_TERMINAL_HANDLE ?? "";
-  // An acr agent asks for the project it was launched for; its orchestrator gets the answer too.
-  const launch = terminal
-    ? readSessions()
-        .reverse()
-        .find((s) => s.mode === "terminal" && s.terminal === terminal)
-    : undefined;
-  // An orchestrator asks for its own project, whatever folder it is in (Jarvis works all over ~/Projects).
-  const scope = process.env.ACR_ROLE === "orchestrator" ? process.env.ACR_SCOPE : undefined;
-  // Same from a registered orchestrator's terminal started without acr's environment (Jarvis's
-  // home terminal, opened by Orca): its folder never decides (2026-12-12, filed under revery-silk).
-  const registered = terminal ? loadOrchestrators().find((o) => o.terminal === terminal) : undefined;
-  const cwd = askerFolder({
-    explicit: v.project ? realpathSync(resolve(v.project as string)) : undefined,
-    launched: launch?.project,
-    scope,
-    orchestrator: registered?.project,
-    gitRoot: mainRepoOf(process.cwd()),
-    cwd: process.cwd(),
-  });
+  const { launch, cwd } = askerPlace(terminal);
   const replaces = v.replaces as string | undefined;
   const detailFile = v["detail-file"] as string | undefined;
   if (detailFile && !existsSync(detailFile)) fail(`no such detail file: ${detailFile}`);
@@ -2119,6 +2143,17 @@ function askOrTell(info: boolean): void {
   if (unseen.length) {
     discardCopies(copies);
     fail(refusal(unseen));
+  }
+  const shown = [...new Set([...images, ...videoPaths])];
+  const weak = condemned(
+    shown.map((p) => sha256(copies[p] ?? p)),
+    now(),
+  );
+  if (weak?.eye) {
+    discardCopies(copies);
+    fail(
+      `le relecteur neuf a jugé « amateur » (${weak.id}) : ${weak.files.map((f) => basename(f.path)).join(", ")}. À refaire :\n${eyePoints(weak.eye)}`,
+    );
   }
   let a: Approval;
   try {
@@ -2153,6 +2188,7 @@ function askOrTell(info: boolean): void {
         list,
         now(),
       );
+      if (terminal && terminal === loadRoles().jarvis) x.askedByJarvis = true;
       list.push(x);
       return x;
     });
@@ -2192,7 +2228,8 @@ function cmdAnswer(): void {
   const answer = positionals.slice(2).join(" ");
   if (!id || !answer) fail('usage: acr answer <id> "<answer>" [--by jarvis|badis]');
   const by = (v.by ?? "jarvis") as Answerer;
-  const note = applyAnswer(id, answer, by);
+  const jarvis = loadRoles().jarvis;
+  const note = applyAnswer(id, answer, by, jarvis && process.env.ORCA_TERMINAL_HANDLE === jarvis ? "jarvis" : undefined);
   console.log(`${id} answered by ${by}: ${note}`);
 }
 

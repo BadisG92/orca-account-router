@@ -4,7 +4,10 @@
 //
 //   acr look <file>… --ref <image>… | --no-ref "<why>"     makes the control sheets to open
 //   acr look sign <id> --codes "…" --compared "…" --defects "aucun" | "…" --reason "<why show it anyway>"
+//                      --answer "voulu|faux|reste : <why>" (one per point of the fresh eye) --approved <q-id>
 //
+// `acr look` also shows the files to someone who knows nothing of the work (fresh-eye.ts): the author
+// answers each point he raises, and a level « amateur » is only signed once another person said yes.
 // A sheet shows the reference beside the picture, the picture's zones at real size, or a video frame
 // by frame. Each sheet carries a random code that is only drawn in its pixels: signing takes every
 // code, so every sheet was opened. `acr ask|tell` refuses a file whose exact content (sha256)
@@ -16,6 +19,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomInt, scryptSync } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import type { Eye } from "./fresh-eye.ts";
 import { DATA, writeAtomic } from "./store.ts";
 import { VIDEO_RE } from "./video.ts";
 
@@ -24,6 +28,7 @@ export const LOOKS = join(DATA, "looks");
 export const LOOK_TTL = 7 * 86400;
 const MAX_TRIES = 3;
 const NONE = /^(aucune?|rien|none)[\s.!]*$/i;
+const ANSWER = /^(voulu|faux|reste)\s*:\s*\S.{9,}/i;
 const SHEET = 1500; // px: about what a model sees of a picture without shrinking it
 const MAX_ZONES = 6;
 const MAX_FRAMES = 40;
@@ -35,8 +40,9 @@ export interface Look {
   refs: string[];
   noRef?: string; // why there is nothing to compare with
   sheets: { path: string; shows: string; code: string }[]; // code: its slow hash
+  eye?: Eye; // what someone without context said of these files
   tries: number;
-  signed?: { at: number; by: string; compared: string; defects: string; reason?: string };
+  signed?: { at: number; by: string; compared: string; defects: string; reason?: string; answers?: string[]; approved?: string };
 }
 
 export const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -249,6 +255,82 @@ export function makeLook(files: string[], refs: string[], noRef: string | undefi
   }
 }
 
+const includesAll = (shas: string[], l: Look) => l.files.every((f) => shas.includes(f.sha256));
+const shasOf = (l: Look) => l.files.map((f) => f.sha256);
+
+/** What the fresh eye sees, as JPEG in base64: each picture whole (a long page also in slices), each video as two boards of eight frames. */
+export function eyeImages(paths: string[], dir: string): string[] {
+  const out = join(dir, "eye.jpg");
+  const draw = (input: string[], filter: string) => {
+    const args = ["-v", "error", "-y", ...input, "-filter_complex", `${filter}`, "-map", "[body]", "-frames:v", "1", "-q:v", "2", out];
+    execFileSync("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"], timeout: 60_000 });
+    const jpeg = readFileSync(out).toString("base64");
+    rmSync(out);
+    return jpeg;
+  };
+  return paths.flatMap((path) => {
+    const { w, h, last } = measure(path);
+    if (VIDEO_RE.test(path)) {
+      const half = Math.max(last, 0.2) / 2;
+      // One picture (or nearly) has no second half: ffmpeg would find nothing there.
+      return (last > 0.2 ? [0, half] : [0]).map((from) =>
+        draw(
+          ["-ss", from.toFixed(2), ...(from ? [] : ["-t", half.toFixed(2)]), "-i", path],
+          `[0:v]fps=${8 / half},scale='min(450,iw)':-2,tile=4x2:padding=4[body]`,
+        ),
+      );
+    }
+    const whole = draw(["-i", path], flat(0, 2000, 2000, "body"));
+    const ratio = Math.max(w, h) / Math.min(w, h);
+    const n = ratio > 2.5 ? Math.min(6, Math.ceil(ratio / 2)) : 0; // a phone screen (2.2) stays whole
+    const slices = Array.from({ length: n }, (_, i) => {
+      const crop = h > w ? `crop=iw:ih/${n}:0:${i}*ih/${n}` : `crop=iw/${n}:ih:${i}*iw/${n}:0`;
+      return draw(["-i", path], `${flat(0, w, h, "all")};[all]${crop},scale=2000:2000:force_original_aspect_ratio=decrease[body]`);
+    });
+    return [whole, ...slices];
+  });
+}
+
+/**
+ * The look where a fresh eye called « amateur » some of these files (all of that look's files are
+ * among them), when nobody approved it since: neither an added file nor an older signature frees them.
+ * Leaving the weak file out of a set does.
+ */
+export function condemned(shas: string[], now: number): Look | undefined {
+  if (!existsSync(LOOKS)) return undefined;
+  const all = readdirSync(LOOKS)
+    .map(readLook)
+    .filter((l): l is Look => !!l && l.at > now - LOOK_TTL);
+  return all.find(
+    (l) => l.eye?.level === "amateur" && includesAll(shas, l) && !all.some((o) => o.signed?.approved && includesAll(shasOf(o), l)),
+  );
+}
+
+/**
+ * Show the files of a look to a fresh eye and keep what it says. The same files are not asked about
+ * twice: its first answer stands, a kinder one is not drawn by asking again. When nobody can answer
+ * (no quota left), the look can still be signed, and Badis reads that nobody else saw it.
+ */
+export function addEye(look: Look, ask: (images: string[]) => Eye): Eye {
+  const before = readdirSync(LOOKS)
+    .map(readLook)
+    .find((l) => l && l.id !== look.id && l.eye?.level && includesAll(shasOf(look), l) && includesAll(shasOf(l), look));
+  try {
+    look.eye =
+      before?.eye ??
+      ask(
+        eyeImages(
+          look.files.map((f) => f.path),
+          join(LOOKS, look.id),
+        ),
+      );
+  } catch (e) {
+    look.eye = { odd: [], failed: (e as Error).message.split("\n")[0].slice(0, 200) };
+  }
+  saveLook(look);
+  return look.eye;
+}
+
 export function saveLook(look: Look): void {
   mkdirSync(join(LOOKS, look.id), { recursive: true, mode: 0o700 });
   writeAtomic(lookFile(look.id), JSON.stringify(look, null, 1));
@@ -265,7 +347,7 @@ function readLook(id: string): Look | undefined {
 /** Sign a look: every code read on its sheet, what was compared, the defects left. Throws what is missing. */
 export function signLook(
   id: string,
-  f: { codes: string; compared: string; defects: string; reason?: string; by: string },
+  f: { codes: string; compared: string; defects: string; reason?: string; answers?: string[]; approved?: string; by: string },
   now: number,
 ): Look {
   const look = /^l-[0-9a-f]{6}$/.test(id) ? readLook(id) : undefined;
@@ -279,6 +361,20 @@ export function signLook(
   if (!NONE.test(f.defects.trim()) && !reason)
     throw new Error(
       'il reste des défauts : corrige-les et refais acr look sur le nouveau fichier. S\'il faut quand même le montrer (ébauche, avis demandé), ajoute --reason "<pourquoi>" : Badis lira les deux.',
+    );
+  if (!look.eye) throw new Error(`${id} : le relecteur neuf n'est pas passé. Refais acr look <fichier>.`);
+  const answers = (f.answers ?? []).map((a) => a.replace(/\s+/g, " ").trim());
+  if (answers.length !== look.eye.odd.length || answers.some((a) => !ANSWER.test(a)))
+    throw new Error(
+      `réponds à chaque point du relecteur neuf, dans l'ordre, par --answer "voulu : <pourquoi>", "faux : <ce qu'on voit vraiment>" ou "reste : <pourquoi le montrer quand même>". Un vrai défaut se corrige avant (nouveau fichier, nouveau contrôle) :\n${eyePoints(look.eye)}`,
+    );
+  if (NONE.test(f.defects.trim()) && answers.some((a) => /^reste/i.test(a)))
+    throw new Error("--defects « aucun » contredit une réponse « reste : … » : écris ce défaut");
+  const weak = f.approved ? undefined : condemned(shasOf(look), now);
+  if (weak?.eye)
+    throw new Error(
+      `le relecteur neuf juge ce visuel « amateur » : Badis ne le reçoit pas. Refais-le, ou change de méthode si c'est déjà la deuxième fois. ` +
+        `Si tu es sûr qu'il se trompe, demande à quelqu'un d'autre : acr ask "${id} : montrer quand même ${look.files.map((x) => x.path).join(", ")} ? <pourquoi>" --options "Oui|Non" (sans joindre l'image), puis signe avec --approved <q-…>.\n${eyePoints(weak.eye)}`,
     );
   const given = f.codes
     .toUpperCase()
@@ -298,6 +394,8 @@ export function signLook(
     compared: f.compared.trim().slice(0, 400),
     defects: f.defects.trim().slice(0, 400),
     reason: reason?.slice(0, 200),
+    answers: answers.map((a) => a.slice(0, 200)),
+    approved: f.approved,
   };
   saveLook(look);
   return look;
@@ -312,12 +410,25 @@ export function signedLook(sha: string, now: number): Look | undefined {
     .sort((a, b) => (b.signed?.at ?? 0) - (a.signed?.at ?? 0))[0];
 }
 
+/** The points of the fresh eye, numbered. */
+export const eyePoints = (eye: Eye) => eye.odd.map((p, i) => `  ${i + 1}. ${p}`).join("\n");
+
+/** What Badis reads of the fresh eye: each point, and what the author answers. */
+function eyeNote(look: Look): string {
+  const { eye, signed } = look;
+  if (!eye) return "";
+  if (eye.failed) return "\n**Relecteur neuf** : personne n'a pu relire, seul l'auteur a regardé.";
+  const approved = signed?.approved ? `, montré avec l'accord ${signed.approved}` : "";
+  const points = eye.odd.map((p, i) => `\n- ${p.slice(0, 200)} → ${signed?.answers?.[i] ?? ""}`).join("");
+  return `\n**Relecteur neuf** : niveau « ${eye.level} »${approved}.${points}`;
+}
+
 /** What Badis reads under the pictures of a question. */
 export function lookNote(looks: Look[]): string {
   return [...new Map(looks.map((l) => [l.id, l])).values()]
     .map((l) => {
       const ref = l.refs.length ? `comparé à ${l.refs.map((r) => basename(r)).join(", ")}` : `sans référence (${l.noRef})`;
-      return `**Contrôle avant envoi** (${l.files.map((x) => basename(x.path)).join(", ")}) : ${ref} ; regardé : ${l.signed?.compared} ; défauts restants : ${l.signed?.defects}${l.signed?.reason ? ` (montré quand même : ${l.signed.reason})` : ""}.`;
+      return `**Contrôle avant envoi** (${l.files.map((x) => basename(x.path)).join(", ")}) : ${ref} ; regardé : ${l.signed?.compared} ; défauts restants : ${l.signed?.defects}${l.signed?.reason ? ` (montré quand même : ${l.signed.reason})` : ""}.${eyeNote(l)}`;
     })
     .join("\n\n");
 }
@@ -328,7 +439,7 @@ export function refusal(paths: string[]): string {
     `pas encore regardé : ${paths.map((p) => basename(p)).join(", ")}. Badis ne reçoit un visuel qu'après contrôle de ce fichier exact :\n` +
     `  1. acr look ${paths.map((p) => `"${p}"`).join(" ")} --ref "<image de référence validée>"   (ou --no-ref "<pourquoi il n'y en a pas>")\n` +
     "  2. ouvre chaque planche avec Read, corrige les défauts (un fichier modifié est à contrôler de nouveau)\n" +
-    '  3. acr look sign <id> --codes "<code de chaque planche>" --compared "<ce que tu as vérifié>" --defects "aucun"\n' +
+    '  3. acr look sign <id> --codes "<code de chaque planche>" --compared "<ce que tu as vérifié>" --defects "aucun" --answer "<réponse à chaque point du relecteur neuf>"\n' +
     "Puis relance la même commande."
   );
 }
