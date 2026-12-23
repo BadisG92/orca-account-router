@@ -63,6 +63,7 @@ import {
   checkGeminiTerminalQuotaErrors,
   detectGeminiQuotaError,
   GEMINI_MODELS,
+  geminiOff,
   geminiTokensTodayMap,
   launchGeminiTerminal,
   loadGeminiFull,
@@ -273,6 +274,12 @@ function providerOption(): Provider {
   }
 }
 
+/** Stop here when Badis dropped Gemini agents (`gemini.off`), before anything is queued or picked. */
+function refuseGeminiOff(): void {
+  const off = geminiOff(loadConfig().gemini);
+  if (off) fail(`refused: ${off}`);
+}
+
 function request(provider: Provider = "claude"): PickRequest {
   if (!v.project) fail("--project is required");
   const project = realpathSync(resolve(v.project as string));
@@ -405,6 +412,7 @@ function cmdPick(): void {
     } catch (e) {
       fail((e as Error).message);
     }
+    refuseGeminiOff();
     const cfg = loadConfig();
     const t = now();
     const r = pickGemini(
@@ -473,6 +481,7 @@ function cmdLaunch(headless: boolean): void {
   }
   const task = (v.task as string) ?? fail("--task is required (a short title)");
   const prompt = promptText();
+  if (provider === "gemini") refuseGeminiOff();
   // Admission: no new agent while the Mac is saturated (admission.ts). A replay from the queue was
   // already admitted by `acr queue drain`; --force (Badis) skips the check.
   const fromQueue = process.env.ACR_FROM_QUEUE;

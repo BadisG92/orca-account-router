@@ -18,6 +18,7 @@ export interface GeminiAccount {
 }
 
 export interface GeminiConfig {
+  off?: string; // id of the question where Badis dropped Gemini agents: accounts hidden, launches refused
   pins?: Record<string, string>; // project path prefix -> gemini account id
   projects?: Record<string, string[]>; // gemini account id -> allowed project path globs
 }

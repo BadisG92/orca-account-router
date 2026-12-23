@@ -22,6 +22,9 @@ const {
   GEMINI_MODEL,
   GEMINI_MODELS,
   geminiHeadlessArgs,
+  geminiOff,
+  readGeminiAccounts,
+  readGeminiAccountsAsync,
   geminiProfileDir,
   geminiProfileEnv,
   linkGeminiProfile,
@@ -1349,5 +1352,28 @@ test("withGeminiLaunchLock: longer budget, live-PID protection past staleMs, dea
     assert.deepEqual(parentResult, ["child-enter", "child-exit"], "parent must wait for child to finish without stealing its lock");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Gemini dropped by Badis (gemini.off): no account is listed and a launch is refused with the reason", async () => {
+  assert.equal(geminiOff(undefined), undefined);
+  assert.equal(geminiOff({ pins: {} }), undefined);
+  assert.match(geminiOff({ off: "q-4983b2" }) ?? "", /q-4983b2/);
+  assert.deepEqual(readGeminiAccounts({ off: "q-4983b2" }), []);
+  assert.deepEqual(await readGeminiAccountsAsync({ off: "q-4983b2" }), []);
+
+  const home = mkdtempSync(join(tmpdir(), "acr-gemini-off-"));
+  try {
+    writeFileSync(join(home, "accounts.json"), JSON.stringify({ version: 1, accounts: [], gemini: { off: "q-4983b2" } }));
+    for (const cmd of ["pick", "launch"]) {
+      const r = spawnSync(process.execPath, ["src/cli.ts", cmd, "--provider", "gemini", "--project", ".", "--task", "x", "--prompt", "x"], {
+        env: { ...process.env, ACR_HOME: home },
+        encoding: "utf8",
+      });
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /refused: Gemini agents were dropped by Badis \(q-4983b2\)/);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

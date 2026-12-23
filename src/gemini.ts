@@ -172,8 +172,14 @@ export function parseGeminiAccounts(orcaResult: unknown, cfg?: GeminiConfig): Ge
   return out;
 }
 
-/** Read Orca-managed Antigravity accounts synchronously (CLI commands). Returns [] if Orca is unavailable. */
+/** Why Gemini agents may not run (`gemini.off` in accounts.json), or undefined when they may. */
+export function geminiOff(cfg?: GeminiConfig): string | undefined {
+  return cfg?.off ? `Gemini agents were dropped by Badis (${cfg.off}); use a Claude account (no --provider)` : undefined;
+}
+
+/** Read Orca-managed Antigravity accounts synchronously (CLI commands). Returns [] if Orca is unavailable or Gemini is off. */
 export function readGeminiAccounts(cfg?: GeminiConfig): GeminiAccount[] {
+  if (cfg?.off) return [];
   try {
     return withGeminiProfiles(parseGeminiAccounts(orca(["account", "list"], 8000), cfg));
   } catch {
@@ -183,6 +189,7 @@ export function readGeminiAccounts(cfg?: GeminiConfig): GeminiAccount[] {
 
 /** Read Orca-managed Antigravity accounts without blocking the event loop (for `facts.ts` / hub). */
 export async function readGeminiAccountsAsync(cfg?: GeminiConfig): Promise<GeminiAccount[] | undefined> {
+  if (cfg?.off) return [];
   try {
     const { stdout } = await runAsync("orca", ["account", "list", "--json"], { timeout: 8000, maxBuffer: 4 << 20 });
     const parsed = JSON.parse(stdout) as { ok?: boolean; result?: unknown };
