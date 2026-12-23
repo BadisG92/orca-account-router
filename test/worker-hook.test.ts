@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ASK_RULE, CHILD_LANGUAGE, shq, TEST_RULE, terminalCommand, workerSettings } from "../src/launch.ts";
+import { ASK_RULE, CHILD_LANGUAGE, JUDGEMENT_RULE, shq, TEST_RULE, terminalCommand, workerSettings } from "../src/launch.ts";
 import {
   askReminderText,
   economyRule,
@@ -113,9 +113,11 @@ test("an orchestrator's turn ending on a question with no acr ask in that turn g
 test("workers and orchestrators are told that only acr ask --badis notifies Badis (not Friday)", () => {
   assert.match(CHILD_LANGUAGE, /acr ask --badis/);
   assert.ok(CHILD_LANGUAGE.includes(TEST_RULE)); // workers, Claude and Gemini
+  assert.ok(CHILD_LANGUAGE.includes(JUDGEMENT_RULE));
   const a = { id: "perso", label: "p", configDir: "/c", role: "orchestrator" as const, models: ["*"], projects: ["*"] };
   const o = { project: "/p/ryze", name: "ryze", model: "opus", sessionId: "s1", startedAt: 0 };
   assert.ok(economyRule(o).includes(TEST_RULE)); // orchestrators but Friday
+  assert.ok(economyRule(o).includes(JUDGEMENT_RULE));
   assert.ok(orchestratorCommand(o, a, true).includes(`--append-system-prompt ${shq(`${ASK_RULE} ${economyRule(o)}`)} --resume s1`));
   assert.doesNotMatch(orchestratorCommand({ ...o, name: "friday" }, a, true), /append-system-prompt/);
 });
