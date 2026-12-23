@@ -12,7 +12,7 @@ const ACR = join(TMP, "acr");
 process.env.ACR_HOME = ACR;
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-const { busiest, drawCode, framePlan, LOOK_TTL, LOOKS, makeLook, newCode, signedLook, signLook, sha256, zones } = await import(
+const { addEye, busiest, drawCode, framePlan, LOOK_TTL, LOOKS, makeLook, newCode, signedLook, signLook, sha256, zones } = await import(
   "../src/look.ts"
 );
 const { loadApprovals } = await import("../src/approvals.ts");
@@ -37,6 +37,7 @@ function look(files: string[], refs: string[] = [ref]) {
     codes.push(newCode());
     return codes[codes.length - 1];
   });
+  addEye(l, () => ({ level: "correct", odd: [] })); // fresh-eye.test.ts
   return { l, codes };
 }
 const form = (codes: string[]) => ({ codes: codes.join(" "), compared: "visage, mains, arme, proportions", defects: "aucun", by: "t" });
@@ -77,7 +78,7 @@ test("once every sheet was opened it goes, and Badis reads what was compared and
   const a = loadApprovals().find((x) => x.id === r.stdout.trim());
   assert.match(
     a?.detail ?? "",
-    /^Contexte\.x+\n\n\*\*Contrôle avant envoi\*\* \(nib\.png\) : comparé à ref\.png .* défauts restants : main gauche floue \(montré quand même : ébauche\)\.$/,
+    /^Contexte\.x+\n\n\*\*Contrôle avant envoi\*\* \(nib\.png\) : comparé à ref\.png .* défauts restants : main gauche floue \(montré quand même : ébauche\)\.\n\*\*Relecteur neuf\*\* : niveau « correct »\.$/,
   );
 });
 

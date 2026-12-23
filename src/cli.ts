@@ -56,7 +56,8 @@ import {
 import { accountBurns, burnAlertText, mechanicalModel } from "./burn.ts";
 import { writeDashboard } from "./dashboard.ts";
 import { refreshFacts } from "./facts.ts";
-import { forceAllowed, freezeBlocks, loadFreeze, saveFreeze } from "./freeze.ts";
+import { forceAllowed, freezeBlocks, loadFreeze, lookApproved, saveFreeze } from "./freeze.ts";
+import { EYE_MODEL, type Eye, freshEye } from "./fresh-eye.ts";
 import {
   checkGeminiStartup,
   checkGeminiTerminalQuotaErrors,
@@ -120,7 +121,7 @@ import {
   trustAllowed,
 } from "./launch.ts";
 import { hasModelLimit, limitsFor, modelLimitFull } from "./limits.ts";
-import { type Look, lookNote, makeLook, refusal, sha256, signedLook, signLook } from "./look.ts";
+import { addEye, eyePoints, LOOKS, type Look, lookNote, makeLook, refusal, sha256, signedLook, signLook } from "./look.ts";
 import { refreshMediaBehind, refreshMediaOnce } from "./media-refresh.ts";
 import {
   askReminderText,
@@ -206,6 +207,7 @@ const { positionals, values: v } = parseArgs({
     codes: { type: "string" },
     compared: { type: "string" },
     defects: { type: "string" },
+    answer: { type: "string", multiple: true },
     agent: { type: "string" },
     written: { type: "string" },
     reset: { type: "string" },
@@ -2001,14 +2003,24 @@ function deliver(a: Approval, live = liveTerminals()): boolean {
   return true;
 }
 
+/** Ask the fresh eye, on an account allowed for this project: a short call, not an agent (no role or queue). */
+function askEye(images: string[]): Eye {
+  const r = choose({ project: mainRepoOf(process.cwd()) ?? process.cwd(), model: EYE_MODEL, size: "s" });
+  if (!r.ok) throw new Error(r.reason);
+  return freshEye(r.account, images, LOOKS);
+}
+
 /** `acr look`: the control sheets of a picture or video, then their signature (look.ts). */
 function cmdLook(): void {
   const args = positionals.slice(1);
   if (args[0] === "sign") {
     const by = process.env.ORCA_TERMINAL_HANDLE ?? "terminal";
     const { codes = "", compared = "", defects = "" } = v;
+    const { approved, answer: answers } = v;
+    if (approved && !lookApproved(args[1] ?? "", approved, loadApprovals(), loadRoles().jarvis))
+      fail(`--approved ${approved} : il faut un « oui » de Jarvis ou de Badis à une question qui cite ${args[1]}`);
     try {
-      const look = signLook(args[1] ?? "", { codes, compared, defects, reason: v.reason, by }, now());
+      const look = signLook(args[1] ?? "", { codes, compared, defects, reason: v.reason, answers, approved, by }, now());
       console.log(`${look.id} signé : ${look.files.map((f) => basename(f.path)).join(", ")} peut partir (acr ask|tell --badis).`);
     } catch (e) {
       fail((e as Error).message);
@@ -2019,7 +2031,7 @@ function cmdLook(): void {
   const refs = (v.ref ?? []).map(real);
   const noRef = v["no-ref"]?.trim();
   if (!args.length)
-    fail('usage: acr look <file>… --ref <image>… | --no-ref "<why>" ; acr look sign <id> --codes … --compared … --defects …');
+    fail('usage: acr look <file>… --ref <image>… | --no-ref "<why>" ; acr look sign <id> --codes … --compared … --defects … --answer …');
   if (!refs.length && !noRef) fail('--ref <image de référence validée>, ou --no-ref "<pourquoi il n\'y en a pas>"');
   const files = args.map(real);
   if (refs.some((r) => files.some((f) => sha256(f) === sha256(r)))) fail("la référence est le fichier lui-même");
@@ -2030,8 +2042,14 @@ function cmdLook(): void {
     console.log(
       "Cherche : visage, yeux, mains, nombre de membres, arme et accessoires, proportions, éléments coupés ou disparus, texte, mouvement.",
     );
+    const eye = addEye(look, askEye);
+    if (eye.failed)
+      console.log(`Relecteur neuf indisponible (${eye.failed}) : Badis le lira. Regarde comme si tu ne connaissais pas le projet.`);
+    else
+      console.log(`Un relecteur neuf, sans contexte, le juge « ${eye.level} ». Ce qui lui paraît bizarre :\n${eyePoints(eye) || "  rien"}`);
     console.log(
-      `Puis : acr look sign ${look.id} --codes "<dans l'ordre>" --compared "<ce que tu as vérifié>" --defects "aucun" (s'il en reste : corrige, puis recommence)`,
+      `Puis : acr look sign ${look.id} --codes "<dans l'ordre>" --compared "<ce que tu as vérifié>" --defects "aucun" (s'il en reste : corrige, puis recommence)` +
+        (eye.odd.length ? `, et pour chacun de ses ${eye.odd.length} points, dans l'ordre : --answer "voulu|faux|reste : <pourquoi>"` : ""),
     );
   } catch (e) {
     fail((e as Error).message);

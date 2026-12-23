@@ -40,6 +40,24 @@ export function badisSaidYes(approved: string | undefined, approvals: Approval[]
 }
 
 /**
+ * Did someone other than the author agree to show Badis a visual the fresh eye calls « amateur »
+ * (look.ts)? A « oui » from Badis or Jarvis to a question naming that look; Jarvis's own question
+ * is typed back to him, so only Badis can answer that one.
+ */
+export function lookApproved(id: string, approved: string, approvals: Approval[], jarvis: string | undefined): boolean {
+  if (badisSaidYes(approved, approvals)) return approvals.some((x) => x.id === approved && x.question.includes(id));
+  return approvals.some(
+    (x) =>
+      x.id === approved &&
+      x.status === "answered" &&
+      x.by === "jarvis" &&
+      x.terminal !== jarvis &&
+      x.question.includes(id) &&
+      YES.test(x.answer ?? ""),
+  );
+}
+
+/**
  * --force (start although the Mac is saturated) is Badis's: refused to anything launched by acr
  * (ACR_ROLE) or running inside a Claude Code session (CLAUDECODE, which covers Jarvis's home
  * terminal), unless it cites a question he answered "oui". A plain shell is Badis. Like roles.ts,
