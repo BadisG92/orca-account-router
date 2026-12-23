@@ -538,6 +538,66 @@ export function modelLimit(errorText: string): string | undefined {
   return m[1];
 }
 
+/** The account's own limit that stopped an agent (not a per-model one, see modelLimit). */
+export interface AccountLimit {
+  kind: "5h" | "week";
+  resetsAt?: number; // epoch seconds; unknown when neither the entry nor its text says it
+  at: number; // when the agent hit it (epoch seconds)
+  uuid: string; // the error entry: one id per event
+}
+
+/** « You've hit your 5-hour limit · resets 4:40am (Europe/Paris) », « … weekly limit · resets Dec 24 at 9pm … ». */
+const ACCOUNT_LIMIT =
+  /You've hit your (5-hour|session|weekly) limit(?: · resets (?:([A-Z][a-z]{2}) (\d{1,2}) at )?(\d{1,2})(?::(\d{2}))?(am|pm))?/;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The account limit a text names, with its next reset after `from` in the Mac's own time zone (pure). */
+export function parseAccountLimit(text: string, from: number): Pick<AccountLimit, "kind" | "resetsAt"> | undefined {
+  const m = ACCOUNT_LIMIT.exec(text);
+  if (!m) return undefined;
+  const kind = m[1] === "weekly" ? "week" : "5h";
+  if (!m[4]) return { kind };
+  const d = new Date(from * 1000);
+  if (m[2]) d.setMonth(MONTHS.indexOf(m[2]), Number(m[3]));
+  d.setHours((Number(m[4]) % 12) + (m[6] === "pm" ? 12 : 0), Number(m[5] ?? 0), 0, 0);
+  // No year (« Jan 2 » read in December), or no day (« 4:40am » read at 11 pm): the next one.
+  if (d.getTime() / 1000 < from - 60) m[2] ? d.setFullYear(d.getFullYear() + 1) : d.setDate(d.getDate() + 1);
+  return { kind, resetsAt: Math.floor(d.getTime() / 1000) };
+}
+
+/**
+ * The account limit the conversation stopped on, or undefined when its last entry is anything else (a
+ * running turn, a reply, another error, a per-model limit). Local commands typed since do not count.
+ */
+export function accountLimit(file: string): AccountLimit | undefined {
+  const entries = tailLines(file, 256 * 1024);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.isSidechain || (e.type === "user" && outsideTurn(e))) continue;
+    if (e.type === "user") return undefined;
+    if (e.type !== "assistant") continue;
+    if (e.isApiErrorMessage !== true) return undefined;
+    const text = entryText(e)?.text ?? "";
+    const at = epoch(e.timestamp) ?? 0;
+    const said = modelLimit(text) ? undefined : parseAccountLimit(text, at);
+    if (!said) return undefined;
+    const exact = (e.quotaLimits as { resetsAt?: unknown } | null | undefined)?.resetsAt;
+    return { ...said, ...(typeof exact === "number" ? { resetsAt: exact } : {}), at, uuid: String(e.uuid ?? "") };
+  }
+  return undefined;
+}
+
+/** The model that wrote the conversation's last reply (an agent can have been switched with /model). */
+export function lastModel(file: string): string | undefined {
+  const entries = tailLines(file, TAIL_BYTES);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    const model = (e.message as { model?: unknown } | undefined)?.model;
+    if (e.type === "assistant" && !e.isSidechain && typeof model === "string" && model.startsWith("claude-")) return model;
+  }
+  return undefined;
+}
+
 /** Folder name Claude Code keeps a working directory's transcripts in (every non-alphanumeric is "-"). */
 export function projectDirName(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, "-");

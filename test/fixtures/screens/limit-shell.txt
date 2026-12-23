@@ -1,0 +1,7 @@
+  ⎿  You've hit your 5-hour limit · resets 4:40am (Europe/Paris)
+∷ Usage limit reached · set to continue automatically at 4:40am
+──────────────────────────────────────────
+❯
+──────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 4:40am
+  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage

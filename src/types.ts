@@ -40,6 +40,9 @@ export interface Config {
   // Folders whose projects an agent may trust on its own when Claude Code asks "do you trust this
   // folder?" (the owner's own code). Anything else waits for the owner.
   trustedRoots: string[];
+  // Badis's standing permission to resume an agent blocked by its account's limit on another of his
+  // accounts (move.ts): `by` is the acr question he answered « oui ». Absent or not allowed: no move.
+  autoMove?: { allowed: boolean; by: string };
   // Optional overrides (pins, project allowlists) for Orca-managed Antigravity (Gemini) accounts.
   gemini?: GeminiConfig;
 }
@@ -75,6 +78,10 @@ export interface Session {
   paneKey?: string; // Orca pane key of that terminal (agent status events name panes this way)
   cwd?: string; // that terminal's working directory (an Orca worktree): where its transcript is kept
   parent?: string; // Orca terminal handle of the orchestrator that launched it (gets notified)
+  // Agent moved to `account` because its account was full (move.ts): the account it left, and the
+  // Claude Code session it goes on in (a fork: the original conversation stays as it was).
+  movedFrom?: string;
+  claudeSession?: string;
 }
 
 export interface Orchestrator {
@@ -110,6 +117,9 @@ export interface PickRequest {
   // The requested model's own weekly use per account (same reading): counts instead of the
   // account's week when higher.
   modelWeek?: Record<string, { usedPct: number; resetsAt: number | null }>;
+  // Moving a blocked agent (move.ts): agents each account already received in the last 5 hours. The
+  // accounts that received the fewest come first, so that one full account does not fill the next.
+  received?: Record<string, number>;
 }
 
 export interface AccountState {
@@ -117,6 +127,9 @@ export interface AccountState {
   loggedIn: boolean;
   usage?: Usage;
   inFlight: Size[]; // sessions launched since the last usage snapshot of this account
+  // Agents working on it now and how fast its 5-hour window rises, in points per hour (pace.ts).
+  // Absent = not read: the account is judged on its current use only.
+  load?: { agents: number; perHour: number };
 }
 
 export type PickResult = { ok: true; account: Account; reason: string } | { ok: false; reason: string };
