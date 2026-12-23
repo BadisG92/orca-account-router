@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { applyAnswer, deliverAnswer, typeInto } from "./actions.ts";
+import { applyAnswer, deliverAnswer, heldTerminals, holdTerminal, typeInto } from "./actions.ts";
 import {
   admission,
   liveItems,
@@ -112,8 +112,11 @@ import {
   orca,
   parseEffort,
   readLiveTerminals,
+  readStartupScreen,
+  resumeCommand,
   runHeadless,
   type StartupOutcome,
+  screenText,
   startScreenCovered,
   startupAlert,
   type TrustRule,
@@ -123,6 +126,8 @@ import {
 import { hasModelLimit, limitsFor, modelLimitFull } from "./limits.ts";
 import { addEye, condemned, eyePoints, LOOKS, type Look, lookNote, makeLook, refusal, sha256, signedLook, signLook } from "./look.ts";
 import { refreshMediaBehind, refreshMediaOnce } from "./media-refresh.ts";
+import { autoMoveAllowed, limitOnScreen, moveTargets, resumeModel, workerPid } from "./move.ts";
+import { type MoveResult, type MoverDeps, moveAgent, type Running } from "./mover.ts";
 import {
   askReminderText,
   desiredAccount,
@@ -144,6 +149,7 @@ import {
   startTerminal,
   unaskedQuestion,
 } from "./orchestrator.ts";
+import { withLoads } from "./pace.ts";
 import { effectivePct, eligible, pick } from "./pick.ts";
 import { brokenMedia, discardCopies, freezeMedia, sweepCopies } from "./question-media.ts";
 import { launchAllowed } from "./roles.ts";
@@ -159,9 +165,30 @@ import {
   saveStatus,
   statusNote,
 } from "./status.ts";
-import { accountStates, CONFIG_FILE, DATA, ensureData, HOME, loadConfig, logSession, readSessions, writeAtomic } from "./store.ts";
-import { backgroundRunning, findByPrompt, findBySessionId, lastApiError, lastMessages, lastTurnEnd, modelLimit } from "./transcript.ts";
-import type { AccountState, Effort, Orchestrator, PickRequest, Provider, Session, Size } from "./types.ts";
+import {
+  accountStates,
+  CONFIG_FILE,
+  DATA,
+  ensureData,
+  HOME,
+  loadConfig,
+  logSession,
+  readSessionLog,
+  readSessions,
+  writeAtomic,
+} from "./store.ts";
+import {
+  accountLimit,
+  backgroundRunning,
+  findByPrompt,
+  findBySessionId,
+  lastApiError,
+  lastMessages,
+  lastModel,
+  lastTurnEnd,
+  modelLimit,
+} from "./transcript.ts";
+import type { Account, AccountState, Effort, Orchestrator, PickRequest, Provider, Session, Size } from "./types.ts";
 import { checkVideo, MAX_VIDEOS, probeVideo } from "./video.ts";
 
 // A value that starts with a dash (--extra-args "--channels x") must be glued to its option for
@@ -303,7 +330,8 @@ function refresh(opts: { skipGemini?: boolean } = {}): void {
  */
 function choose(req: PickRequest, readModelLimits = false) {
   const cfg = loadConfig();
-  const states = accountStates(cfg);
+  const sessions = readSessions();
+  const states = withLoads(accountStates(cfg, sessions), sessions, now());
   if (readModelLimits && !req.account && hasModelLimit(req.model)) req = { ...req, ...modelLimitsFor(states, req) };
   const r = pick(cfg, states, req, now(), HOME);
   const skipped = Object.entries(req.modelFull ?? {}).map(([id, why]) => `${id} ${why}`);
@@ -1569,6 +1597,12 @@ function reportTurnEnd(
   extra: { report?: string; background?: string[] } = {},
 ): Record<string, unknown> {
   const event: Record<string, unknown> = {};
+  // Stopped by its account's own limit: the mover resumes it elsewhere or says why not (one line
+  // either way), so nothing is told here.
+  if (told !== "done" && session.provider !== "gemini" && stoppedByAccountLimit(session, transcript)) {
+    startMover();
+    return { outcome: "account limit: left to acr move" };
+  }
   if (told === "blocked") {
     if (!turn && transcript) turn = lastTurnEnd(transcript)?.turn || undefined;
     const switched = switchModelOnLimit(session, transcript);
@@ -1587,6 +1621,263 @@ function reportTurnEnd(
   const moved = parent === session.parent ? "" : ` (parent gone, told project orchestrator ${parent})`;
   return { ...event, outcome: `${how} ${told}${extra.background?.length ? " (background tasks running)" : ""}${moved}` };
 }
+
+/** Does the agent's conversation end on its account's own limit? Unreadable: no, so that it is reported as usual. */
+function stoppedByAccountLimit(session: Session, transcript: string | undefined): boolean {
+  try {
+    const file = transcript ?? findTranscript(session, undefined);
+    return !!file && !!accountLimit(file);
+  } catch {
+    return false;
+  }
+}
+
+// --- moving blocked agents (rules: move.ts, sequence: mover.ts) ----------------------------------
+
+const MOVER = join(DATA, "mover"); // its lock: one mover at a time, so that each choice counts the previous ones
+
+/** Look at every agent for one blocked by its account's limit, in a process of its own (a move takes up to a minute). */
+function startMover(): void {
+  spawn(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "move"], {
+    detached: true,
+    stdio: "ignore",
+    // Not the caller's identity: started from a worker's hook, it acts for acr.
+    env: { ...process.env, ACR_ROLE: "", ORCA_TERMINAL_HANDLE: "" },
+  }).unref();
+}
+
+/**
+ * `acr move` (from acr tick and the end-of-turn events): every blocked agent, one after the other.
+ * `acr move <id> [account]`: that agent, by hand, with the same guards.
+ */
+function cmdMove(): void {
+  const [, id, to] = positionals;
+  if (id) {
+    const s = readSessions().find((x) => x.id === id) ?? fail(`no agent ${id}`);
+    const allowed = launchAllowed(process.env, s.project);
+    if (!allowed.ok) fail(allowed.reason);
+    if (to && !loadConfig().accounts.some((a) => a.id === to)) fail(`unknown account "${to}"`);
+    const r = withLock(MOVER, () => moveOne(s, to), { timeoutMs: 180_000 });
+    if (!r) return;
+    console.log(r.outcome === "moved" ? `${id}: ${r.from} -> ${r.to} (${r.why})` : `${id}: ${r.outcome}: ${r.why}`);
+    if (r.outcome !== "moved") process.exit(2);
+    return;
+  }
+  withLock(
+    MOVER,
+    () => {
+      const live = liveTerminals();
+      releaseHeld(live);
+      retellMoves();
+      for (const s of readSessions()) {
+        if (s.provider === "gemini" || s.mode !== "terminal" || !s.terminal || !live.has(s.terminal)) continue;
+        try {
+          moveOne(s);
+        } catch (e) {
+          const why = (e as Error).message.split("\n")[0].slice(0, 200);
+          logNotify({ source: "move", matched: s.id, outcome: `error: ${why}` });
+          // Its « bloqué » notice was left to the mover: an error must not keep it silent.
+          if (stoppedByAccountLimit(s, undefined))
+            moverDeps.tell(
+              s,
+              "error",
+              `[acr] L'agent « ${s.task} » est arrêté par la limite du compte ${s.account}, et acr n'a pas pu le déplacer : ${why}.`,
+            );
+        }
+      }
+    },
+    { wait: false },
+  );
+}
+
+function moveOne(s: Session, to?: string): MoveResult {
+  const r = moveAgent(s, moverDeps, to);
+  // Every agent is looked at every 5 minutes: only what was decided on a blocked one is worth a line.
+  if (r.outcome !== "left") {
+    logNotify({ source: "move", matched: s.id, ...r });
+    if (r.outcome === "moved") refresh();
+  }
+  return r;
+}
+
+/** Let messages through again to a terminal where Claude Code is back (or that is closed). */
+function releaseHeld(live: Set<string>): void {
+  if (!live.size) return; // Orca does not answer
+  for (const t of heldTerminals()) {
+    try {
+      if (!live.has(t) || readStartupScreen(screenText(t)).kind === "ready") holdTerminal(t, false);
+    } catch {
+      // unreadable: held until the next look
+    }
+  }
+}
+
+// Lines about moves that reached no orchestrator (Orca busy, orchestrator restarting): told again at
+// the next looks, for a day.
+const UNTOLD = join(DATA, "move-untold.json");
+type Untold = Record<string, { session: Session; event: string; text: string; at: number }>;
+
+function changeUntold(fn: (all: Untold) => void): void {
+  withLock(UNTOLD, () => {
+    const all = readUntold();
+    fn(all);
+    writeAtomic(UNTOLD, JSON.stringify(all));
+  });
+}
+
+function readUntold(): Untold {
+  try {
+    return JSON.parse(readFileSync(UNTOLD, "utf8"));
+  } catch {
+    return {}; // none yet
+  }
+}
+
+function retellMoves(): void {
+  for (const [id, x] of Object.entries(readUntold())) {
+    if (x.at < now() - 86400 || tellMove(x.session, x.event, x.text)) changeUntold((all) => void delete all[id]);
+  }
+}
+
+/** Tell the agent's orchestrator, once per event; false when it could not be told now. */
+function tellMove(s: Session, event: string, text: string): boolean {
+  // Marked only once there is someone to tell: Orca, when busy, lists no terminal for a while.
+  const parent = s.parent && parentTerminal(s.parent, s.project, liveTerminals());
+  if (!parent) return false;
+  if (!markOnce(`${s.id}:move`, event)) return true;
+  try {
+    tellParent(parent, text);
+    logNotify({ source: "move", matched: s.id, told: text });
+    return true;
+  } catch {
+    markOnce(`${s.id}:move`, "");
+    return false;
+  }
+}
+
+const processes = () =>
+  execFileSync("ps", ["-Axww", "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 256 << 20, timeout: 10_000 }).split("\n");
+
+/** The resume command of an agent stopped by the mover: `to` = the new conversation, none = the original. */
+const resumeLine = (s: Session, account: Account, at: Running, to?: string) =>
+  resumeCommand(account, {
+    cwd: at.cwd,
+    model: s.model,
+    effort: s.effort,
+    settingsFile: join(HOOKS_DIR, `${s.id}.json`),
+    review: changesCode(s.model),
+    from: at.conversation,
+    to,
+  });
+
+const moverDeps: MoverDeps = {
+  now,
+  home: HOME,
+  sleep: (ms) => void sleepMs(ms),
+  config: () => loadConfig(),
+  facts: (s, to) => {
+    const file = findTranscript(s, undefined);
+    let limit = file ? accountLimit(file) : undefined;
+    const none = { session: s, screen: [], background: 0, log: [], states: [], request: {}, allowed: false };
+    if (file && !limit) return none; // the usual case: not blocked, nothing else to read
+    let screen: string[] = [];
+    try {
+      screen = screenText(s.terminal as string).split("\n");
+    } catch {
+      // unreadable: left alone
+    }
+    // Not for a moved agent: its new conversation may not be written yet, and the old notice still shows.
+    if (!s.claudeSession) limit ??= limitOnScreen(screen, now());
+    if (!limit) return none;
+    const cfg = loadConfig();
+    const sessions = readSessions();
+    const states = withLoads(accountStates(cfg, sessions), sessions, now());
+    const from = cfg.accounts.find((a) => a.id === s.account);
+    const model = (file && lastModel(file)) || s.model;
+    const req: PickRequest = { project: s.project, model: resumeModel(s.model, model), size: s.size };
+    const allowed = autoMoveAllowed(cfg, loadApprovals());
+    return {
+      session: s,
+      limit,
+      screen,
+      status: from && moverDeps.running(s, from)?.status,
+      background: file ? backgroundRunning(file).length : 0,
+      log: readSessionLog(),
+      states,
+      // Fable's own limit is asked of the other accounts only when a move can follow (at most hourly).
+      request: allowed && from && hasModelLimit(model) ? modelLimitsFor(moveTargets(states, from), req) : {},
+      allowed,
+      to,
+      failed: readNotified(NOTIFIED)[`${s.id}:move-failed`],
+      lastModel: model,
+    };
+  },
+  running: (s, account): Running | undefined => {
+    try {
+      const pid = workerPid(processes(), s.id);
+      if (!pid) return undefined;
+      const j = JSON.parse(readFileSync(join(account.configDir, "sessions", `${pid}.json`), "utf8"));
+      if (typeof j.sessionId !== "string" || typeof j.cwd !== "string") return undefined;
+      return { pid, conversation: j.sessionId, cwd: j.cwd, status: j.status };
+    } catch {
+      return undefined; // not on that account, or ps did not answer
+    }
+  },
+  stop: (pid) => {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // just ended by itself
+    }
+    for (let i = 0; i < 60 && pidAlive(pid); i++) sleepMs(250);
+    sleepMs(1000); // the shell takes its terminal back
+    return !pidAlive(pid);
+  },
+  resume: (s, to, at, conversation) => {
+    const terminal = s.terminal as string;
+    orca(["terminal", "send", "--terminal", terminal, "--text", resumeLine(s, to, at, conversation), "--enter"]);
+    let why: string | undefined;
+    const outcome = answerStartupScreens(terminal, rootsRule(loadConfig().trustedRoots, at.cwd), {
+      resume: "summary",
+      report: (reason, screen) => {
+        why = reason;
+        logNotify({ source: "move", matched: s.id, blocked: reason, screen: screen.split("\n").slice(-14).join("\n") });
+      },
+    });
+    return { outcome, why };
+  },
+  alive: (s) => workerPid(processes(), s.id) !== undefined,
+  restore: (s, from, at) => {
+    const terminal = s.terminal as string;
+    orca(["terminal", "send", "--terminal", terminal, "--text", resumeLine(s, from, at), "--enter"]);
+    answerStartupScreens(terminal, rootsRule(loadConfig().trustedRoots, at.cwd), { resume: "full" });
+    return moverDeps.running(s, from) !== undefined;
+  },
+  hold: (s, on) => holdTerminal(s.terminal as string, on),
+  say: (s, text) => {
+    try {
+      // « Resume from summary » compacts first: wait for the input box.
+      orca(["terminal", "wait", "--terminal", s.terminal as string, "--for", "tui-idle", "--timeout-ms", "60000"]);
+    } catch {
+      // still busy: Claude Code queues the line
+    }
+    try {
+      return typeAndConfirm(s.terminal as string, text);
+    } catch {
+      return false;
+    }
+  },
+  log: logSession,
+  failed: (s, limit) => void markOnce(`${s.id}:move-failed`, limit),
+  state: (id, state) => void writeAgentState(id, state, now()),
+  tell: (s, event, text) => {
+    if (!s.parent || tellMove(s, event, text)) return;
+    logNotify({ source: "move", matched: s.id, outcome: "not told yet: no orchestrator answers", text });
+    changeUntold((all) => {
+      all[s.id] = { session: s, event, text, at: now() };
+    });
+  },
+};
 
 /** The agent's launching terminal, or its project's orchestrator once that terminal is gone (notifyTarget). */
 function parentTerminal(parent: string, project: string, live: Set<string>): string | undefined {
@@ -1912,6 +2203,8 @@ function confirmedTurnEnd(
 function findTranscript(s: Session, claudeSession: string | undefined): string | undefined {
   const projects = join(loadConfig().accounts[0]?.configDir ?? join(HOME, ".claude"), "projects");
   const promptFile = join(DATA, "prompts", `${s.id}.md`);
+  // A moved agent goes on in another conversation (move.ts), whose id is known.
+  if (!claudeSession && s.claudeSession) return findBySessionId(projects, s.claudeSession);
   return (
     (claudeSession && findBySessionId(projects, claudeSession)) ||
     (existsSync(promptFile) ? findByPrompt(projects, s.ts, readFileSync(promptFile, "utf8"), { cwd: s.cwd }) : undefined)
@@ -2379,6 +2672,7 @@ const commands: Record<string, () => void> = {
   },
   "flush-outbox": cmdFlushOutbox,
   "recheck-waiting": cmdRecheckWaiting,
+  move: cmdMove,
   notify: () => {
     if (v.state === "working") cmdNotifyWorking();
     cmdNotify();
@@ -2410,6 +2704,7 @@ const commands: Record<string, () => void> = {
         },
         redeliver, // questions Jarvis or Friday could not receive yet
         catchMissedTurnEnds, // agents whose end of turn Orca did not report
+        startMover, // agents stopped by their account's limit: resumed on another one (detached)
         watchClaudeStatus, // stalled orchestrators: is Claude itself down?
         warnBurn, // accounts heading for their weekly wall before the reset: Friday tells Badis
         keepWarm, // token plan experiment: two orchestrators kept warm for 48 h

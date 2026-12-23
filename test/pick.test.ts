@@ -272,3 +272,11 @@ test("for Fable, the account's own Fable week counts when fuller than its week",
   assert.ok(plain.ok && plain.account.id === "a");
   assert.match(r.reason, /7d 40%/);
 });
+
+test("a model given by its full id matches an account's alias, with the alias's weight", () => {
+  const a = acct("a", "worker", { models: ["opus", "fable"] });
+  const full = { ...req, model: "claude-fable-5-2" };
+  assert.ok(pick(cfg([a]), [state(a, 70)], full, NOW, HOME).ok);
+  assert.equal(pick(cfg([a]), [state(a, 80)], full, NOW, HOME).ok, false, "Fable counts double: 80 + 16 > 90");
+  assert.equal(pick(cfg([a]), [state(a, 0)], { ...req, model: "claude-haiku-5-5" }, NOW, HOME).ok, false);
+});

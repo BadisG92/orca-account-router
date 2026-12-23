@@ -16,26 +16,36 @@ export function projectsDir(): string {
 }
 
 // Transcript of each acr agent, found once per process (a miss is retried after a minute). A
-// transcript already attributed to one agent is never given to another.
+// transcript already attributed to one agent is never given to another. A moved agent goes on in
+// another conversation (claudeSession): it is looked up again, or it would show as still blocked.
 const transcriptOf = new Map<string, string>();
 const missAt = new Map<string, number>();
 
-export function agentTranscript(s: { id: string; ts: number; cwd?: string; provider?: Provider }): string | undefined {
-  const hit = transcriptOf.get(s.id);
+export function agentTranscript(s: {
+  id: string;
+  ts: number;
+  cwd?: string;
+  provider?: Provider;
+  claudeSession?: string;
+}): string | undefined {
+  const key = s.claudeSession ?? s.id;
+  const hit = transcriptOf.get(key);
   if (hit) return hit;
   const t = Date.now() / 1000;
-  if ((missAt.get(s.id) ?? 0) > t - 60) return undefined;
+  if ((missAt.get(key) ?? 0) > t - 60) return undefined;
   const claimed = new Set(transcriptOf.values());
   let f: string | undefined;
   if (s.provider === "gemini") {
     f = findGeminiTranscript(s, { claimed });
+  } else if (s.claudeSession) {
+    f = findBySessionId(projectsDir(), s.claudeSession);
   } else {
     const promptFile = join(DATA, "prompts", `${s.id}.md`);
     const prompt = existsSync(promptFile) ? readFileSync(promptFile, "utf8") : "";
     f = prompt ? findByPrompt(projectsDir(), s.ts, prompt, { cwd: s.cwd, claimed }) : undefined;
   }
-  if (f) transcriptOf.set(s.id, f);
-  else missAt.set(s.id, t);
+  if (f) transcriptOf.set(key, f);
+  else missAt.set(key, t);
   return f;
 }
 

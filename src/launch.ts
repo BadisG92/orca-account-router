@@ -40,9 +40,16 @@ export function newSessionId(): string {
   return `${stamp}-${randomBytes(3).toString("hex")}`;
 }
 
+/** Longer than any wait acr asks Orca for (60 s): a frozen Orca must not hold a caller (and its lock) for ever. */
+const ORCA_TIMEOUT_MS = 90_000;
+
 /** Run Orca's CLI and return the parsed `result` of its JSON output. */
 export function orca(args: string[], timeoutMs?: number): any {
-  const out = execFileSync("orca", [...args, "--json"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
+  const out = execFileSync("orca", [...args, "--json"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: timeoutMs ?? ORCA_TIMEOUT_MS,
+  });
   const parsed = JSON.parse(out);
   if (parsed.ok === false) throw new Error(`orca ${args[0]} ${args[1] ?? ""}: ${JSON.stringify(parsed.error ?? parsed)}`);
   return parsed.result;
@@ -65,9 +72,31 @@ export function terminalCommand(
   settingsFile?: string,
   review = false,
 ): string {
+  return `${CHILD_ENV} ${workerClaude(a, model, effort, settingsFile, review)} "$(cat ${shq(promptFile)})"`;
+}
+
+function workerClaude(a: Account, model: string, effort?: Effort, settingsFile?: string, review = false): string {
   const settings = settingsFile ? ` --settings ${shq(settingsFile)}` : "";
   const system = review ? `${CHILD_LANGUAGE} ${REVIEW_RULE}` : CHILD_LANGUAGE;
-  return `${CHILD_ENV} CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)}${effortFlag(effort)}${settings} --append-system-prompt ${shq(system)} "$(cat ${shq(promptFile)})"`;
+  return `CLAUDE_CONFIG_DIR=${shq(a.configDir)} claude --model ${shq(model)}${effortFlag(effort)}${settings} --append-system-prompt ${shq(system)}`;
+}
+
+/**
+ * The shell command that resumes a blocked worker's conversation on account `a` (move.ts), as it was
+ * launched: same folder, model, effort, hooks and system prompt. `--fork-session`: it goes on in a
+ * new conversation (`to`), the original (`from`) stays untouched. The account dialog is turned off
+ * with Claude Code's documented variable, as for orchestrators: only call this with Badis's
+ * permission recorded (autoMoveAllowed). Without `to` (a failed move): the original conversation
+ * itself, on its own account, where no dialog has to be turned off.
+ */
+export function resumeCommand(
+  a: Account,
+  opts: { cwd: string; model: string; effort?: Effort; settingsFile: string; review: boolean; from: string; to?: string },
+): string {
+  const claude = workerClaude(a, opts.model, opts.effort, opts.settingsFile, opts.review);
+  const start = `clear; cd ${shq(opts.cwd)} && ${CHILD_ENV}`;
+  if (!opts.to) return `${start} ${claude} --resume ${shq(opts.from)}`;
+  return `${start} ${NO_ACCOUNT_DIALOG} ${claude} --resume ${shq(opts.from)} --fork-session --session-id ${shq(opts.to)}`;
 }
 
 const ACR_BIN = join(import.meta.dirname, "..", "bin", "acr");
@@ -192,7 +221,7 @@ export function isTrusted(project: string, roots: string[]): boolean {
   });
 }
 
-function screenText(handle: string): string {
+export function screenText(handle: string): string {
   // --screen returns the visible screen; the default "tail" can miss the last menu lines.
   const t = orca(["terminal", "read", "--terminal", handle, "--screen"]).terminal;
   return (t?.tail ?? []).join("\n");
@@ -225,7 +254,8 @@ export type StartupScreen =
       /** Claude Code's footer is drawn below the dialog: a dialog already answered, left on screen. */
       readyBelow: boolean;
     }
-  | { kind: "resume"; summarySelected: boolean; readyBelow: boolean }
+  | { kind: "resume"; summarySelected: boolean; fullSelected: boolean; readyBelow: boolean }
+  | { kind: "account" } // « This session belongs to another account » / « Copy this session to …? »: never answered by acr
   | { kind: "auto-mode" }
   | { kind: "onboarding" }
   | { kind: "ready" }
@@ -252,6 +282,7 @@ function footerIndex(lines: string[]): number {
   const hit = tail.filter(([l]) => FOOTER.test(l)).pop();
   return hit ? hit[1] : -1;
 }
+const ACCOUNT_SCREEN = /^\s*(This session belongs to another account|Copy this session to .+\?)\s*$/;
 const DIALOG_LINE = /No, exit|Yes, I trust this|Trust this (folder|repository)|Resume from summary \(instant|Resume full session as-is/;
 
 export function readStartupScreen(text: string): StartupScreen {
@@ -259,6 +290,9 @@ export function readStartupScreen(text: string): StartupScreen {
   const lastIndex = (re: RegExp) => lines.reduce((at, l, i) => (re.test(l) ? i : at), -1);
   const footer = footerIndex(lines);
   const readyBelow = footer >= 0 && footer > lastIndex(DIALOG_LINE);
+  const account = lastIndex(ACCOUNT_SCREEN);
+  if (account >= 0 && account > footer && lines.slice(account).some((l) => /^\s*enter to confirm · esc to/.test(l)))
+    return { kind: "account" };
   // Two dialogs on screen (an answered trust question left above the resume choice): the lowest one is live.
   const lastTrust = lastIndex(/No, exit|Yes, I trust this|Trust this (folder|repository)/);
   const lastResume = lastIndex(RESUME_SCREEN);
@@ -288,7 +322,12 @@ export function readStartupScreen(text: string): StartupScreen {
     };
   }
   if (RESUME_SCREEN.test(text))
-    return { kind: "resume", summarySelected: selected(lines, /^Resume from summary \(instant, recommended\)/), readyBelow };
+    return {
+      kind: "resume",
+      summarySelected: selected(lines, /^Resume from summary \(instant, recommended\)/),
+      fullSelected: selected(lines, /^Resume full session as-is/),
+      readyBelow,
+    };
   if (/Make auto mode your default/.test(text)) return { kind: "auto-mode" };
   if (/Choose the text style|Syntax theme:|Press Enter to continue/.test(text)) return { kind: "onboarding" };
   // Claude Code's footer (model · folder · /effort) or a running turn: the agent is up.
@@ -406,8 +445,11 @@ export function trustAllowed(
 
 /** `true`: answer Yes whatever the folder (registered orchestrators); `false`: never; else ask the rule. */
 export type TrustRule = boolean | ((s: Extract<StartupScreen, { kind: "trust" }>) => boolean);
-/** What an orchestrator restart asked for: resume its session, or start a new one (--fresh). */
-export type ResumeWanted = "summary" | "fresh";
+/**
+ * What the restart asked for: resume the session (from its summary, or whole: an agent put back on a
+ * full account, which could not even summarise it), or start a new one (--fresh).
+ */
+export type ResumeWanted = "summary" | "full" | "fresh";
 export type StartupOutcome = "trusted" | "ready" | "needs-owner" | "timeout" | "blocked";
 export type StartupState = { downs: number; waits: number; trusted: boolean; resumed: boolean; readySince?: number };
 /** How long a resumed session's footer must stay up before acr stops looking for the resume screen. */
@@ -453,12 +495,29 @@ export function startupStep(
       if (st.resumed) return s.readyBelow ? { done: st.trusted ? "trusted" : "ready" } : { wait: true };
       if (resume === "fresh")
         return { done: "blocked", report: "resume screen after a --fresh start (this screen has no new-session option); nothing pressed" };
+      if (resume === "full") {
+        if (s.fullSelected) {
+          st.resumed = true;
+          return { key: "enter" };
+        }
+        if (s.summarySelected && st.downs === 0) {
+          st.downs++;
+          return { key: "down" };
+        }
+        if (st.waits < 2) {
+          st.waits++;
+          return { wait: true }; // the arrow may not be drawn yet
+        }
+        return { done: "blocked", report: "resume screen: « Resume full session » is not shown selected; nothing pressed" };
+      }
       if (resume !== "summary") return { done: "blocked", report: "resume screen not expected by this start; nothing pressed" };
       if (!s.summarySelected)
         return { done: "blocked", report: "resume screen: « Resume from summary » is not shown selected; nothing pressed" };
       st.resumed = true;
       return { key: "enter" };
     }
+    case "account":
+      return { done: "blocked", report: "« This session belongs to another account » dialog: left to a person; nothing pressed" };
     case "auto-mode":
       // Offer to switch the default permission mode: decline, keep the owner's settings.
       return { key: "escape" };
@@ -468,7 +527,7 @@ export function startupStep(
     case "ready":
       // A resumed session may draw its footer before the resume screen: read it twice first.
       // A large session can take seconds to load after its footer is drawn.
-      if (resume === "summary" && !st.resumed) {
+      if ((resume === "summary" || resume === "full") && !st.resumed) {
         st.readySince ??= now;
         if (now - st.readySince < RESUME_SETTLE_MS) return { wait: true };
       }

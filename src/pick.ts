@@ -25,6 +25,15 @@ const FIVE_S = 5 * 3600;
 // left after the task (and the ones in flight) when no other worker has more.
 export const WEEK_MARGIN: Record<Size, number> = { s: 2, m: 5, l: 10 };
 
+// An agent at work uses at least about this many points of a 5-hour window per hour (measured
+// 2026-12-22/23: 1.5 to 3.5 on Opus). Counts when the readings do not show its use yet.
+export const AGENT_PACE = 2;
+
+/** Weight of a model given by alias or full id ("fable", "claude-fable-5-2"). */
+function modelWeight(model: string): number {
+  return Object.entries(MODEL_WEIGHT).find(([name]) => model.toLowerCase().includes(name))?.[1] ?? 1;
+}
+
 /** Usage of a window right now: once its reset time has passed, the window is back to 0 %. */
 export function effectivePct(w: Window | undefined, now: number): number {
   if (!w) return 0; // never used on this Mac: assume a fresh window
@@ -60,17 +69,23 @@ interface Headroom {
   seven: number;
   fiveUsed: number;
   sevenUsed: number;
+  lasting: number; // points left when the 5-hour window resets, with the agents at work going on at this pace
   fiveKnown: boolean; // a 5-hour reading exists (still inside its window, or past its reset: then 0 %)
 }
 
 export function headroom(s: AccountState, cfg: Config, size: Size, now: number, model = "any"): Headroom {
-  const w = MODEL_WEIGHT[model] ?? 1;
+  const w = modelWeight(model);
   const pending5 = s.inFlight.reduce((sum, z) => sum + COST_5H[z], 0);
   const pending7 = s.inFlight.reduce((sum, z) => sum + COST_7D[z], 0);
   const fiveUsed = effectivePct(s.usage?.fiveHour, now) + pending5;
   const sevenUsed = effectivePct(s.usage?.sevenDay, now) + pending7;
+  const five = cfg.thresholds.fiveHourMax - fiveUsed - COST_5H[size] * w;
+  // The measured rise counts even with no agent seen at work: headless runs, background work and ends
+  // of turn recorded too early use quota all the same.
+  const pace = Math.max(s.load?.perHour ?? 0, (s.load?.agents ?? 0) * AGENT_PACE);
   return {
-    five: cfg.thresholds.fiveHourMax - fiveUsed - COST_5H[size] * w,
+    five,
+    lasting: five - (pace * (fiveHourResetAt(s, now) - now)) / 3600,
     seven: cfg.thresholds.sevenDayMax - sevenUsed - COST_7D[size] * w,
     fiveUsed,
     sevenUsed,
@@ -94,7 +109,7 @@ const hhmm = (t: number) => new Date(t * 1000).toTimeString().slice(0, 5);
 
 function allowsModel(a: Account, model: string): boolean {
   // "any": the launcher did not say which model (e.g. an agent started from Orca's UI).
-  return model === "any" || a.models.includes("*") || a.models.includes(model);
+  return model === "any" || a.models.includes("*") || a.models.some((m) => model.toLowerCase().includes(m.toLowerCase())); // alias or full id
 }
 
 /** May this account serve this project with this model (explicit config)? */
@@ -135,7 +150,10 @@ export function withModelWeek(s: AccountState, req: PickRequest, now: number): A
  *    room stays out until its reset), the one whose weekly window resets soonest wins, then the one
  *    whose 5-hour window resets soonest, then the most 5-hour room: quota left at a reset is lost.
  *    Workers that would keep less than WEEK_MARGIN of weekly room only come in when no worker keeps
- *    more, and workers with no 5-hour reading come after those with one.
+ *    more, and workers with no 5-hour reading come after those with one. A worker whose agents at
+ *    work would fill its 5-hour window before it resets (`lasting`) only comes in when every worker is
+ *    in that case: then the one that lasts best wins. For a moved agent, the workers that received
+ *    the fewest moved agents come first.
  * 4. The orchestrator account is a backup only when no worker can take the task.
  */
 export function pick(cfg: Config, accountStates: AccountState[], req: PickRequest, now: number, home: string): PickResult {
@@ -174,26 +192,42 @@ export function pick(cfg: Config, accountStates: AccountState[], req: PickReques
       .sort((a, b) => b.h.five - a.h.five || b.h.seven - a.h.seven);
 
   const all = usable(workers).map((x) => ({ ...x, week: weeklyResetAt(x.s, now), five: fiveHourResetAt(x.s, now) }));
-  const margin = WEEK_MARGIN[req.size] * (MODEL_WEIGHT[req.model] ?? 1);
+  const margin = WEEK_MARGIN[req.size] * modelWeight(req.model);
   const roomy = all.filter((x) => x.h.seven >= margin);
   // An unknown 5-hour window (no reading: mergeReadings keeps the last one while inside its window)
   // counts as 0 % but ranks after every account with a known reading.
   const known = (list: typeof all) => list.filter((x) => x.h.fiveKnown);
   const unknown = (list: typeof all) => list.filter((x) => !x.h.fiveKnown);
-  const ok = [known(roomy), unknown(roomy), known(all), unknown(all)].find((l) => l.length) ?? [];
+  const lasts = (list: typeof all) => list.filter((x) => x.h.lasting >= 0);
+  const received = (x: (typeof all)[number]) => req.received?.[x.s.account.id] ?? 0;
+  // Accounts with weekly room first; among them, those whose 5-hour window lasts until its reset.
+  const pool = roomy.length ? roomy : all;
+  const ok = [known(lasts(pool)), unknown(lasts(pool))].find((l) => l.length) ?? [];
+  if (!ok.length && pool.length) {
+    const [best] = [...pool].sort((a, b) => received(a) - received(b) || b.h.lasting - a.h.lasting);
+    return {
+      ok: true,
+      account: best.s.account,
+      reason: `no worker's 5h window lasts until its reset at this pace; this one lasts best (${describe(best.h)})`,
+    };
+  }
   if (ok.length) {
     // usable() sorted by 5-hour room: a stable sort keeps that order between equal resets.
-    const [best, next] = [...ok].sort((a, b) => a.week - b.week || a.five - b.five);
+    const [best, next] = [...ok].sort((a, b) => received(a) - received(b) || a.week - b.week || a.five - b.five);
     const inDays = `${((best.week - now) / 86400).toFixed(1)} d`;
     const why = !next
       ? `only worker with room (week resets in ${inDays})`
-      : best.week < next.week
-        ? `week resets soonest among workers with room (in ${inDays})`
-        : best.five < next.five
-          ? `5h window resets soonest among workers with room (at ${hhmm(best.five)}; week in ${inDays})`
-          : `same resets as ${next.s.account.id}, most 5h room`;
+      : received(best) < received(next)
+        ? `fewest agents moved to it (${received(best)}; week resets in ${inDays})`
+        : best.week < next.week
+          ? `week resets soonest among workers with room (in ${inDays})`
+          : best.five < next.five
+            ? `5h window resets soonest among workers with room (at ${hhmm(best.five)}; week in ${inDays})`
+            : `same resets as ${next.s.account.id}, most 5h room`;
     const tight = !roomy.length ? "; close to its weekly limit, no worker has more room" : "";
-    return { ok: true, account: best.s.account, reason: `${why}${tight} (${describe(best.h)})` };
+    const skipped = pool.filter((x) => x.h.lasting < 0).map((x) => x.s.account.id);
+    const full = skipped.length ? `; skipped, 5h window would fill before its reset: ${skipped.join(", ")}` : "";
+    return { ok: true, account: best.s.account, reason: `${why}${tight}${full} (${describe(best.h)})` };
   }
 
   const backup = usable(candidates.filter((s) => s.account.role === "orchestrator"))[0];

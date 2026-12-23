@@ -1,0 +1,10 @@
+  ⎿  You've hit your 5-hour limit · resets 4:40am (Europe/Paris)
+     /usage-credits to request more usage from your admin.
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  This session belongs to another account
+  Started as    another account
+  Logged in as  someone@example.com (Example)
+  ❯ Exit Claude Code
+    Change login
+    Copy to someone@example.com (Example) and continue
+  enter to confirm · esc to exit

@@ -188,7 +188,10 @@ function agentOf(file: string): { id: string; project: string } | undefined {
   } catch {
     return undefined;
   }
-  const near = readSessions().filter((s) => born >= s.ts - 10 && born <= s.ts + 600);
+  const sessions = readSessions();
+  const moved = sessions.find((s) => s.claudeSession === basename(file, ".jsonl"));
+  if (moved) return { id: moved.id, project: moved.project };
+  const near = sessions.filter((s) => born >= s.ts - 10 && born <= s.ts + 600);
   if (!near.length) return undefined;
   const first = firstUserText(file);
   if (!first) return undefined;

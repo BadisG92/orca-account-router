@@ -275,7 +275,9 @@ export function accountStates(
     // Launches after the snapshot are not reflected in it yet; count them so that several
     // launches in a row spread over accounts. Ignore anything older than 5 hours.
     const horizon = Date.now() / 1000 - 5 * 3600;
-    const inFlight: Size[] = sessions.filter((s) => s.account === account.id && s.ts > since && s.ts > horizon).map((s) => s.size);
+    const inFlight: Size[] = sessions
+      .filter((s) => s.account === account.id && (s.movedAt ?? s.ts) > since && (s.movedAt ?? s.ts) > horizon)
+      .map((s) => s.size);
     return { account, loggedIn: loggedIn(account.configDir), usage, inFlight };
   });
 }

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readSessions } from "../src/store.ts";
+import { accountStates, readSessions } from "../src/store.ts";
+import type { Config, Session } from "../src/types.ts";
 
 test("readSessions: an agent moved to another account is one session, on its newest account", () => {
   const dir = mkdtempSync(join(tmpdir(), "acr-sessions-"));
@@ -25,4 +26,13 @@ test("readSessions: an agent moved to another account is one session, on its new
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("an agent just moved counts in flight on its new account, however long ago it was launched", () => {
+  const now = Math.floor(Date.now() / 1000);
+  const account = { id: "badis", label: "badis", configDir: "/nowhere", role: "worker" as const, models: ["*"], projects: ["*"] };
+  const cfg: Config = { version: 1, accounts: [account], pins: {}, thresholds: { fiveHourMax: 90, sevenDayMax: 95 }, trustedRoots: [] };
+  const s = { id: "a", ts: now - 6 * 3600, account: "badis", size: "l", movedAt: now - 10 } as Session;
+  assert.deepEqual(accountStates(cfg, [s], () => true)[0].inFlight, ["l"]);
+  assert.deepEqual(accountStates(cfg, [{ ...s, movedAt: undefined }], () => true)[0].inFlight, []);
 });

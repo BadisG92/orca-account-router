@@ -82,8 +82,9 @@ export function tallyFable(
   const done = new Set<string>();
   for (const r of replies) {
     if (done.has(r.id)) continue;
-    done.add(r.id);
     const account = accountAt(seen.get(r.session), r.at);
+    // A moved agent's new conversation repeats the replies of the first: counted where they were written.
+    if (account) done.add(r.id);
     const w = account ? out.get(account) : undefined;
     if (!w || r.at < (weekStart.get(account as string) ?? 0)) continue;
     w.tokens += r.tokens;
