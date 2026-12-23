@@ -272,9 +272,10 @@ export function eyeImages(paths: string[], dir: string): string[] {
     const { w, h, last } = measure(path);
     if (VIDEO_RE.test(path)) {
       const half = Math.max(last, 0.2) / 2;
-      return [0, half].map((from) =>
+      // One picture (or nearly) has no second half: ffmpeg would find nothing there.
+      return (last > 0.2 ? [0, half] : [0]).map((from) =>
         draw(
-          ["-ss", from.toFixed(2), "-t", half.toFixed(2), "-i", path],
+          ["-ss", from.toFixed(2), ...(from ? [] : ["-t", half.toFixed(2)]), "-i", path],
           `[0:v]fps=${8 / half},scale='min(450,iw)':-2,tile=4x2:padding=4[body]`,
         ),
       );

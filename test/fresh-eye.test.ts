@@ -219,6 +219,14 @@ test("claude gets the pictures alone, without tools or settings, and its answer 
   ffmpeg("-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=3", "-pix_fmt", "yuv420p", clip);
   const images = eyeImages([img, clip], TMP);
   assert.equal(images.length, 3); // the picture, and two boards of the video
+  for (const [rate, frames, boards] of [
+    ["30", "1", 1],
+    ["1/5", "3", 2],
+  ] as const) {
+    const odd = join(TMP, `odd-${frames}.mp4`);
+    ffmpeg("-f", "lavfi", "-i", `testsrc=s=320x180:r=${rate}`, "-frames:v", frames, "-pix_fmt", "yuv420p", odd);
+    assert.equal(eyeImages([odd], TMP).length, boards, frames);
+  }
   const bin = join(TMP, "bin");
   mkdirSync(bin);
   writeFileSync(
