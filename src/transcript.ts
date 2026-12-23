@@ -431,24 +431,46 @@ interface BackgroundScan {
   started: Map<string, number>; // task id -> start time (epoch s)
   ended: Set<string>;
 }
+const SCAN_CHUNK = 4 * 1024 * 1024;
 const backgroundScans = new Map<string, BackgroundScan>();
 
 /**
  * Ids of the background tasks the transcript shows still running. Reads only what was appended
  * since the previous call (the scan is kept per file).
  */
-export function backgroundRunning(file: string, now = Date.now() / 1000): string[] {
+export function backgroundRunning(file: string, now = Date.now() / 1000, chunk = SCAN_CHUNK): string[] {
   const size = statSync(file).size;
   let scan = backgroundScans.get(file);
   if (!scan || size < scan.offset) scan = { offset: 0, started: new Map(), ended: new Set() };
-  if (size > scan.offset) {
-    const text = readRange(file, scan.offset, size - scan.offset);
-    const end = text.lastIndexOf("\n") + 1; // a line being written is read next time
-    for (const raw of text.slice(0, end).split("\n")) if (raw) scanBackground(raw, scan);
-    scan.offset += Buffer.byteLength(text.slice(0, end));
-  }
-  backgroundScans.set(file, scan);
+  backgroundScans.set(file, scan); // before reading: a read that fails halfway goes on from there
+  if (size > scan.offset) scanAppended(file, size, scan, chunk);
   return [...scan.started].filter(([id, at]) => !scan.ended.has(id) && at > now - BACKGROUND_MAX_AGE).map(([id]) => id);
+}
+
+/**
+ * Scan the whole lines between scan.offset and `size`, a chunk at a time: an orchestrator's transcript
+ * can pass 600 MB, more than Node accepts in one string (and too much memory for the hub). A line being
+ * written is left for the next call.
+ */
+function scanAppended(file: string, size: number, scan: BackgroundScan, chunk: number): void {
+  let buf = Buffer.allocUnsafe(Math.min(chunk, size - scan.offset));
+  const fd = openSync(file, "r");
+  try {
+    while (scan.offset < size) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, size - scan.offset), scan.offset);
+      const end = buf.subarray(0, n).lastIndexOf(10) + 1; // 10 = newline, never inside a UTF-8 character
+      if (end > 0) {
+        for (const raw of buf.toString("utf8", 0, end).split("\n")) if (raw) scanBackground(raw, scan);
+        scan.offset += end;
+      } else if (n < buf.length || scan.offset + n >= size) {
+        return; // the unfinished last line
+      } else {
+        buf = Buffer.allocUnsafe(buf.length * 2); // one line longer than the chunk
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function scanBackground(raw: string, scan: BackgroundScan): void {

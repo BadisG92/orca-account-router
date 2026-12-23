@@ -456,3 +456,21 @@ test("lastTurnEnd: the turn key is the turn's last reply, whichever end marker i
   assert.equal(lastTurnEnd(file)?.turn, "reply-9"); // and later: the same key, told once
   assert.equal(lastTurnEnd(file)?.uuid, "dur-9");
 });
+
+test("backgroundRunning reads in chunks: lines longer than a chunk, accents, a line still being written", () => {
+  const { file } = transcript();
+  const now = Date.parse("2026-12-11T00:41:00.000Z") / 1000;
+  const started = (id: string) =>
+    line(
+      user(
+        [{ type: "tool_result", tool_use_id: id, content: `Command running in background with ID: ${id}. ${"é".repeat(300)}` }],
+        "2026-12-11T00:39:00.000Z",
+      ),
+    );
+  const last = started("ccc");
+  const cut = Math.floor(last.length / 2);
+  writeFileSync(file, started("aaa") + line({ type: "x" }) + started("bbb") + last.slice(0, cut), { flag: "a" });
+  assert.deepEqual(backgroundRunning(file, now, 64), ["aaa", "bbb"]);
+  writeFileSync(file, last.slice(cut), { flag: "a" });
+  assert.deepEqual(backgroundRunning(file, now, 64), ["aaa", "bbb", "ccc"]);
+});
