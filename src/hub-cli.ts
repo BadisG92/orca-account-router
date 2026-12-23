@@ -66,6 +66,7 @@ import {
   parseJournal,
   parseWhois,
   pushPayload,
+  rememberPushed,
   resolveBind,
   toPush,
   UPLOAD_KEEP,
@@ -635,7 +636,7 @@ async function pushNewApprovals(): Promise<void> {
       // Mark it unless every attempt failed for a transient reason (network): retried next round.
       if (r.sent > 0 || !loadDevices().length || r.results.every((x) => !x.endsWith("-> error"))) {
         const st = loadState();
-        st.pushed = [...st.pushed, a.id].slice(-200);
+        st.pushed = rememberPushed(loadApprovals(), st.pushed, a.id);
         saveState(st);
       }
     }

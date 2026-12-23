@@ -20,6 +20,7 @@ import {
   parseRange,
   parseWhois,
   pushPayload,
+  rememberPushed,
   resolveBind,
   tokenMatches,
   toPush,
@@ -225,6 +226,19 @@ test("push: once per new pending critical approval; unregistered tokens dropped"
   assert.equal(apnsDisposition(400, "BadDeviceToken"), "drop");
   assert.equal(apnsDisposition(403, "ExpiredProviderToken"), "error");
   assert.equal(apnsDisposition(0, "timeout"), "error");
+});
+
+test("over 200 unread informations: each one is pushed once, never in a loop", () => {
+  const list = Array.from(
+    { length: 250 },
+    (_, i) => ({ id: `q-${i}`, kind: "info", status: "unread", forBadis: true }) as unknown as Approval,
+  );
+  let pushed: string[] = [];
+  for (const a of toPush(list, pushed)) pushed = rememberPushed(list, pushed, a.id);
+  assert.deepEqual(toPush(list, pushed), []);
+  // Closed ones are still cut.
+  const read = list.map((a) => ({ ...a, status: "read" }) as Approval);
+  assert.equal(rememberPushed(read, pushed, "q-new").length, 200);
 });
 
 test("journal: entries of the last days", () => {
