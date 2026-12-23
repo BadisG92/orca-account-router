@@ -95,17 +95,40 @@ export async function loggedInDirs(cfg: Config): Promise<Set<string>> {
  * (.acr-usage.json) and every distinct reading of each session (.acr-usage.jsonl, see mergeReadings).
  */
 export function readUsage(configDir: string, now = Math.floor(Date.now() / 1000)): Usage | undefined {
-  const raw: RawReading[] = [];
-  const last = join(configDir, ".acr-usage.json");
+  let last: RawReading | undefined;
+  const file = join(configDir, ".acr-usage.json");
   try {
-    if (existsSync(last)) raw.push(readingAsOfChange(last, JSON.parse(readFileSync(last, "utf8"))));
+    if (existsSync(file)) last = readingAsOfChange(file, JSON.parse(readFileSync(file, "utf8")));
   } catch {
     // a half-written or foreign file is treated as "no data"
   }
-  const log = readJsonl<RawReading>(join(configDir, ".acr-usage.jsonl"));
-  raw.push(...log);
+  return mergeReadings(currentReadings(last, readJsonl<RawReading>(join(configDir, ".acr-usage.jsonl"))), now);
+}
+
+/**
+ * The readings that still say something about the account (pure), out of the log and the last redraw
+ * (`last`, dated by readingAsOfChange). Left out:
+ * - a redraw older than the log's newest line. Its figures were logged when they changed, so either
+ *   the log still has them or it has moved on: it keeps only its last 300-400 lines. On 2026-12-22,
+ *   idle support sessions kept redrawing the 66 to 99 % of 19-21 December, from before a reset used
+ *   by hand; once the 100 % lines were trimmed, manualResetAt could no longer tell, and each redraw
+ *   made the account look full (true figure: 16 %).
+ * - the line an idle session writes when its 5-hour window ends: its old weekly figure, new date.
+ * - everything before a reset used by hand.
+ */
+export function currentReadings(last: RawReading | undefined, log: RawReading[]): RawReading[] {
+  const newest = Math.max(...log.map((r) => r.ts ?? 0)); // -Infinity without a log
+  const previous = new Map<string, RawWindow | undefined>();
+  const kept = (last && (last.ts ?? 0) >= newest ? [...log, last] : log).filter((r) => {
+    const week = r.rate_limits?.seven_day;
+    if (!r.session_id) return true;
+    const before = previous.get(r.session_id);
+    previous.set(r.session_id, week);
+    const repeated = before && before.used_percentage === week?.used_percentage && before.resets_at === week?.resets_at;
+    return !(repeated && !r.rate_limits?.five_hour);
+  });
   const reset = manualResetAt(log);
-  return mergeReadings(reset === undefined ? raw : raw.filter((r) => (r.ts ?? 0) >= reset), now);
+  return reset === undefined ? kept : kept.filter((r) => (r.ts ?? 0) >= reset);
 }
 
 /** Smaller drops are sessions answering out of order, not a reset. */
@@ -156,6 +179,9 @@ function readingAsOfChange(file: string, r: RawReading): RawReading {
   }
 }
 
+/** Reset dates this close (seconds) are the same window. */
+const SAME_WINDOW = 60;
+
 /**
  * One usage out of several readings. Sessions of one account do not all report the same windows:
  * a reading can lack the 5-hour window (a `claude -p` automation on the support account did, and
@@ -163,6 +189,8 @@ function readingAsOfChange(file: string, r: RawReading): RawReading {
  * an account reports the same account-wide figures at the same moment (checked 2026-12-12: Fable
  * and Opus sessions of support side by side), and use only grows inside a window: per window, the
  * highest use among readings not reset yet is the true one, however old; a lower one is stale.
+ * Two windows not reset yet: the one that resets later is the current one (a reset used by hand
+ * starts a new 5-hour window while the old one still has hours to run).
  * When every 5-hour reading is past its reset, the window is known to be fresh (0 %): it is kept,
  * expired, rather than reported unknown (owner's rule, 2026-12-12).
  */
@@ -177,7 +205,12 @@ export function mergeReadings(readings: RawReading[], now: number): Usage | unde
       if (!w || typeof w.used_percentage !== "number" || typeof w.resets_at !== "number") continue;
       if (w.resets_at <= now) {
         if (!expired || w.resets_at > expired.resetsAt) expired = { usedPct: w.used_percentage, resetsAt: w.resets_at };
-      } else if (!out || w.used_percentage > out.usedPct) out = { usedPct: w.used_percentage, resetsAt: w.resets_at };
+      } else if (
+        !out ||
+        w.resets_at > out.resetsAt + SAME_WINDOW ||
+        (w.resets_at >= out.resetsAt - SAME_WINDOW && w.used_percentage > out.usedPct)
+      )
+        out = { usedPct: w.used_percentage, resetsAt: w.resets_at };
     }
     return out ?? (keepExpired ? expired : undefined);
   };
