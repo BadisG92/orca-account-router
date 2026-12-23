@@ -62,8 +62,8 @@ export function deliverAnswer(a: Approval, live = liveTerminals()): string[] {
 }
 
 /** Record an answer and type it to the asker (and its orchestrator). Returns a French note for the HUD. */
-export function applyAnswer(id: string, answer: string, by: Answerer): string {
-  const a = updateApprovals((list) => answerApproval(list, id, answer, by, now()));
+export function applyAnswer(id: string, answer: string, by: Answerer, from?: "jarvis"): string {
+  const a = updateApprovals((list) => answerApproval(list, id, answer, by, now(), from));
   const typed = deliverAnswer(a);
   if (!typed.length) return `réponse enregistrée ; terminal de ${a.project} fermé, acr la retransmettra à son orchestrateur`;
   return typed.includes(a.terminal) ? `réponse transmise à ${a.project}` : `réponse transmise à l'orchestrateur de ${a.project}`;

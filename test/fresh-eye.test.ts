@@ -15,8 +15,8 @@ const ACR = join(TMP, "acr");
 process.env.ACR_HOME = ACR;
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-const { eyeImages, freshEye, parseEye } = await import("../src/fresh-eye.ts");
-const { addEye, lookNote, makeLook, newCode, signLook } = await import("../src/look.ts");
+const { freshEye, parseEye } = await import("../src/fresh-eye.ts");
+const { addEye, condemned, eyeImages, lookNote, makeLook, newCode, sha256, signLook } = await import("../src/look.ts");
 const { lookApproved } = await import("../src/freeze.ts");
 const { loadApprovals, updateApprovals } = await import("../src/approvals.ts");
 
@@ -97,6 +97,7 @@ test("the refused past case (q-994885): « amateur » cannot be signed, so it ne
       question: `${l.id} : montrer ?`,
       status: "answered",
       by: "jarvis",
+      answeredFrom: "jarvis",
       answer: "Oui",
       terminal: "t",
     } as Approval);
@@ -141,28 +142,82 @@ test("nobody can answer: the author may still sign, and Badis reads that nobody 
   assert.throws(() => signLook(skipped.id, f, NOW), /le relecteur neuf n'est pas passé/);
 });
 
+test("neither an added file nor an older signature frees an « amateur » visual; leaving it out does", () => {
+  const { l: early, img, form } = look("no structured answer");
+  signLook(early.id, form, NOW); // nobody could answer that day
+  addEye(makeLook([img], [], "essai", NOW), () => parseEye(output(REFUSED)));
+  const late = acr("ask", "On garde ?", "--badis", "--image", img);
+  assert.equal(late.status, 1);
+  assert.match(late.stderr, /le relecteur neuf a jugé « amateur »[\s\S]*troué et déchiré/);
+  const { l: other, img: good } = look(ACCEPTED);
+  const both = makeLook([img, good], [], "essai", NOW);
+  addEye(both, () => parseEye(output({ niveau: "studio", bizarre: [] })));
+  assert.throws(() => signLook(both.id, form, NOW), /« amateur »/);
+  assert.equal(condemned([sha256(good)], NOW), undefined);
+  const { l: set, img: weak } = look(REFUSED);
+  assert.equal(condemned([sha256(weak), sha256(good)], NOW)?.id, set.id);
+  assert.ok(other.eye);
+});
+
 test("who may let an « amateur » visual through: not the author, not Jarvis for himself", () => {
   const q = (o: Partial<Approval>) =>
-    [
-      { id: "q-1", question: "l-abcdef : montrer ?", status: "answered", by: "jarvis", answer: "Oui", terminal: "agent", ...o },
-    ] as Approval[];
-  assert.equal(lookApproved("l-abcdef", "q-1", q({}), "jarvis-term"), true);
-  assert.equal(lookApproved("l-abcdef", "q-1", q({ terminal: "jarvis-term" }), "jarvis-term"), false);
-  assert.equal(lookApproved("l-abcdef", "q-1", q({ terminal: "jarvis-term", by: "badis" }), "jarvis-term"), true);
-  assert.equal(lookApproved("l-abcdef", "q-1", q({ answer: "Non" }), "jarvis-term"), false);
-  assert.equal(lookApproved("l-abcdef", "q-1", q({ question: "autre chose ?" }), "jarvis-term"), false);
-  assert.equal(lookApproved("l-abcdef", "q-1", q({ question: "autre chose ?", by: "badis" }), "jarvis-term"), false);
+    [{ id: "q-1", question: "l-abcdef : montrer ?", status: "answered", by: "jarvis", answer: "Oui", ...o }] as Approval[];
+  const ok = (o: Partial<Approval>) => lookApproved("l-abcdef", "q-1", q(o));
+  assert.equal(ok({ answeredFrom: "jarvis" }), true);
+  assert.equal(ok({}), false); // the agent typed « acr answer » itself
+  assert.equal(ok({ answeredFrom: "jarvis", askedByJarvis: true }), false);
+  assert.equal(ok({ askedByJarvis: true, by: "badis" }), true);
+  assert.equal(ok({ answeredFrom: "jarvis", answer: "Non" }), false);
+  assert.equal(ok({ answeredFrom: "jarvis", question: "autre chose ?" }), false);
+  assert.equal(ok({ by: "badis", question: "autre chose ?" }), false);
+});
+
+test("acr records whether Jarvis's own terminal asked or answered", () => {
+  writeFileSync(join(ACR, "roles.json"), JSON.stringify({ jarvis: "term_j" }));
+  const as = (terminal: string, ...args: string[]) =>
+    spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, ...args], {
+      encoding: "utf8",
+      cwd: TMP,
+      env: { ...process.env, ACR_HOME: ACR, ORCA_TERMINAL_HANDLE: terminal, ACR_ROLE: "" },
+    });
+  const seen = (asker: string, answerer: string) => {
+    const id = as(asker, "ask", "l-abcdef : montrer quand même ?", "--options", "Oui|Non").stdout.trim();
+    as(answerer, "answer", id, "Oui");
+    const a = loadApprovals().find((x) => x.id === id);
+    assert.equal(a?.status, "answered");
+    return [a?.askedByJarvis, a?.answeredFrom];
+  };
+  assert.deepEqual(seen("term_a", "term_j"), [undefined, "jarvis"]);
+  assert.deepEqual(seen("term_a", "term_a"), [undefined, undefined]);
+  assert.deepEqual(seen("term_j", "term_j"), [true, "jarvis"]);
+});
+
+test("a cut-out is shown on white, a long page also in slices", () => {
+  const size = (jpeg: string) => {
+    const f = join(TMP, "size.jpg");
+    writeFileSync(f, Buffer.from(jpeg, "base64"));
+    const raw = execFileSync("ffmpeg", ["-v", "error", "-i", f, "-vf", "scale=1:1", "-pix_fmt", "gray", "-f", "rawvideo", "-"]);
+    const wh = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", f], { encoding: "utf8" });
+    return { grey: raw[0], wh: wh.trim() };
+  };
+  const cut = join(TMP, "cut.png");
+  ffmpeg("-f", "lavfi", "-i", "color=red@0.0:s=300x200,format=rgba", "-frames:v", "1", cut);
+  const [only, ...none] = eyeImages([cut], TMP);
+  assert.ok(size(only).grey > 250);
+  assert.equal(none.length, 0);
+  const page = join(TMP, "page.png");
+  ffmpeg("-f", "lavfi", "-i", "testsrc=s=1000x6000", "-frames:v", "1", page);
+  assert.deepEqual(
+    eyeImages([page], TMP).map((j) => size(j).wh),
+    ["333,2000", "1000,2000", "1000,2000", "1000,2000"],
+  );
 });
 
 test("claude gets the pictures alone, without tools or settings, and its answer is read", () => {
   const { img } = look(ACCEPTED);
   const clip = join(TMP, "clip.mp4");
   ffmpeg("-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=3", "-pix_fmt", "yuv420p", clip);
-  const files = [
-    { path: img, seconds: 0 },
-    { path: clip, seconds: 3 },
-  ];
-  const images = eyeImages(files, TMP);
+  const images = eyeImages([img, clip], TMP);
   assert.equal(images.length, 3); // the picture, and two boards of the video
   const bin = join(TMP, "bin");
   mkdirSync(bin);

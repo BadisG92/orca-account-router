@@ -41,17 +41,17 @@ export function badisSaidYes(approved: string | undefined, approvals: Approval[]
 
 /**
  * Did someone other than the author agree to show Badis a visual the fresh eye calls « amateur »
- * (look.ts)? A « oui » from Badis or Jarvis to a question naming that look; Jarvis's own question
- * is typed back to him, so only Badis can answer that one.
+ * (look.ts)? A « oui » from Badis, or typed in Jarvis's terminal, to a question naming that look.
+ * Jarvis's own question is typed back to him, so only Badis can answer that one.
  */
-export function lookApproved(id: string, approved: string, approvals: Approval[], jarvis: string | undefined): boolean {
+export function lookApproved(id: string, approved: string, approvals: Approval[]): boolean {
   if (badisSaidYes(approved, approvals)) return approvals.some((x) => x.id === approved && x.question.includes(id));
   return approvals.some(
     (x) =>
       x.id === approved &&
       x.status === "answered" &&
-      x.by === "jarvis" &&
-      x.terminal !== jarvis &&
+      x.answeredFrom === "jarvis" &&
+      !x.askedByJarvis &&
       x.question.includes(id) &&
       YES.test(x.answer ?? ""),
   );

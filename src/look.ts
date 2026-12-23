@@ -19,7 +19,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomInt, scryptSync } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { type Eye, eyeImages } from "./fresh-eye.ts";
+import type { Eye } from "./fresh-eye.ts";
 import { DATA, writeAtomic } from "./store.ts";
 import { VIDEO_RE } from "./video.ts";
 
@@ -255,11 +255,55 @@ export function makeLook(files: string[], refs: string[], noRef: string | undefi
   }
 }
 
-const contents = (l: Look) =>
-  l.files
-    .map((f) => f.sha256)
-    .sort()
-    .join();
+const includesAll = (shas: string[], l: Look) => l.files.every((f) => shas.includes(f.sha256));
+const shasOf = (l: Look) => l.files.map((f) => f.sha256);
+
+/** What the fresh eye sees, as JPEG in base64: each picture whole (a long page also in slices), each video as two boards of eight frames. */
+export function eyeImages(paths: string[], dir: string): string[] {
+  const out = join(dir, "eye.jpg");
+  const draw = (input: string[], filter: string) => {
+    const args = ["-v", "error", "-y", ...input, "-filter_complex", `${filter}`, "-map", "[body]", "-frames:v", "1", "-q:v", "2", out];
+    execFileSync("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"], timeout: 60_000 });
+    const jpeg = readFileSync(out).toString("base64");
+    rmSync(out);
+    return jpeg;
+  };
+  return paths.flatMap((path) => {
+    const { w, h, last } = measure(path);
+    if (VIDEO_RE.test(path)) {
+      const half = Math.max(last, 0.2) / 2;
+      return [0, half].map((from) =>
+        draw(
+          ["-ss", from.toFixed(2), "-t", half.toFixed(2), "-i", path],
+          `[0:v]fps=${8 / half},scale='min(450,iw)':-2,tile=4x2:padding=4[body]`,
+        ),
+      );
+    }
+    const whole = draw(["-i", path], flat(0, 2000, 2000, "body"));
+    const ratio = Math.max(w, h) / Math.min(w, h);
+    const n = ratio > 2.5 ? Math.min(6, Math.ceil(ratio / 2)) : 0; // a phone screen (2.2) stays whole
+    const slices = Array.from({ length: n }, (_, i) => {
+      const crop = h > w ? `crop=iw:ih/${n}:0:${i}*ih/${n}` : `crop=iw/${n}:ih:${i}*iw/${n}:0`;
+      return draw(["-i", path], `${flat(0, w, h, "all")};[all]${crop},scale=2000:2000:force_original_aspect_ratio=decrease[body]`);
+    });
+    return [whole, ...slices];
+  });
+}
+
+/**
+ * The look where a fresh eye called « amateur » some of these files (all of that look's files are
+ * among them), when nobody approved it since: neither an added file nor an older signature frees them.
+ * Leaving the weak file out of a set does.
+ */
+export function condemned(shas: string[], now: number): Look | undefined {
+  if (!existsSync(LOOKS)) return undefined;
+  const all = readdirSync(LOOKS)
+    .map(readLook)
+    .filter((l): l is Look => !!l && l.at > now - LOOK_TTL);
+  return all.find(
+    (l) => l.eye?.level === "amateur" && includesAll(shas, l) && !all.some((o) => o.signed?.approved && includesAll(shasOf(o), l)),
+  );
+}
 
 /**
  * Show the files of a look to a fresh eye and keep what it says. The same files are not asked about
@@ -269,13 +313,13 @@ const contents = (l: Look) =>
 export function addEye(look: Look, ask: (images: string[]) => Eye): Eye {
   const before = readdirSync(LOOKS)
     .map(readLook)
-    .find((l) => l && l.id !== look.id && l.eye?.level && contents(l) === contents(look));
+    .find((l) => l && l.id !== look.id && l.eye?.level && includesAll(shasOf(look), l) && includesAll(shasOf(l), look));
   try {
     look.eye =
       before?.eye ??
       ask(
         eyeImages(
-          look.files.map(({ path }) => ({ path, seconds: VIDEO_RE.test(path) ? measure(path).last : 0 })),
+          look.files.map((f) => f.path),
           join(LOOKS, look.id),
         ),
       );
@@ -325,10 +369,11 @@ export function signLook(
     );
   if (NONE.test(f.defects.trim()) && answers.some((a) => /^reste/i.test(a)))
     throw new Error("--defects « aucun » contredit une réponse « reste : … » : écris ce défaut");
-  if (look.eye.level === "amateur" && !f.approved)
+  const weak = f.approved ? undefined : condemned(shasOf(look), now);
+  if (weak?.eye)
     throw new Error(
       `le relecteur neuf juge ce visuel « amateur » : Badis ne le reçoit pas. Refais-le, ou change de méthode si c'est déjà la deuxième fois. ` +
-        `Si tu es sûr qu'il se trompe, demande à quelqu'un d'autre : acr ask "${id} : montrer quand même ${look.files.map((x) => x.path).join(", ")} ? <pourquoi>" --options "Oui|Non" (sans joindre l'image), puis signe avec --approved <q-…>.\n${eyePoints(look.eye)}`,
+        `Si tu es sûr qu'il se trompe, demande à quelqu'un d'autre : acr ask "${id} : montrer quand même ${look.files.map((x) => x.path).join(", ")} ? <pourquoi>" --options "Oui|Non" (sans joindre l'image), puis signe avec --approved <q-…>.\n${eyePoints(weak.eye)}`,
     );
   const given = f.codes
     .toUpperCase()

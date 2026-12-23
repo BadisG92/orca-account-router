@@ -8,12 +8,9 @@
 // chance (4 of 10 against 2 of 10; Sonnet refused 6 accepted ones of 7), so it is not asked. Its list
 // names defects on accepted visuals too: the author answers each point, and Badis reads both.
 
-import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { headlessEnv } from "./launch.ts";
 import type { Account } from "./types.ts";
-import { VIDEO_RE } from "./video.ts";
 
 export const EYE_MODEL = "opus"; // the cheapest that told refused from accepted (see above)
 const MAX_POINTS = 5;
@@ -39,27 +36,6 @@ const SCHEMA = JSON.stringify({
   required: ["bizarre", "niveau"],
   additionalProperties: false,
 });
-
-/** What the fresh eye sees: each picture whole, each video as two boards of eight frames. JPEG, base64. */
-export function eyeImages(files: { path: string; seconds: number }[], dir: string): string[] {
-  const out = join(dir, "eye.jpg");
-  const draw = (input: string[], filter: string) => {
-    execFileSync("ffmpeg", ["-v", "error", "-y", ...input, "-vf", filter, "-frames:v", "1", "-q:v", "2", out], {
-      stdio: ["ignore", "ignore", "pipe"],
-      timeout: 60_000,
-    });
-    const jpeg = readFileSync(out).toString("base64");
-    rmSync(out);
-    return jpeg;
-  };
-  return files.flatMap(({ path, seconds }) => {
-    if (!VIDEO_RE.test(path)) return [draw(["-i", path], "scale='min(2000,iw)':'min(2000,ih)':force_original_aspect_ratio=decrease")];
-    const half = Math.max(seconds, 0.2) / 2;
-    return [0, half].map((from) =>
-      draw(["-ss", from.toFixed(2), "-t", half.toFixed(2), "-i", path], `fps=${8 / half},scale='min(450,iw)':-2,tile=4x2:padding=4`),
-    );
-  });
-}
 
 /** The answer in the output of `claude -p --output-format stream-json`; throws when there is none. */
 export function parseEye(stdout: string): Eye {
@@ -94,7 +70,7 @@ export function freshEye(account: Account, images: string[], cwd: string): Eye {
     env: headlessEnv(process.env, account),
     input: `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`,
     encoding: "utf8",
-    timeout: 120_000,
+    timeout: 60_000, // an agent's command is killed at 120 s, sheets included: the failure must be recorded before
     maxBuffer: 64 * 1024 * 1024,
   });
   if (r.error) throw r.error;
