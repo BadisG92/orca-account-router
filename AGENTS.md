@@ -37,7 +37,7 @@ Comptes et quota
 - Chaque agent Gemini tourne sur son propre compte, comme les agents Claude : un HOME agy par compte (`~/.acr/agy/<compte>/home`, liens vers le vrai HOME, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` ; agy ignore `ANTIGRAVITY_APP_DATA_DIR`), connecté une fois par Badis ; un compte plein ne bloque plus les autres et aucun `orca account select` n'est fait pour lui. Exception acceptée à « identifiants seulement dans le trousseau » : le jeton Gemini de chaque compte est dans le fichier privé d'agy de ce dossier (0700) ; acr ne le lit jamais. (2026-12-20, q-8f70fb + mission HUD) → contrôle : `test/gemini.test.ts`
 - Lancer un agent Gemini uniquement par `gemini-agent [--model neon-high|neon-xhigh|carbon-high] <projet> <brief.md> "<titre>"` ou `acr launch --provider gemini …`, jamais `agy` directement : sinon il n'apparaît pas dans Le Hub et acr ne peut pas changer de compte quand l'un est plein. Les agents déjà lancés peuvent finir. (2026-12-20, règle de Badis relayée par Jarvis)
 - Être prévenu avant l'épuisement hebdo d'un compte (Friday, une fois par compte et par semaine). (2026-12-13, q-0d7def)
-- Un seul agent à la fois par projet ; fermer le terminal d'un agent dès son travail vérifié. (consigne quota relayée par Jarvis, 2026-12-17)
+- Fermer le terminal d'un agent dès son travail vérifié. (consigne quota relayée par Jarvis, 2026-12-17)
 - `--force` (passer la file quand le Mac est saturé) est réservé à Badis. (2026-12-10) → contrôle : refusé à tout agent acr et à toute session Claude (Jarvis compris), sauf `--approved <q-…>` citant un « oui » de Badis ; libre dans un simple terminal (`test/freeze.test.ts`)
 
 Questions et communication
