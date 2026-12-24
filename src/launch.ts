@@ -17,7 +17,7 @@ export const EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "ma
 
 /** Check a `--effort` value; throws with the list of accepted levels. */
 /**
- * Effort when none is asked for: Fable, kept for design and very hard tasks, runs at medium (its
+ * Effort when none is asked for: Fable, kept for very hard tasks, runs at medium (its
  * own default is high); every other model keeps Claude Code's default (token plan, q-2b0c17).
  */
 export function defaultEffort(model: string): Effort | undefined {
@@ -151,7 +151,7 @@ export const REVIEW_RULE =
 /**
  * Whether a delegated Claude task changes code, from what acr already knows: `--mechanical` marks
  * builds, screenshots and readings, and Sonnet or Haiku are only asked for such work (token plan
- * q-2b0c17: code runs in Opus, Fable for design or very hard work). Anything else counts as code.
+ * q-2b0c17: code and design run in Opus, Fable for very hard work). Anything else counts as code.
  */
 export function changesCode(model: string, mechanical = false): boolean {
   return !mechanical && !/sonnet|haiku/i.test(model);

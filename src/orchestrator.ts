@@ -57,7 +57,7 @@ export function economyRule(o: Orchestrator): string {
   const brain = join(HOME, "Brain/Projects", o.name, `${o.name}.md`);
   return [
     "Save tokens by how you work, never by lowering the model.",
-    "Fable only for design (acr gives it effort medium) or a task explicitly marked very hard; code in Opus at its default effort;",
+    "Code and design in Opus 5.6 at its default effort (Badis, 2026-12-24: design no longer goes to Fable); Fable only for a task explicitly marked very hard (acr gives it effort medium);",
     "builds, screenshots, TestFlight checks and other purely mechanical work with `acr launch|run --mechanical` (Sonnet); small searches in a Haiku subagent.",
     TEST_RULE,
     JUDGEMENT_RULE,
