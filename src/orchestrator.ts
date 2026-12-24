@@ -49,6 +49,10 @@ export function orchestratorPrompt(o: Orchestrator): string {
   ].join("\n");
 }
 
+/** Too many pictures in one session make Claude Code reprocess it all, again and again (Badis, 2026-12-24, q-3d9dc5). */
+export const IMAGE_RULE =
+  "Pictures: past a certain number in one session, Claude Code drops the oldest and reprocesses the whole conversation. Have a batch of pictures (many frames, variants or screenshots) checked by a fresh subagent on your own model, given the reference and what to look for, that returns the list of defects by file. Always open yourself the final picture or control sheet before showing it to Badis: his quality bar does not move. After a large batch you looked at yourself, save your state and restart fresh.";
+
 /**
  * Token plan (Badis, 2026-12-14, q-2b0c17): save by practice, never by lowering models. Given to
  * every orchestrator but Friday with ASK_RULE.
@@ -61,6 +65,7 @@ export function economyRule(o: Orchestrator): string {
     "builds, screenshots, TestFlight checks and other purely mechanical work with `acr launch|run --mechanical` (Sonnet); small searches in a Haiku subagent.",
     TEST_RULE,
     JUDGEMENT_RULE,
+    IMAGE_RULE,
     `Keep your own session short: after each big step, write the state in ${brain} (État actuel), then run \`acr orchestrator restart ${o.project} --fresh\`: once your turn has ended, acr restarts you in a new session that starts by reading that state.`,
   ].join(" ");
 }

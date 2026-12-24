@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultEffort, shq, workerSettings } from "../src/launch.ts";
-import { economyRule, groupedText, orchestratorCommand, orchestratorPrompt } from "../src/orchestrator.ts";
+import { economyRule, groupedText, IMAGE_RULE, orchestratorCommand, orchestratorPrompt } from "../src/orchestrator.ts";
 
 const account = { id: "perso", label: "p", configDir: "/c", role: "orchestrator" as const, models: ["*"], projects: ["*"] };
 const o = { project: "/Users/me/Projects/ryze", name: "ryze", model: "opus", sessionId: "s1", startedAt: 0 };
@@ -17,6 +17,7 @@ test("orchestrators (not Friday) get the token rules in their system prompt", ()
   const rule = economyRule(o);
   assert.match(rule, /never by lowering the model/);
   assert.match(rule, /--mechanical/);
+  assert.ok(rule.includes(IMAGE_RULE));
   assert.match(rule, /acr orchestrator restart \/Users\/me\/Projects\/ryze --fresh/);
   assert.ok(orchestratorCommand(o, account, true).includes(shq(rule).slice(1, -1)));
   assert.doesNotMatch(orchestratorCommand({ ...o, name: "friday" }, account, true), /append-system-prompt/);
